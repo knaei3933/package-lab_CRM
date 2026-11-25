@@ -36,6 +36,7 @@ vi.mock('next/navigation', () => ({
 }));
 
 const { RenderedContextProvider } = await import('../apps/web/src/components/RenderedContext.js');
+const { ConfirmDialog } = await import('../apps/web/src/components/ConfirmDialog.js');
 const { PartnerContactsScreen } = await import('../apps/web/src/components/PartnerContacts.js');
 const { IDEMPOTENCY_FIELD, RENDERED_PROJECT_FIELD } = await import('../apps/web/src/lib/project-context.js');
 const partners = await import('../apps/web/src/components/PartnerContacts.js');
@@ -153,6 +154,46 @@ describe('P7 /partners screen', () => {
       </RenderedContextProvider>
     );
     expect(koStoppedHtml).toContain('사용을 다시 시작합니다');
+  });
+
+  it('the stop dialog adds Korean body and dialog buttons only in Korean display, without duplicating the confirm label', async () => {
+    const read = { kind: 'ok', accounts: [account()] } as const;
+    const jaHtml = render(<PartnerContactsScreen read={read} />);
+    expect(jaHtml).toContain('この顧客の使用を止めますか？');
+    expect(jaHtml).toContain('開いている案件がある顧客は、使用停止にできません。');
+    expect(jaHtml).toContain('>キャンセル</button>');
+    expect(jaHtml).not.toMatch(HANGUL);
+
+    const koHtml = render(
+      <RenderedContextProvider value={{ projectId: 'project-a', showKorean: true, lang: 'ko' }}>
+        <PartnerContactsScreen read={read} showKorean />
+      </RenderedContextProvider>
+    );
+    const koreanBody = '이 고객을 새 안건의 고객으로는 선택할 수 없습니다. 기존 안건·이력·서류는 삭제하지 않습니다. 열려 있는 안건이 있는 고객은 사용을 정지할 수 없습니다.';
+    expect(koHtml).toContain(koreanBody);
+    expect(koHtml).toContain('この顧客の使用を止めますか？');
+    expect(koHtml).toContain('사용을 정지합니다');
+    expect(koHtml.split('사용을 정지합니다').length - 1).toBe(2);
+    expect(koHtml.split('취소').length - 1).toBe(1);
+
+    // Without the Korean props the dialog is byte-for-byte the pre-change optional-prop DOM.
+    const commonDialogProps = {
+      open: false,
+      title: 'この顧客の使用を止めますか？',
+      body: '合成顧客 を新しい案件の顧客には選べなくします。既存の案件・履歴・書類は消しません。開いている案件がある顧客は、使用停止にできません。',
+      summary: [],
+      confirmLabel: '使用停止にする',
+      onConfirm: () => undefined,
+      onCancel: () => undefined
+    };
+    const legacyDialog = render(<RenderedContextProvider value={{ projectId: 'project-a', showKorean: false }}><ConfirmDialog {...commonDialogProps} /></RenderedContextProvider>);
+    const optionalKoreanDialog = render(
+      <RenderedContextProvider value={{ projectId: 'project-a', showKorean: false }}>
+        <ConfirmDialog {...commonDialogProps} bodyKo={undefined} confirmLabelKo={undefined} cancelLabelKo={undefined} />
+      </RenderedContextProvider>
+    );
+    expect(optionalKoreanDialog).toBe(legacyDialog);
+    expect(optionalKoreanDialog).not.toMatch(HANGUL);
   });
 
   it('a 403 from the list is the same notice (the API stays the gate); a failed history load shows a line, not an error page', async () => {

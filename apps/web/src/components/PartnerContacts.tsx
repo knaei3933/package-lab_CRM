@@ -153,7 +153,11 @@ function PartnerPanel({ account, showKorean }: { account: PartnerAccountView; sh
                 confirm={{
                   title: 'この顧客の使用を止めますか？',
                   body: `${account.name} を新しい案件の顧客には選べなくします。既存の案件・履歴・書類は消しません。開いている案件がある顧客は、使用停止にできません。`,
-                  ...(showKorean ? { confirmLabel: '사용을 정지합니다' } : {})
+                  bodyKo: showKorean
+                    ? '이 고객을 새 안건의 고객으로는 선택할 수 없습니다. 기존 안건·이력·서류는 삭제하지 않습니다. 열려 있는 안건이 있는 고객은 사용을 정지할 수 없습니다.'
+                    : undefined,
+                  confirmLabelKo: showKorean ? '사용을 정지합니다' : undefined,
+                  cancelLabelKo: showKorean ? '취소' : undefined
                 }}
                 hintKo="사용 정지 중 고객은 새 안건에 선택되지 않습니다.">
                 <input type="hidden" readOnly name="accountId" value={account.id} />
