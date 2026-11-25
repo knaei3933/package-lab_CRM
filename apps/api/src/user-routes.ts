@@ -255,4 +255,40 @@ export function registerUserRoutes(app: Hono<any>, { db, recordAuditEvent }: Use
     return context.json({ user: result.user });
   });
 
+  app.post('/api/users/:userId/resume', async (context) => {
+    const access = await requireAdmin(context, db);
+    if (!access.ok) return access.response;
+    const userId = context.req.param('userId');
+    if (!isUuid(userId)) return context.json(badId('userId'), 400);
+    const now = new Date();
+    const result = await db.transaction(async (tx) => {
+      const [target] = await tx.select().from(users).where(eq(users.id, userId)).limit(1).for('update');
+      if (!target || target.deletedAt !== null || target.isActive) return { kind: 'not_found' as const };
+      if (target.role === 'admin') return { kind: 'admin_forbidden' as const };
+      const assignmentCount = await countAssignments(tx, userId);
+      const before = publicUser(userView({ ...target, assignmentCount }));
+      const updated = { isActive: true, updatedAt: now };
+      await tx.update(users).set(updated).where(eq(users.id, userId));
+      await recordAuditEvent(tx, {
+        projectId: null,
+        id: uuidv7(now),
+        actorUserId: access.user.id,
+        action: 'USER_RESUMED',
+        entityType: 'user_account',
+        entityId: userId,
+        beforeState: before,
+        afterState: { ...before, isActive: true, updatedAt: now.toISOString() },
+        occurredAt: now,
+        requestMetadata: { operation: 'user_account:manage' }
+      });
+      return { kind: 'ok' as const, user: { ...before, isActive: true } };
+    });
+    if (result.kind === 'not_found') return context.json(notFound, 404);
+    if (result.kind === 'admin_forbidden') {
+      return context.json({ error: '代表者の停止・役割変更はこの画面では行えません', code: 'USER_ADMIN_TARGET_FORBIDDEN' }, 422);
+    }
+    context.header('Cache-Control', 'private, no-store');
+    return context.json({ user: result.user });
+  });
+
 }
