@@ -3,6 +3,7 @@ import { redirect } from 'next/navigation';
 import { PartnerContactsNotice, PartnerContactsScreen, PARTNERS_TITLE } from '../../components/PartnerContacts';
 import { loadSession } from '../../lib/api';
 import { loadPartnerAccounts, loadPartnerHistory } from '../../lib/partner-contacts';
+import { displayLanguage } from '../../lib/locale-server';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,5 +21,7 @@ export default async function PartnersPage() {
   if (session.kind !== 'user') return null;
   if (session.user.role !== 'admin') return <PartnerContactsNotice />;
   // /partners itself shows stopped customers with a clear tag and a restart action.
-  return <PartnerContactsScreen read={await loadPartnerAccounts(true)} history={await loadPartnerHistory()} />;
+  const display = await displayLanguage(session.user);
+  // /partners itself shows stopped customers with a clear tag and a restart action.
+  return <PartnerContactsScreen read={await loadPartnerAccounts(true)} history={await loadPartnerHistory()} showKorean={display.showKorean} />;
 }
