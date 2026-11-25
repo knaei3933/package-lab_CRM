@@ -283,13 +283,24 @@ describe('row locks serialize confirmation with repeats, revocation and order tr
       send('admin', 'POST', `/api/film-supply-orders/${order.id}/payment-confirmation`, {}),
       send('admin', 'DELETE', `/api/film-supply-orders/${order.id}/payment-confirmation`)
     ]);
-    expect([confirm.status, revoke.status]).toEqual([201, 200]);
-    expect((await orderRow(order.id)).payment_confirmed_at).toBeNull();
     const audit = await auditRows(order.id);
-    expect(audit.map((row) => row.action).sort()).toEqual([
-      'FILM_SUPPLY_ORDER_PAYMENT_CONFIRMATION_REVOKED',
-      'FILM_SUPPLY_ORDER_PAYMENT_CONFIRMED'
-    ]);
+    if (revoke.status === 200) {
+      expect(confirm.status).toBe(201);
+      expect((await orderRow(order.id)).payment_confirmed_at).toBeNull();
+      expect(audit.map((row) => row.action).sort()).toEqual([
+        'FILM_SUPPLY_ORDER_PAYMENT_CONFIRMATION_REVOKED',
+        'FILM_SUPPLY_ORDER_PAYMENT_CONFIRMED'
+      ]);
+    } else {
+      // The no-op revoke won the lock; the confirm then recorded the only fact.
+      expect([confirm.status, revoke.status, revoke.body.code]).toEqual([
+        201,
+        422,
+        'PAYMENT_CONFIRMATION_NOT_RECORDED'
+      ]);
+      expect((await orderRow(order.id)).payment_confirmed_at).not.toBeNull();
+      expect(audit.map((row) => row.action)).toEqual(['FILM_SUPPLY_ORDER_PAYMENT_CONFIRMED']);
+    }
   });
 
   it('confirmation serializes with an order-state transition; both committed effects survive in either order', async () => {
