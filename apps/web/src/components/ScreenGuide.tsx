@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { screenGuideFor } from '../lib/navigation';
 import { parseProjectPath, scopeHref, unscopedPath } from '../lib/project-route';
+import { KoGloss } from './RenderedContext';
 
 /**
  * UI nav-dashboard (C): one line above every operator screen (Japanese, like the screens) — where this
@@ -25,7 +26,7 @@ export function ScreenGuideLine({ role }: { role?: string | null | undefined }) 
       </p>
       <p className="screen-guide-text">
         <span className="screen-guide-label">この画面でやること</span>
-        {guide.doHere}
+        {guide.doHere}<KoGloss ko={guide.doHereKo} />
       </p>
       {guide.next ? (
         <p className="screen-guide-text">
