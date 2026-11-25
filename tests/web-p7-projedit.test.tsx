@@ -162,6 +162,23 @@ describe('project master server actions (real API)', () => {
   });
 });
 
+describe('archived progress has no write entries', () => {
+  const base = {
+    error: null, project: { id: 'project', code: 'PE', name: '案件', route: 'F1', status: 'ARCHIVED' }, labels: null,
+    sevenPurchaseOrders: [], documents: [], revisions: [], approvalEvents: [], deliveries: [], readiness: null,
+    documentVersionsWithheld: false, revisionsWithheld: 0, filmOrders: [], fillingOrders: []
+  };
+  it.each(['admin', 'staff', 'viewer'])('%s: archived progress shows no new-order or screen links', async (role) => {
+    const { ProjectProgress } = await import('../apps/web/src/components/ProjectProgress.js');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const html = renderToStaticMarkup(<ProjectProgress workspace={base as never} role={role} currentPath="/orders" projectCode="PE" allowLinks={false} archived />);
+    expect(html).not.toContain('新しい発注の画面を開く');
+    expect(html).not.toContain('href="/p/PE/new"');
+    expect(html).not.toContain('セブン化学発注書を登録');
+    expect(html).not.toMatch(/href="\/p\/PE\//);
+  });
+});
+
 describe('project lifecycle display authority', () => {
   it('exposes the lifecycle panel only to admin, independent of rendered data', async () => {
     const { canSeeProjectLifecycle } = await import('../apps/web/src/components/ProjectLifecycle.js');

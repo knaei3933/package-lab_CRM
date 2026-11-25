@@ -109,8 +109,8 @@ function NextActionBody({
 }) {
   // P4 §0: the old screens only read now, so the one link is the order screen (or the
   // new-order wizard when there is no order yet) — never 「文書画面を開く」.
-  const workHref = projectCode && action.screens.length > 0
-    ? workOrderCode ? (orderLinks ? orderPath(projectCode, workOrderCode) : null) : action.operation === 'seven_po:create' || action.operation === 'film_order:create' ? newOrderPath(projectCode) : null
+  const workHref = orderLinks && projectCode && action.screens.length > 0
+    ? workOrderCode ? orderPath(projectCode, workOrderCode) : action.operation === 'seven_po:create' || action.operation === 'film_order:create' ? newOrderPath(projectCode) : null
     : null;
   return (
     <>
@@ -124,7 +124,7 @@ function NextActionBody({
         <p className="next-links">
           <Link href={workHref}>{workOrderCode ? '発注の画面で行う' : '新しい発注の画面を開く'}<span className="visually-hidden">{workOrderCode ? `（${workOrderCode}）` : ''}</span></Link>
         </p>
-      ) : action.screens.length > 0 ? (
+      ) : orderLinks && action.screens.length > 0 ? (
         <p className="next-links">
           {action.screens.map((screen) =>
             screen === currentPath ? (
@@ -146,7 +146,8 @@ export function ProjectProgress({
   role,
   currentPath,
   projectCode,
-  allowLinks = true
+  allowLinks = true,
+  archived = false
 }: {
   workspace: Workspace;
   role: string | null | undefined;
@@ -154,6 +155,7 @@ export function ProjectProgress({
   /** P1 R20: the URL's project — screen links stay inside /p/{code}/…, order codes open the order. */
   projectCode?: string | null | undefined;
   allowLinks?: boolean | undefined;
+  archived?: boolean | undefined;
 }) {
   // Without the project (an unreadable or refused selection) there is no
   // progress to claim; the screen shows the API's error instead.
@@ -171,6 +173,17 @@ export function ProjectProgress({
         workOrderCode: order.code,
         action: nextActionForOrder(order, workspace, role)
       }));
+  if (archived) {
+    for (const item of items) {
+      item.action = {
+        text: 'この案件は使用停止中のため、新しい作業はできません。',
+        owner: null,
+        screens: [],
+        operation: null,
+        refusal: null
+      };
+    }
+  }
   if (items.length === 0) {
     items.push(
       hidden[0]

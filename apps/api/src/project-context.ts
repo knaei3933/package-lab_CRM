@@ -33,6 +33,11 @@ export class ProjectArchivedError extends Error {
   readonly code = 'PROJECT_ARCHIVED';
 }
 
+/** Raised when the project advisory lock is not available within its short budget. */
+export class ProjectLockBusyError extends Error {
+  readonly code = 'TOO_MANY_REQUESTS';
+}
+
 interface ProjectWriteScope {
   projectId: string;
   /** Project master routes may work on an archived row; ordinary writes may not. */
@@ -40,6 +45,29 @@ interface ProjectWriteScope {
 }
 
 const projectWriteScope = new AsyncLocalStorage<ProjectWriteScope>();
+
+/** Deterministic signed int64 key; the same value is used by writes and lifecycle. */
+export function projectAdvisoryKey(projectId: string): bigint {
+  const hex = projectId.replaceAll('-', '');
+  const unsigned = BigInt(`0x${hex}`) & ((1n << 64n) - 1n);
+  return unsigned >= (1n << 63n) ? unsigned - (1n << 64n) : unsigned;
+}
+
+/** Internal test seam: run one guarded transaction exactly as middleware scopes it. */
+export function runWithProjectWriteScope<T>(scope: ProjectWriteScope | undefined, callback: () => Promise<T>): Promise<T> {
+  return scope ? projectWriteScope.run(scope, callback) : callback();
+}
+
+/** PostgreSQL 55P03: the requested lock was not acquired within lock_timeout. */
+function postgresLockTimeoutError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current !== null && typeof current === 'object'; depth += 1) {
+    const candidate = current as { code?: unknown; cause?: unknown };
+    if (candidate.code === '55P03') return true;
+    current = candidate.cause;
+  }
+  return false;
+}
 
 /**
  * Put the archived-project check inside the transaction that performs the
@@ -59,7 +87,17 @@ export function withProjectWriteGuard<TDb extends { transaction: AnyTransaction 
         const guardedCallback = async (tx: { execute: Execute }) => {
           const scope = projectWriteScope.getStore();
           if (!scope) return callback(tx);
-          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${scope.projectId}, 0))`);
+          // Keep this budget far below the pool's connection wait. It applies only
+          // to the advisory acquisition; the next SET LOCAL restores the session
+          // default for row locks and work inside this same transaction.
+          await tx.execute(sql`set local lock_timeout = '1000ms'`);
+          try {
+            await tx.execute(sql`select pg_advisory_xact_lock(${projectAdvisoryKey(scope.projectId)})`);
+          } catch (error) {
+            if (postgresLockTimeoutError(error)) throw new ProjectLockBusyError('project write lock was busy');
+            throw error;
+          }
+          await tx.execute(sql`set local lock_timeout = '0'`);
           if (!scope.allowArchived) {
             const result = await tx.execute(sql`select status::text as project_status, deleted_at as project_deleted_at
               from projects where id = ${scope.projectId}`);

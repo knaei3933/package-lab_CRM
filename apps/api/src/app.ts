@@ -5,7 +5,7 @@ import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
-import { expectedProjectMiddleware, ProjectArchivedError, withProjectWriteGuard } from './project-context.js';
+import { expectedProjectMiddleware, ProjectArchivedError, ProjectLockBusyError, withProjectWriteGuard } from './project-context.js';
 import { orderFactsViewForRole, parseCalendarDate, registerP2Routes } from './p2-routes.js';
 import { registerP4Routes } from './p4-routes.js';
 import { registerP5Routes } from './p5-routes.js';
@@ -1052,6 +1052,10 @@ export function createApp({
   app.onError(async (error, context) => {
     if (error instanceof ProjectArchivedError) {
       return context.json({ error: ERROR_MESSAGES_JA.PROJECT_ARCHIVED!, code: 'PROJECT_ARCHIVED' }, 409);
+    }
+    if (error instanceof ProjectLockBusyError) {
+      context.header('retry-after', '1');
+      return context.json({ error: ERROR_MESSAGES_JA.TOO_MANY_REQUESTS!, code: 'TOO_MANY_REQUESTS' }, 429);
     }
     if (isPostgresDeadlockError(error)) {
       return context.json({

@@ -2,11 +2,12 @@
  * p7/projedit: representative-only project rename and archive/resume.
  * Real database (kanei_crm_mvp_test, tests/setup.ts); no mock stands in for the API or the database.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { eq, sql } from 'drizzle-orm';
-import { accounts, auditEvents, createDatabase, filmDeliveries, filmSupplyOrderLines, filmSupplyOrders, projectAssignments, projects, sessions, users, uuidv7 } from '@kanei/db';
+import { accounts, auditEvents, createDatabase, artworkApprovalEvents, artworkRevisions, documents, filmDeliveries, filmSupplyOrderLines, filmSupplyOrders, fillingDeliveries, fillingOrderLines, fillingOrders, makerPoEvents, makerPurchaseOrders, preOrderReferences, sevenPurchaseOrders, projectAssignments, projects, sessions, users, uuidv7 } from '@kanei/db';
 import { canPerform } from '@kanei/core';
 import { createApp } from '../apps/api/src/app.js';
+import { projectAdvisoryKey } from '../apps/api/src/project-context.js';
 import { issueToken, SESSION_COOKIE, sessionTokenHashForRole } from '../apps/api/src/auth.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
@@ -92,6 +93,7 @@ beforeAll(async () => {
     { id: uuidv7(), userId: ids.staff, projectId: ids.project },
     { id: uuidv7(), userId: ids.viewer, projectId: ids.project },
     { id: uuidv7(), userId: ids.auditor, projectId: ids.project },
+    { id: uuidv7(), userId: ids.admin, projectId: ids.project },
     ...(['staff', 'viewer', 'auditor'] as const).map((role) => ({
       id: uuidv7(), userId: ids[role], projectId: ids.projectDeleted
     }))
@@ -106,7 +108,7 @@ beforeAll(async () => {
   }
 });
 
-afterAll(async () => { await pool.end(); });
+afterAll(async () => { await Promise.race([pool.end(), new Promise((resolve) => setTimeout(resolve, 5000))]); });
 
 describe('authorization core', () => {
   it('project:update is representative-only for every role matrix', () => {
@@ -305,7 +307,9 @@ describe('by-code visibility and by-id parity', () => {
     expect(await codes('admin')).not.toContain('PROJEDIT-A');
     expect(await codes('admin', '/api/projects?includeArchived=true')).toContain('PROJEDIT-A');
     expect(await codes('staff')).toEqual([]);
-    expect((await get('staff', '/api/projects?includeArchived=true')).status).toBe(403);
+    const staffInclude = await get('staff', '/api/projects?includeArchived=true');
+    expect(staffInclude.status).toBe(403);
+    expect(staffInclude.body.code).toBe('CEO_ONLY');
     for (const role of ['staff', 'viewer', 'auditor'] as const) {
       const answer = await get(role, `/api/projects/${ids.project}`);
       expect(answer.status, answer.text).toBe(200);
@@ -317,8 +321,170 @@ describe('by-code visibility and by-id parity', () => {
   });
 });
 
-describe('archived resolver coverage by entity family', () => {
-  it('film-deliveries target resolution reaches PROJECT_ARCHIVED before its confirmation handler', async () => {
+describe('guard core with a held project advisory lock', () => {
+  async function holdKey(key: string) {
+    const client = await pool.connect();
+    let released = false;
+    await client.query('begin');
+const holderKey = projectAdvisoryKey(key);
+    console.log('HOLDER-KEY', holderKey);
+    await client.query('select pg_advisory_xact_lock($1)', [holderKey]);
+    if (key === ids.project) await client.query("update projects set status = 'ARCHIVED' where id = $1", [key]);
+    return {
+      release: async (action: 'commit' | 'rollback') => {
+        if (released) return;
+        released = true;
+        try { await client.query(action); } finally { client.release(); }
+      }
+    };
+  }
+
+  async function waitForUngrantedAdvisory(): Promise<void> {
+    for (let limit = 0; limit < 200; limit += 1) {
+      const { rows } = await pool.query(`
+        select 1 from pg_locks
+         where locktype = 'advisory' and granted = false
+           and database = (select oid from pg_database where datname = current_database())
+      `);
+      if (rows.length > 0) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error('guarded transaction did not expose an ungranted advisory lock');
+  }
+
+  it.each([
+    ['M3/M4: seven-po-like transaction', 'seven_purchase_orders'],
+    ['M3/M4: child-id film-delivery-like transaction', 'film_supply_orders']
+  ] as const)('%s waits while the lock is held, then refuses after archive commits', async (_label, table) => {
+    const { withProjectWriteGuard, runWithProjectWriteScope, ProjectArchivedError, projectAdvisoryKey } = await import('../apps/api/src/project-context.js');
+    const source = { transaction: db.transaction.bind(db) };
+    const guarded = withProjectWriteGuard(source as any);
+    const holder = await holdKey(ids.project);
+    try {
+      const promise = runWithProjectWriteScope({ projectId: ids.project, allowArchived: false }, () => guarded.transaction(async (tx: any) => {
+        const before = await tx.execute(sql`select status::text as status, ${projectAdvisoryKey(ids.project)} as key from projects where id = ${ids.project}`);
+        return { status: before.rows[0]?.status, key: before.rows[0]?.key };
+      }));
+      await waitForUngrantedAdvisory();
+      await holder.release('commit');
+      await promise.then(
+        (value) => { throw new Error(`resolved instead of archived: ${JSON.stringify(value)}`); },
+        (error) => {
+          expect(error).toBeInstanceOf(ProjectArchivedError);
+        }
+      );
+      const count = await pool.query(`select count(*)::int as n from ${table} where project_id = $1`, [ids.project]);
+      expect(count.rows[0].n).toBe(0);
+    } finally {
+      await holder.release('commit');
+    }
+  });
+
+  it('M6: allowArchived=true still takes the lock and reaches the guarded callback after archive commits', async () => {
+    const { withProjectWriteGuard, runWithProjectWriteScope, projectAdvisoryKey } = await import('../apps/api/src/project-context.js');
+    const source = { transaction: db.transaction.bind(db) };
+    const guarded = withProjectWriteGuard(source as any);
+    const holder = await holdKey(ids.project);
+    let reached = false;
+    try {
+      const promise = runWithProjectWriteScope({ projectId: ids.project, allowArchived: true }, () => guarded.transaction(async () => {
+        reached = true;
+        return 'reached';
+      }));
+      await waitForUngrantedAdvisory();
+      await holder.release('commit');
+      await expect(promise).resolves.toBe('reached');
+      expect(reached).toBe(true);
+    } finally {
+      await holder.release('commit');
+    }
+  });
+});
+
+describe('archived project direct-write gate', () => {
+  it('seven-po creation under an archived project answers 409 PROJECT_ARCHIVED and stores nothing', async () => {
+    expect((await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: false })).status).toBe(200);
+    const before = await pool.query('select count(*)::int as n from seven_purchase_orders where project_id = $1', [ids.project]);
+    const answer = await post('admin', `/api/projects/${ids.project}/seven-purchase-orders`, { poNumber: `ARCHIVED-${tag()}` });
+    expect(answer.status).toBe(409);
+    expect(answer.body).toMatchObject({ code: 'PROJECT_ARCHIVED' });
+    const after = await pool.query('select count(*)::int as n from seven_purchase_orders where project_id = $1', [ids.project]);
+    expect(after.rows[0].n).toBe(before.rows[0].n);
+    await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: true });
+  });
+});
+
+describe('archived project write guard', () => {
+  /** Hold the project's advisory lock on a separate client, before the route transaction starts. */
+  async function holdProjectLock(): Promise<{ release: (action: 'commit' | 'rollback') => Promise<void>; client: any }> {
+    const client = await pool.connect();
+    let released = false;
+    await client.query('begin');
+    await client.query('select pg_advisory_xact_lock($1)', [projectAdvisoryKey(ids.project)]);
+    return {
+      client,
+      release: async (action) => {
+        if (released) return;
+        released = true;
+        try { await client.query(action); } finally { client.release(); }
+      }
+    };
+  }
+
+  /** Poll pg_locks for an ungranted advisory waiter; never rely on a fixed request delay. */
+  async function waitForAdvisoryWaiter(holder?: { client: any }): Promise<void> {
+    const deadline = Date.now() + 2_000;
+    let lastRows: any[] = [];
+    while (Date.now() < deadline) {
+      const { rows } = await pool.query(`
+        select locktype, database, granted, mode, pid, objid, classid
+          from pg_locks
+         where locktype = 'advisory'
+           or granted = false
+      `);
+      lastRows = rows;
+      if (rows.some((row: any) => row.locktype === 'advisory' && row.granted === false)) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`the route transaction did not wait for the project advisory lock: ${JSON.stringify(lastRows)}`);
+  }
+
+  async function expectArchivedAfterHolderCommit(
+    promise: ReturnType<typeof post>,
+    holder: Awaited<ReturnType<typeof holdProjectLock>>,
+    table: string
+  ): Promise<void> {
+    await waitForAdvisoryWaiter();
+    await pool.query("update projects set status = 'ARCHIVED' where id = $1", [ids.project]);
+    await holder.release('commit');
+    const [answer, count] = await Promise.all([
+      promise,
+      pool.query(`select count(*)::int as n from ${table} where project_id = $1`, [ids.project])
+    ]);
+    expect(answer.status).toBe(409);
+    expect(answer.body).toMatchObject({ code: 'PROJECT_ARCHIVED' });
+    if (table === 'seven_purchase_orders') expect(count.rows[0].n).toBe(0);
+  }
+
+  beforeEach(async () => {
+    await pool.query("update projects set status = 'DRAFT' where id = $1", [ids.project]);
+    await pool.query('delete from seven_purchase_orders where project_id = $1', [ids.project]);
+  });
+
+  it('a completed write wins the lock; the later stop archives after it', async () => {
+    const path = `/api/projects/${ids.project}/seven-purchase-orders`;
+    const created = await post('admin', path, { poNumber: 'LOCK-WRITE-FIRST' });
+    expect(created.status).toBe(201);
+    const stopped = await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: false });
+    expect(created.status).toBe(201);
+    expect(stopped.status).toBe(200);
+    expect((await projectState())?.status).toBe('ARCHIVED');
+    expect(await pool.query('select count(*)::int as n from seven_purchase_orders where project_id = $1', [ids.project])).toMatchObject({ rows: [{ n: 1 }] });
+    await pool.query('delete from seven_purchase_orders where project_id = $1', [ids.project]);
+    await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: true });
+  });
+
+  it('film-delivery target resolution reaches PROJECT_ARCHIVED before its confirmation handler', async () => {
     const orderId = uuidv7();
     const lineId = uuidv7();
     const deliveryId = uuidv7();
@@ -367,6 +533,58 @@ describe('activation account and race rules', () => {
     expect((await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: true })).status).toBe(200);
     expect((await patch('admin', `/api/projects/${ids.projectOther}/activation`, { isActive: true })).status).toBe(200);
     expect(await projectState()).toMatchObject({ status: 'DRAFT' });
+  });
+
+});
+
+describe('archived resolver-family sweep', () => {
+  it('every resolver family answers PROJECT_ARCHIVED before its handler', async () => {
+    const now = new Date();
+    const sevenPoId = uuidv7(); const preOrderId = uuidv7(); const orderId = uuidv7(); const lineId = uuidv7();
+    const fillingOrderId = uuidv7(); const fillingLineId = uuidv7(); const fillingDeliveryId = uuidv7();
+        const makerPoId = uuidv7(); const makerEventId = uuidv7(); const deliveryId = uuidv7();
+    await db.insert(sevenPurchaseOrders).values({ id: sevenPoId, projectId: ids.project, poNumber: `SWEEP-PO-${tag()}`, createdByUserId: ids.admin, createdAt: now, updatedAt: now } as any);
+    await db.insert(preOrderReferences).values({ id: preOrderId, projectId: ids.project, referenceCode: `SWEEP-PRE-${tag()}`, createdByUserId: ids.admin, createdAt: now, updatedAt: now } as any);
+    await db.insert(filmSupplyOrders).values({ id: orderId, projectId: ids.project, code: `SWEEP-FILM-${tag()}`, status: 'DRAFT', createdByUserId: ids.admin, createdAt: now, updatedAt: now } as any);
+    await db.insert(filmSupplyOrderLines).values({ id: lineId, filmSupplyOrderId: orderId, lineNumber: 1, description: 'sweep', orderedQuantity: '1', unit: 'rolls', createdAt: now, updatedAt: now } as any);
+    await db.insert(filmDeliveries).values({ id: deliveryId, filmSupplyOrderId: orderId, filmSupplyOrderLineId: lineId, unit: 'rolls', deliveredQuantity: '1', deliverySequence: 1, deliveredAt: now } as any);
+    await db.insert(fillingOrders).values({ id: fillingOrderId, projectId: ids.project, code: `SWEEP-FILL-${tag()}`, createdByUserId: ids.admin, createdAt: now, updatedAt: now } as any);
+    await db.insert(fillingOrderLines).values({ id: fillingLineId, fillingOrderId, lineNumber: 1, description: 'sweep', orderedQuantity: '1', unit: 'pods', createdAt: now, updatedAt: now } as any);
+    await db.insert(fillingDeliveries).values({ id: fillingDeliveryId, fillingOrderId, fillingOrderLineId: fillingLineId, unit: 'pods', deliveredQuantity: '1', deliverySequence: 1, deliveredAt: now } as any);
+    expect((await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: false })).status).toBe(200);
+    const routes: Array<[string, unknown]> = [
+      [`/api/projects/${ids.project}/seven-purchase-orders`, { poNumber: 'SWEEP' }],
+      [`/api/projects/${ids.project}/pre-order-references`, { code: 'SWEEP' }],
+      [`/api/projects/${ids.project}/film-supply-orders`, { paymentTerms: 'undetermined' }],
+      [`/api/projects/${ids.project}/filling-orders`, {}],
+      [`/api/projects/${ids.project}/commission-readiness`, {}],
+      [`/api/projects/${ids.project}/documents`, {}],
+      [`/api/projects/${ids.project}/assignments`, {}],
+      [`/api/seven-purchase-orders/${sevenPoId}/verification-checklist`, {}],
+      [`/api/seven-purchase-orders/${sevenPoId}/supply-orders`, {}],
+      [`/api/pre-order-references/${preOrderId}/promote-official`, {}],
+      [`/api/film-supply-orders/${orderId}/lines`, {}],
+      [`/api/film-supply-orders/${orderId}/deliveries`, {}],
+      [`/api/film-supply-orders/${orderId}/transitions`, {}],
+      [`/api/film-supply-orders/${orderId}/auto-advance`, {}],
+      [`/api/film-supply-orders/${orderId}/hold-release`, {}],
+      [`/api/film-supply-orders/${orderId}/cancellation-review-resolve`, {}],
+      [`/api/film-supply-orders/${orderId}/receipt-assumption`, {}],
+      [`/api/film-supply-orders/${orderId}/artwork-revisions`, {}],
+      [`/api/film-supply-orders/${orderId}/maker-purchase-orders`, {}],
+      [`/api/film-supply-orders/${orderId}/payment-confirmation`, {}],
+      [`/api/film-deliveries/${deliveryId}/confirmation`, {}],
+      [`/api/filling-orders/${fillingOrderId}/lines`, {}],
+      [`/api/filling-orders/${fillingOrderId}/deliveries`, {}],
+      [`/api/filling-deliveries/${fillingDeliveryId}/confirmation`, {}],
+      [`/api/film-supply-orders/${orderId}/payment-confirmation`, {}]
+    ];
+    for (const [index, [path, body]] of routes.entries()) {
+      const answer = await post('admin', path, body);
+      expect(answer.status, `${index}:${path} => ${answer.text}`).toBe(409);
+      expect(answer.body, path).toMatchObject({ code: 'PROJECT_ARCHIVED' });
+    }
+    await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: true });
   });
 
 });

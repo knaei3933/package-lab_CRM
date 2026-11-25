@@ -6,13 +6,14 @@ import { createApp } from '../apps/api/src/app.js';
 import { issueToken, SESSION_COOKIE, sessionTokenHashForRole } from '../apps/api/src/auth.js';
 
 const databaseUrl = process.env.DATABASE_URL;
-const host = '127.0.0.1';
-const port = Number(process.env.PROJECT_CONCURRENCY_PORT ?? 3370);
-if (!databaseUrl?.includes('kanei_crm_p7projeditfix_20261125')) {
-  throw new Error('set DATABASE_URL to the p7-projedit concurrency scratch database');
+const host = process.env.PROJECT_CONCURRENCY_HOST ?? '127.0.0.1';
+const port = Number(process.env.PROJECT_CONCURRENCY_PORT);
+if (!databaseUrl) throw new Error('DATABASE_URL is required');
+if (!databaseUrl.startsWith('postgresql://') || /kanei_crm_mvp(\?|$)/.test(databaseUrl)) {
+  throw new Error('DATABASE_URL must point to a private scratch database, not the demo database');
 }
 if (!Number.isInteger(port) || port < 3370 || port > 3379) {
-  throw new Error('set PROJECT_CONCURRENCY_PORT to 3370..3379');
+  throw new Error('PROJECT_CONCURRENCY_PORT is required and must be 3370..3379');
 }
 
 const { db, pool } = createDatabase(databaseUrl);

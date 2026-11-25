@@ -90,7 +90,7 @@ export async function OrdersScreen({ projectId, projectCode }: ProjectScreenProp
       <header>
         <Heading level={1}>発注の一覧</Heading>
         {archived ? <ProjectArchivedBanner /> : null}
-        <ProjectProgress workspace={workspace} role={role} currentPath="/orders" projectCode={projectCode} allowLinks={!archived} />
+        <ProjectProgress workspace={workspace} role={role} currentPath="/orders" projectCode={projectCode} allowLinks={!archived} archived={archived} />
         <ViewerPageNotice role={role} />
         {workspace.project ? (
           <Text as="p" type="supporting">
