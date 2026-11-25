@@ -74,8 +74,12 @@ export interface ConfirmOptions {
   title: string;
   /** What happens and whether it can be undone. */
   body: string;
+  /** Korean gloss shown in the bilingual / Korean modes (P1 R29). */
+  bodyKo?: string | undefined;
   /** Defaults to the submit button's label. */
   confirmLabel?: string | undefined;
+  confirmLabelKo?: string | undefined;
+  cancelLabelKo?: string | undefined;
   tone?: FormTone | undefined;
   /** Field names whose current values the dialog lists (select → option text, checkbox → はい). */
   summaryFields?: string[] | undefined;
@@ -723,8 +727,11 @@ export function FeedbackForm({ action, state, pending, onReset, confirm, dialogD
           open={held !== null}
           title={(held ?? dialogDefaults)?.options.title ?? ''}
           body={(held ?? dialogDefaults)?.options.body ?? ''}
+          bodyKo={(held ?? dialogDefaults)?.options.bodyKo}
           summary={held?.summary ?? []}
           confirmLabel={(held ?? dialogDefaults)?.confirmLabel ?? ''}
+          confirmLabelKo={(held ?? dialogDefaults)?.options.confirmLabelKo}
+          cancelLabelKo={(held ?? dialogDefaults)?.options.cancelLabelKo}
           tone={(held ?? dialogDefaults)?.options.tone}
           onConfirm={onConfirm}
           onCancel={onCancel}

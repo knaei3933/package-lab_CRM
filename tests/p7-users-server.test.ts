@@ -196,6 +196,23 @@ describe('authorization and representative-only read', () => {
     const target = answer.body.users.find((row: any) => row.id === ids.target);
     expect(target).toMatchObject({ isActive: true, role: 'staff', assignmentCount: 1 });
   });
+
+  it('omits logically deleted users from the directory', async () => {
+    const deletedId = uuidv7();
+    const username = `deleted.directory.${tag()}`;
+    await db.insert(users).values({
+      id: deletedId,
+      username,
+      passwordHash: 'not-a-login-hash',
+      displayName: '削除済み一覧外',
+      role: 'staff',
+      isActive: true,
+      deletedAt: new Date(Date.now() - 1000)
+    } as any);
+    const answer = await get('admin', '/api/users');
+    expect(answer.status).toBe(200);
+    expect(answer.body.users.some((row: any) => row.id === deletedId || row.username === username)).toBe(false);
+  });
 });
 
 describe('create user', () => {
@@ -274,6 +291,18 @@ describe('create user', () => {
     expect((await pool.query('select count(*)::int as n from audit_events')).rows[0].n).toBe(auditBefore);
   });
 
+  it('rejects invisible and bidi control characters in display names like customer identities', async () => {
+    const before = (await pool.query('select count(*)::int as n from users')).rows[0].n;
+    const auditBefore = (await pool.query('select count(*)::int as n from audit_events')).rows[0].n;
+    for (const displayName of ['zero\u200bwidth', 'right\u202eoverride', 'nul\u0000byte']) {
+      const answer = await post('admin', '/api/users', { username: `identity-control-${tag()}`, displayName, role: 'staff' });
+      expect(answer.status, JSON.stringify({ displayName: encodeURIComponent(displayName) })).toBe(422);
+      expect(answer.body).toMatchObject({ code: 'VALIDATION_FAILED', field: 'displayName' });
+    }
+    expect((await pool.query('select count(*)::int as n from users')).rows[0].n).toBe(before);
+    expect((await pool.query('select count(*)::int as n from audit_events')).rows[0].n).toBe(auditBefore);
+  });
+
   it('refuses a stored/replayed Idempotency-Key on the password-returning create path', async () => {
     const answer = await request('POST', '/api/users', { username: `key.user.${tag()}`, displayName: 'キー', role: 'staff' }, { cookie: `${SESSION_COOKIE}=${tokens.admin}`, 'Idempotency-Key': `users-key-${tag()}` });
     expect(answer.status).toBe(400);
@@ -334,6 +363,54 @@ describe('suspend, resume, sessions and assignments', () => {
 });
 
   describe('password reset', () => {
+  it('refuses an admin target without changing the hash or writing a reset audit row', async () => {
+    const [admin] = await pool.query('select password_hash from users where id = $1', [ids.admin]).then(({ rows }) => rows);
+    const auditBefore = (await auditRows(ids.admin)).filter((entry) => entry.action === 'USER_PASSWORD_RESET').length;
+    const answer = await post('admin', `/api/users/${ids.admin}/password-reset`, {});
+    expect(answer.status).toBe(422);
+    expect(answer.body).toMatchObject({ code: 'USER_ADMIN_TARGET_FORBIDDEN' });
+    const [after] = await pool.query('select password_hash from users where id = $1', [ids.admin]).then(({ rows }) => rows);
+    expect(after.password_hash).toBe(admin.password_hash);
+    expect((await auditRows(ids.admin)).filter((entry) => entry.action === 'USER_PASSWORD_RESET')).toHaveLength(auditBefore);
+  });
+
+  it('refuses password reset for a suspended user before changing credentials', async () => {
+    const created = await post('admin', '/api/users', { username: `inactive.reset.${tag()}`, displayName: '停止reset', role: 'viewer' });
+    expect(created.status).toBe(201);
+    expect((await post('admin', `/api/users/${created.body.user.id}/deactivate`, {})).status).toBe(200);
+    const [before] = await pool.query('select password_hash, is_active from users where id = $1', [created.body.user.id]).then(({ rows }) => rows);
+    const answer = await post('admin', `/api/users/${created.body.user.id}/password-reset`, {});
+    expect(answer.status).toBe(422);
+    expect(answer.body).toMatchObject({ code: 'USER_INACTIVE' });
+    const [after] = await pool.query('select password_hash, is_active from users where id = $1', [created.body.user.id]).then(({ rows }) => rows);
+    expect(after.password_hash).toBe(before.password_hash);
+    expect(after.is_active).toBe(false);
+    expect((await auditRows(created.body.user.id)).some((entry) => entry.action === 'USER_PASSWORD_RESET')).toBe(false);
+  });
+
+  it('rolls the body and audit back together when the deactivation audit cannot be written', async () => {
+    const created = await post('admin', '/api/users', { username: `audit.atomic.${tag()}`, displayName: '監査同時', role: 'staff' });
+    expect(created.status).toBe(201);
+    const userId = created.body.user.id;
+    await db.execute(sql`
+      create or replace function p7_users_fail_deactivate_audit() returns trigger language plpgsql as $$
+      begin raise exception 'p7 users audit atomicity fixture'; end $$;
+      drop trigger if exists p7_users_fail_deactivate_audit on audit_events;
+      create trigger p7_users_fail_deactivate_audit before insert on audit_events
+      for each row when (new.entity_type = 'user_account' and new.action = 'USER_DEACTIVATED')
+      execute function p7_users_fail_deactivate_audit()
+    `);
+    try {
+      const answer = await post('admin', `/api/users/${userId}/deactivate`, {});
+      expect(answer.status).toBe(500);
+      const [row] = await pool.query('select is_active from users where id = $1', [userId]).then(({ rows }) => rows);
+      expect(row.is_active).toBe(true);
+      expect((await auditRows(userId)).some((entry) => entry.action === 'USER_DEACTIVATED')).toBe(false);
+    } finally {
+      await db.execute(sql`drop trigger if exists p7_users_fail_deactivate_audit on audit_events; drop function if exists p7_users_fail_deactivate_audit()`);
+    }
+  });
+
   it('returns a one-time no-store password, revokes every live session, and does not clear login lockout history', async () => {
     const now = new Date();
     await insertSession('staff', ids.target);
@@ -396,6 +473,48 @@ describe('role change', () => {
     expect(audit.at(-1)).toMatchObject({ action: 'USER_ROLE_CHANGED', actor_user_id: ids.admin });
     expect(audit.at(-1)!.before_state.role).toBe('auditor');
     expect(audit.at(-1)!.after_state.role).toBe('staff');
+  });
+
+  it('keeps sessions across non-auditor role changes and ends them when a user becomes auditor', async () => {
+    const createTarget = async (displayName: string, role: 'staff' | 'viewer' | 'auditor') => {
+      const created = await post('admin', '/api/users', { username: `role.session.${tag()}`, displayName, role });
+      expect(created.status).toBe(201);
+      return { id: created.body.user.id as string };
+    };
+    const seedSession = async (userId: string, role: 'staff' | 'viewer' | 'auditor') => {
+      const { token, tokenHash } = issueToken();
+      await db.insert(sessions).values({
+        id: uuidv7(),
+        userId,
+        tokenHash: sessionTokenHashForRole(tokenHash, role),
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000)
+      });
+      return token;
+    };
+    const sessionFor = async (token: string) => {
+      const response = await app.request('/api/me', { headers: { cookie: `${SESSION_COOKIE}=${token}` } });
+      let body: any = null;
+      try { body = await response.clone().json(); } catch { body = null; }
+      return { status: response.status, body };
+    };
+    const staffToAuditor = await createTarget('staff to auditor', 'staff');
+    const viewerToAuditor = await createTarget('viewer to auditor', 'viewer');
+    const auditorToViewer = await createTarget('auditor to viewer', 'auditor');
+    const staffToViewer = await createTarget('staff to viewer', 'staff');
+    const staffAuditorToken = await seedSession(staffToAuditor.id, 'staff');
+    const viewerAuditorToken = await seedSession(viewerToAuditor.id, 'viewer');
+    const auditorViewerToken = await seedSession(auditorToViewer.id, 'auditor');
+    const staffViewerToken = await seedSession(staffToViewer.id, 'staff');
+
+    expect(await patch('admin', `/api/users/${staffToAuditor.id}/role`, { role: 'auditor' }, `staff-auditor-${tag()}`)).toMatchObject({ status: 200 });
+    expect(await patch('admin', `/api/users/${viewerToAuditor.id}/role`, { role: 'auditor' }, `viewer-auditor-${tag()}`)).toMatchObject({ status: 200 });
+    expect((await sessionFor(staffAuditorToken)).status).toBe(401);
+    expect((await sessionFor(viewerAuditorToken)).status).toBe(401);
+
+    expect(await patch('admin', `/api/users/${auditorToViewer.id}/role`, { role: 'viewer' }, `auditor-viewer-${tag()}`)).toMatchObject({ status: 200 });
+    expect(await patch('admin', `/api/users/${staffToViewer.id}/role`, { role: 'viewer' }, `staff-viewer-${tag()}`)).toMatchObject({ status: 200 });
+    expect(await sessionFor(auditorViewerToken)).toMatchObject({ status: 200, body: { role: 'viewer' } });
+    expect(await sessionFor(staffViewerToken)).toMatchObject({ status: 200, body: { role: 'viewer' } });
   });
 
   it('serializes concurrent lifecycle writes without losing the audit boundary or corrupting state', async () => {

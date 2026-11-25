@@ -1,6 +1,7 @@
 'use client';
 
-import { useActionState, useId } from 'react';
+import { useActionState, useId, useRef, useState } from 'react';
+import { ConfirmDialog } from './ConfirmDialog';
 import { ActionForm, type FormAction } from './ActionForm';
 import type { ConfirmOptions } from './form-feedback';
 import type { ActionState } from '../lib/types';
@@ -13,6 +14,20 @@ const ROLES = [
 
 function Ko({ children }: { children: string }) {
   return <span className="p7-users-ko" lang="ko">{children}</span>;
+}
+
+/** Keep the decision sentence and its Korean gloss in one testable helper. */
+export function roleChangeConfirmText(displayName: string, nextRole: string) {
+  const auditor = nextRole === 'auditor';
+  return {
+    title: `${displayName} の役割を変えますか？`,
+    body: auditor
+      ? '次のリクエストから、すぐ新しい役割で判断されます。監査（auditor）に変えると、その人はログインしなおしになります。'
+      : '次のリクエストから、すぐ新しい役割で判断されます。',
+    bodyKo: auditor
+      ? '다음 요청부터 바로 새 역할로 판단합니다. 감사(auditor)로 바꾸면 그 사용자는 다시 로그인해야 합니다.'
+      : '다음 요청부터 바로 새 역할로 판단합니다.'
+  };
 }
 
 export function PasswordOnce({ password }: { password: string }) {
@@ -74,17 +89,25 @@ export function UserResetForm({ userId, displayName, action }: {
 }) {
   const [state, formAction, pending] = useActionState(action, null);
   const password = state?.ok && typeof state.oneTimePassword === 'string' ? state.oneTimePassword : null;
+  const formRef = useRef<HTMLFormElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
   return (
     <form
+      ref={formRef}
       action={formAction}
       className="p7-users-inline-form"
       aria-busy={pending}
       onSubmit={(event) => {
-        if (!window.confirm(`${displayName} のパスワードを出しなおしますか？\n今のログインはすべて切れます。`)) event.preventDefault();
+        if (!confirmOpen) {
+          event.preventDefault();
+          setConfirmOpen(true);
+        }
       }}
     >
       <input type="hidden" name="userId" value={userId} />
       <button
+        ref={buttonRef}
         type="submit"
         className="p7-users-button p7-users-button-subtle"
         disabled={pending}
@@ -95,6 +118,25 @@ export function UserResetForm({ userId, displayName, action }: {
       {state && !state.ok ? <p className="p7-users-error" role="alert">{state.message}</p> : null}
       {state?.ok ? <p className="p7-users-ok">{state.message}</p> : null}
       {password ? <PasswordOnce password={password} /> : null}
+      <ConfirmDialog
+        open={confirmOpen}
+        title={`${displayName} のパスワードを出しなおしますか？`}
+        body="今のログインはすべて切れます。新しいパスワードは、確認後に一度だけ表示します。"
+        bodyKo="현재 로그인은 모두 종료됩니다. 새 비밀번호는 확인 후 한 번만 표시됩니다."
+        summary={[]}
+        confirmLabel="出しなおす"
+        confirmLabelKo="재발급"
+        cancelLabelKo="취소"
+        tone="danger"
+        onConfirm={() => {
+          setConfirmOpen(false);
+          formRef.current?.requestSubmit();
+        }}
+        onCancel={() => {
+          setConfirmOpen(false);
+          buttonRef.current?.focus();
+        }}
+      />
     </form>
   );
 }
@@ -139,10 +181,15 @@ export function UserRoleForm({ userId, displayName, currentRole, action }: {
   currentRole: string;
   action: FormAction;
 }) {
+  const [selectedRole, setSelectedRole] = useState(currentRole);
+  const confirmText = roleChangeConfirmText(displayName, selectedRole);
   const confirm: ConfirmOptions = {
-    title: `${displayName} の役割を変えますか？`,
-    body: '次のリクエストから、すぐ新しい役割で判断されます。',
-    confirmLabel: '役割を変える'
+    title: confirmText.title,
+    body: confirmText.body,
+    bodyKo: confirmText.bodyKo,
+    confirmLabel: '役割を変える',
+    confirmLabelKo: '역할 변경',
+    cancelLabelKo: '취소'
   };
   return (
     <ActionForm
@@ -156,7 +203,7 @@ export function UserRoleForm({ userId, displayName, currentRole, action }: {
     >
       <label className="p7-users-inline-field">
         <span className="visually-hidden">{`${displayName} の役割`}</span>
-        <select name="role" defaultValue={currentRole} required>
+        <select name="role" value={selectedRole} onChange={(event) => setSelectedRole(event.currentTarget.value)} required>
           {ROLES.map((role) => <option key={role.value} value={role.value}>{role.label}（{role.ko}）</option>)}
         </select>
       </label>

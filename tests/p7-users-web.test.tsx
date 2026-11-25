@@ -27,6 +27,7 @@ const navigation = await import('../apps/web/src/lib/navigation.js');
 const page = await import('../apps/web/src/app/users/page.js');
 const actions = await import('../apps/web/src/app/users-actions.js');
 const forms = await import('../apps/web/src/components/UserForms.js');
+const { RenderedContextProvider } = await import('../apps/web/src/components/RenderedContext.js');
 
 const render = (node: ReactNode) => renderToStaticMarkup(node).replaceAll('<!-- -->', '');
 const visible = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
@@ -125,6 +126,34 @@ describe('/users screen and actions', () => {
     );
     expect(html).toContain('aria-label="合成担当 のパスワードを出しなおす"');
     expect(html).toContain('合成担当 を停止しますか？');
-    expect(await (await import('node:fs/promises')).readFile(new URL('../apps/web/src/app/users/users.css', import.meta.url), 'utf8')).toContain('min-height: 44px');
+    const css = await (await import('node:fs/promises')).readFile(new URL('../apps/web/src/app/users/users.css', import.meta.url), 'utf8');
+    expect(css).toContain('min-height: 44px');
+    expect(css).toContain('overflow-wrap: anywhere');
+    expect(css).toContain('word-break: break-word');
+  });
+
+  it('warns in Japanese and Korean that changing a role to auditor requires a new login', () => {
+    const staff = forms.roleChangeConfirmText('合成担当', 'staff');
+    const auditor = forms.roleChangeConfirmText('合成担当', 'auditor');
+    expect(staff.body).toContain('すぐ新しい役割で判断されます');
+    expect(staff.body).not.toContain('ログインしなおし');
+    expect(auditor.body).toContain('監査（auditor）に変えると、その人はログインしなおしになります');
+    expect(auditor.bodyKo).toContain('감사(auditor)로 바꾸면 그 사용자는 다시 로그인해야 합니다');
+  });
+
+  it('uses the shared ConfirmDialog, not window.confirm, for password reset with Japanese and Korean copy', async () => {
+    const html = render(
+      <RenderedContextProvider value={{ projectId: '', showKorean: true, lang: 'ja-ko' }}>
+        <forms.UserResetForm userId={row.id} displayName={row.displayName} action={actions.resetPasswordAction} />
+      </RenderedContextProvider>
+    );
+    expect(html).toContain('dialog');
+    expect(html).toContain('パスワードを出しなおしますか？');
+    expect(html).toContain('현재 로그인은 모두 종료됩니다');
+    expect(html).toContain('出しなおす');
+    expect(html).toContain('재발급');
+    expect(html).not.toContain('window.confirm');
+    const source = await (await import('node:fs/promises')).readFile(new URL('../apps/web/src/components/UserForms.tsx', import.meta.url), 'utf8');
+    expect(source).not.toContain('window.confirm');
   });
 });
