@@ -418,10 +418,24 @@ describe('payment confirmation does not disturb existing order bookkeeping', () 
       const answerPromise = send('admin', 'POST', `/api/film-supply-orders/${order.id}/payment-confirmation`, {});
       let answered = false;
       answerPromise.then(() => { answered = true; }, () => { answered = true; });
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      // The request has reached the transaction's row wait. Committing a status
-      // change now separates a locked read (fresh CANCELLED -> 422) from an
+      // Wait for evidence that the request itself is waiting on this row, not
+      // just for an arbitrary wall-clock interval. Committing a status change
+      // at that point separates a locked read (fresh CANCELLED -> 422) from an
       // unlocked stale read (old DRAFT -> a forbidden 201).
+      let sawRowWait = false;
+      const waitStarted = Date.now();
+      while (Date.now() - waitStarted < 5000) {
+        const waiting = await client.query(
+          `select 1 as waiting
+             from pg_stat_activity
+            where wait_event_type = 'Lock'
+              and pg_blocking_pids(pid) @> ARRAY[pg_backend_pid()]`
+        );
+        if ((waiting.rowCount ?? 0) > 0) { sawRowWait = true; break; }
+        if (answered) break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(sawRowWait, 'POST did not reach the transaction row wait').toBe(true);
       expect(answered).toBe(false);
       await client.query("update film_supply_orders set status = 'CANCELLED' where id = $1", [order.id]);
       await client.query('commit');
