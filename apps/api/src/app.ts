@@ -1311,16 +1311,6 @@ export function createApp({
     ]));
     if (accountIds.length !== 3) return context.json({ error: '3種類の取引先が必要です', code: 'PROJECT_ACCOUNTS_REQUIRED' }, 422);
 
-    const rows = await db.select().from(accounts).where(inArray(accounts.id, accountIds));
-    if (rows.length !== 3 || rows.some((row) => !row.isActive || row.deletedAt)) {
-      return context.json({ error: '取引先が無効です', code: 'PROJECT_ACCOUNT_INVALID' }, 422);
-    }
-    const roleById = new Map(rows.map((row) => [row.id, row.role] as const));
-    const validRoles = roleById.get(body.endCustomerAccountId) === 'end_customer'
-      && roleById.get(body.sevenAccountId) === 'seven'
-      && roleById.get(body.makerAccountId) === 'maker';
-    if (!validRoles) return context.json({ error: '取引先役割が正しくありません', code: 'PROJECT_ACCOUNT_ROLE_INVALID' }, 422);
-
     const projectId = uuidv7();
     const now = new Date();
     const project = {
@@ -1339,7 +1329,23 @@ export function createApp({
       updatedAt: now
     };
 
-    const outcome = await db.transaction(async (tx) => {
+    // Lock in one ID order with the account lifecycle route, so a stop cannot slip between
+    // this route's read and insert: either creation wins first or it is refused as inactive.
+    const outcome = await db.transaction(async (tx): Promise<
+      { ok: true; project: typeof project } | { ok: false; status: 422; body: Record<string, unknown> }
+    > => {
+      const rows = await tx.select().from(accounts)
+        .where(inArray(accounts.id, [...accountIds].sort()))
+        .orderBy(asc(accounts.id))
+        .for('update');
+      if (rows.length !== 3 || rows.some((row) => !row.isActive || row.deletedAt)) {
+        return { ok: false, status: 422, body: { error: '取引先が無効です', code: 'PROJECT_ACCOUNT_INVALID' } };
+      }
+      const roleById = new Map(rows.map((row) => [row.id, row.role] as const));
+      const validRoles = roleById.get(body.endCustomerAccountId) === 'end_customer'
+        && roleById.get(body.sevenAccountId) === 'seven'
+        && roleById.get(body.makerAccountId) === 'maker';
+      if (!validRoles) return { ok: false, status: 422, body: { error: '取引先役割が正しくありません', code: 'PROJECT_ACCOUNT_ROLE_INVALID' } };
       await tx.insert(projects).values(project);
       await recordAuditEvent(tx, {
         projectId,
@@ -1352,9 +1358,11 @@ export function createApp({
         occurredAt: now,
         requestMetadata: { businessUnit: 'F1', route: 'F1', operation: 'project:create' }
       });
+      return { ok: true, project };
     });
+    if (!outcome.ok) return context.json(outcome.body, outcome.status);
 
-    return context.json(project, 201);
+    return context.json(outcome.project, 201);
   });
 
   // M8-UI3: the list the operator-UI project selector reads. It answers exactly
@@ -3552,7 +3560,9 @@ export function createApp({
               and(
                 isNull(auditEvents.projectId),
                 // P7: the representative also sees the customer's address / telephone changes; the auditor does not (they are not an approval fact).
-                inArray(auditEvents.action, user.role === 'admin' ? ['PARTNER_CONTACT_EMAIL_UPDATED', 'PARTNER_PROFILE_UPDATED'] : ['PARTNER_CONTACT_EMAIL_UPDATED']),
+                inArray(auditEvents.action, user.role === 'admin'
+                  ? ['PARTNER_CONTACT_EMAIL_UPDATED', 'PARTNER_PROFILE_UPDATED', 'PARTNER_IDENTITY_UPDATED', 'PARTNER_ACTIVATION_UPDATED']
+                  : ['PARTNER_CONTACT_EMAIL_UPDATED']),
                 inArray(auditEvents.entityId, [project.endCustomerAccountId, project.sevenAccountId].filter((id): id is string => typeof id === 'string'))
               )
             )

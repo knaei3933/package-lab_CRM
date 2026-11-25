@@ -326,6 +326,8 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
   PARTNER_ACCOUNT_INVALID: '顧客の名前（200 文字まで）を入力してください。取引先コードは 64 文字までです',
   PARTNER_PROFILE_INVALID: '郵便番号は 7 桁の数字、電話番号は数字とハイフン、住所は 300 文字まで（改行・タブは空白に直す。他の制御文字は不可）で入力してください',
   PARTNER_ACCOUNT_DUPLICATE: '同じ名前の顧客、または同じ取引先コードがすでに登録されています。一覧で確認してください',
+  // ---- P7 partner lifecycle: a customer with work still open cannot be stopped
+  PARTNER_HAS_OPEN_PROJECTS: '終わっていない案件があるため、この顧客を使用停止にできません',
   // ---- P5 R1: a rejected approval evidence (representative queue, stuck)
   APPROVAL_EVIDENCE_REJECTED: '却下された承認証跡があります。別の承認書類で承認を記録し直してください',
   // ---- P5 round 3 (p5-int review2 H-R2-1): not a code a request is refused with — the reason a held evidence waits

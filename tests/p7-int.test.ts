@@ -390,6 +390,122 @@ describe('rename and external code', () => {
   });
 });
 
+describe('stop and restart a customer', () => {
+  it('refuses stopping a customer that has DRAFT / ACTIVE work, allows it after ARCHIVED, hides it from the selectable default list, and restarts it', async () => {
+    const stopped = await patch('admin', `/api/partner-accounts/${ids.customer}/activation`, { isActive: false });
+    expect(stopped.status).toBe(409);
+    expect(stopped.body).toMatchObject({ code: 'PARTNER_HAS_OPEN_PROJECTS' });
+    expect((await dbAccount(ids.customer)).is_active).toBe(true);
+    await pool.query("update projects set status = 'ACTIVE' where id = $1", [ids.projectA]);
+    expect((await patch('admin', `/api/partner-accounts/${ids.customer}/activation`, { isActive: false })).body.code).toBe('PARTNER_HAS_OPEN_PROJECTS');
+    await pool.query("update projects set status = 'DRAFT' where id = $1", [ids.projectA]);
+    expect((await auditRows(ids.customer)).some((entry) => entry.action === 'PARTNER_ACTIVATION_UPDATED')).toBe(false);
+
+    const customer = await createCustomer();
+    const now = new Date();
+    await db.insert(projects).values({
+      id: uuidv7(), code: `P7-ARCH-${tag()}`, name: '合成P7完了案件', businessUnit: 'F1', route: 'F1', leadSource: 'KANEI', status: 'ARCHIVED',
+      endCustomerAccountId: customer.id, sevenAccountId: ids.seven, makerAccountId: ids.maker, createdByUserId: ids.admin, createdAt: now, updatedAt: now
+    } as any);
+    await pool.query('update projects set status = $2 where id = $1', [customer.id, 'ARCHIVED']);
+    const stop = await patch('admin', `/api/partner-accounts/${customer.id}/activation`, { isActive: false });
+    expect(stop.status, stop.text).toBe(200);
+    expect(stop.body).toMatchObject({ isActive: false, changed: true });
+    expect((await dbAccount(customer.id)).is_active).toBe(false);
+    const selectable = await get('admin', '/api/partner-accounts');
+    expect(selectable.body.accounts.some((row: any) => row.id === customer.id)).toBe(false);
+    const withInactive = await get('admin', '/api/partner-accounts?includeInactive=true');
+    expect(withInactive.body.accounts.find((row: any) => row.id === customer.id)).toMatchObject({ isActive: false, name: customer.name });
+    const audit = (await auditRows(customer.id)).filter((entry) => entry.action === 'PARTNER_ACTIVATION_UPDATED');
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ before_state: { isActive: true }, after_state: { isActive: false } });
+
+    const restart = await patch('admin', `/api/partner-accounts/${customer.id}/activation`, { isActive: true });
+    expect(restart.status).toBe(200);
+    expect((await dbAccount(customer.id)).is_active).toBe(true);
+    expect((await get('admin', '/api/partner-accounts')).body.accounts.some((row: any) => row.id === customer.id)).toBe(true);
+    expect((await auditRows(customer.id)).filter((entry) => entry.action === 'PARTNER_ACTIVATION_UPDATED')).toHaveLength(2);
+  });
+
+  it('an inactive customer cannot become a new project; seven and maker targets are not customer lifecycle routes', async () => {
+    const customer = await createCustomer();
+    await patch('admin', `/api/partner-accounts/${customer.id}/activation`, { isActive: false });
+    const refused = await post('admin', '/api/projects', {
+      code: `P7-INACTIVE-${tag()}`, name: '停止顧客の新規', route: 'F1',
+      endCustomerAccountId: customer.id, sevenAccountId: ids.seven, makerAccountId: ids.maker
+    });
+    expect(refused.status).toBe(422);
+    expect(refused.body).toMatchObject({ code: 'PROJECT_ACCOUNT_INVALID' });
+    for (const id of [ids.seven, ids.maker, uuidv7()]) {
+      expect((await patch('admin', `/api/partner-accounts/${id}/activation`, { isActive: false })).status).toBe(404);
+      expect((await patch('admin', `/api/partner-accounts/${id}/identity`, { name: 'x', externalCode: null })).status).toBe(404);
+    }
+  });
+
+  it('stopping and project creation are serialized: exactly one wins, and the database agrees with the answer', async () => {
+    const customer = await createCustomer();
+    const code = `P7-RACE-${tag()}`;
+    const [created, stopped] = await Promise.all([
+      post('admin', '/api/projects', {
+        code, name: '停止と競合', route: 'F1',
+        endCustomerAccountId: customer.id, sevenAccountId: ids.seven, makerAccountId: ids.maker
+      }, `project-race-${tag()}`),
+      patch('admin', `/api/partner-accounts/${customer.id}/activation`, { isActive: false }, `stop-race-${tag()}`)
+    ]);
+    expect([created.status, stopped.status]).not.toEqual([201, 200]);
+    const project = await db.select({ id: projects.id }).from(projects).where(eq(projects.code, code));
+    if (created.status === 201) {
+      expect(stopped.status).toBe(409);
+      expect(project).toHaveLength(1);
+      expect((await dbAccount(customer.id)).is_active).toBe(true);
+    } else {
+      expect(created.status).toBe(422);
+      expect(stopped.status).toBe(200);
+      expect(project).toHaveLength(0);
+      expect((await dbAccount(customer.id)).is_active).toBe(false);
+    }
+  });
+
+  it('anonymous and non-representative roles cannot read identity / activation routes; new rows stay out of non-admin project history', async () => {
+    const created = await createCustomer();
+    const attempts: Array<[Role | null, string, string, unknown]> = [
+      [null, 'PATCH', `/api/partner-accounts/${created.id}/identity`, { name: 'x', externalCode: null }],
+      [null, 'PATCH', `/api/partner-accounts/${created.id}/activation`, { isActive: false }],
+      ...(['staff', 'viewer', 'auditor'] as const).flatMap((role): Array<[Role, string, string, unknown]> => [
+        [role, 'PATCH', `/api/partner-accounts/${created.id}/identity`, { name: 'x', externalCode: null }],
+        [role, 'PATCH', `/api/partner-accounts/${created.id}/activation`, { isActive: false }]
+      ])
+    ];
+    const accountsBefore = (await pool.query('select count(*)::int as n from accounts')).rows[0].n;
+    const auditBefore = (await pool.query('select count(*)::int as n from audit_events')).rows[0].n;
+    for (const [role, method, url, body] of attempts) {
+      const answer = await send(role, method, url, body);
+      expect(answer.status, `${role} ${method} ${url}`).toBe(role === null ? 401 : 403);
+      if (role !== null) expect(answer.body.code).toBe('CEO_ONLY');
+    }
+    expect((await pool.query('select count(*)::int as n from accounts')).rows[0].n).toBe(accountsBefore);
+    expect((await pool.query('select count(*)::int as n from audit_events')).rows[0].n).toBe(auditBefore);
+  });
+
+  it('the representative sees identity / activation in project history; staff, viewer and auditor see neither', async () => {
+    await patch('admin', `/api/partner-accounts/${ids.customer}/identity`, { name: '合成P7顧客（案件あり・改名）', externalCode: 'P7-CUST-2' });
+    const originalStatus = (await pool.query('select status::text as status from projects where id = $1', [ids.projectA])).rows[0].status;
+    await pool.query("update projects set status = 'ARCHIVED' where id = $1", [ids.projectA]);
+    await patch('admin', `/api/partner-accounts/${ids.customer}/activation`, { isActive: false });
+    await pool.query('update projects set status = $2 where id = $1', [ids.projectA, originalStatus]);
+    await patch('admin', `/api/partner-accounts/${ids.customer}/activation`, { isActive: true });
+    const url = `/api/projects/${ids.projectA}/audit-history?limit=500`;
+    const actions = async (role: Role) => (await get(role, url)).body.events?.map((event: any) => event.action) ?? [];
+    const admin = await actions('admin');
+    expect(admin).toContain('PARTNER_IDENTITY_UPDATED');
+    expect(admin).toContain('PARTNER_ACTIVATION_UPDATED');
+    for (const role of ['staff', 'viewer', 'auditor'] as const) {
+      const seen = await actions(role);
+      expect(seen.filter((action: string) => ['PARTNER_IDENTITY_UPDATED', 'PARTNER_ACTIVATION_UPDATED'].includes(action)), role).toEqual([]);
+    }
+  });
+});
+
 describe('reading: GET /api/partner-accounts and /history (representative)', () => {
   it('the list carries postalCode / address / phone and the new customer appears; history lists created / profile / contact rows newest first with the actor', async () => {
     const created = await createCustomer(CANARY);

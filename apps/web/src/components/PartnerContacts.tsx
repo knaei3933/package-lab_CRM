@@ -1,7 +1,7 @@
 import { ActionForm } from './ActionForm';
 import { Bilingual } from './Bilingual';
 import { TextField } from './fields';
-import { createPartnerAccountAction, updatePartnerContactEmailAction, updatePartnerIdentityAction, updatePartnerProfileAction } from '../app/partners/actions';
+import { createPartnerAccountAction, updatePartnerActivationAction, updatePartnerContactEmailAction, updatePartnerIdentityAction, updatePartnerProfileAction } from '../app/partners/actions';
 import { PARTNER_HISTORY_LABELS, PARTNER_ROLE_LABELS } from '../lib/partner-contacts';
 import type { PartnerAccountsRead, PartnerAccountView, PartnerHistoryEvent, PartnerHistoryRead } from '../lib/partner-contacts';
 
@@ -15,7 +15,7 @@ import type { PartnerAccountsRead, PartnerAccountView, PartnerHistoryEvent, Part
 
 export const PARTNERS_TITLE = '取引先の連絡先';
 export const PARTNERS_ONLY_NOTICE = 'この画面は代表者だけが使います。';
-const LEAD = '顧客とセブン化学の連絡先メールアドレスを登録します。顧客の名前・取引先コードは後から直せます。承認メール（.eml）の差出人のドメインがこのアドレスのドメインと完全に一致するときだけ自動で承認に数えます。違うとき・差出人を読み取れないとき・メールでない証跡（本文だけのテキスト・PDF・画像）のときは、代表の確認に回します。';
+const LEAD = '顧客とセブン化学の連絡先メールアドレスを登録します。顧客は名前・取引先コードを直したり、使用停止・再開したりできます。承認メール（.eml）の差出人のドメインがこのアドレスのドメインと完全に一致するときだけ自動で承認に数えます。違うとき・差出人を読み取れないとき・メールでない証跡（本文だけのテキスト・PDF・画像）のときは、代表の確認に回します。';
 
 function Header() {
   return (
@@ -81,6 +81,15 @@ function PartnerPanel({ account }: { account: PartnerAccountView }) {
       {account.projectCodes.length > 0 ? (
         <p className="p1-muted">使っている案件: <span translate="no">{account.projectCodes.join('、')}</span></p>
       ) : null}
+      {account.role === 'end_customer' ? (
+        <p className="p1-muted" data-partner-lifecycle={account.isActive ? 'active' : 'inactive'}>
+          {account.isActive
+            ? (account.openProjectCount > 0
+              ? `終わっていない案件が${account.openProjectCount}件あるため、使用停止にはできません。`
+              : '終わっていない案件がなければ、使用停止にできます。')
+            : '使用停止中です。新しい案件の顧客には選べません。既存の案件・履歴・書類は読めます。'}
+        </p>
+      ) : null}
       <div className="p2-maker-add">
         <ActionForm
           action={updatePartnerContactEmailAction}
@@ -125,17 +134,38 @@ function PartnerPanel({ account }: { account: PartnerAccountView }) {
         </ActionForm>
       </div>
       {account.role === 'end_customer' ? (
-        <div className="p2-maker-add">
-          <ActionForm action={updatePartnerIdentityAction} submitLabel="名前・コードを保存する" submitContext={account.name}
-            hint="前の名前とコードは監査履歴に残ります。発行ずみの書類・送信記録は書きかえません。"
-            hintKo="이전 이름과 코드는 감사 이력에 남습니다. 이미 발행된 서류·송신 기록은 바꾸지 않습니다.">
-            <input type="hidden" readOnly name="accountId" value={account.id} />
-            <TextField name="name" label="顧客の名前" required width={420} autoComplete="off"
-              defaultValue={account.name} hint="200 文字まで。同じ名前の顧客は登録できません。" />
-            <TextField name="externalCode" label="取引先コード（任意）" width={200} autoComplete="off" spellCheck={false}
-              defaultValue={account.externalCode ?? ''} hint="64 文字まで。空にすると消えます。" />
-          </ActionForm>
-        </div>
+        <>
+          <div className="p2-maker-add">
+            <ActionForm action={updatePartnerIdentityAction} submitLabel="名前・コードを保存する" submitContext={account.name}
+              hint="前の名前とコードは監査履歴に残ります。発行ずみの書類・送信記録は書きかえません。"
+              hintKo="이전 이름과 코드는 감사 이력에 남습니다. 이미 발행된 서류·송신 기록은 바꾸지 않습니다.">
+              <input type="hidden" readOnly name="accountId" value={account.id} />
+              <TextField name="name" label="顧客の名前" required width={420} autoComplete="off"
+                defaultValue={account.name} hint="200 文字まで。同じ名前の顧客は登録できません。" />
+              <TextField name="externalCode" label="取引先コード（任意）" width={200} autoComplete="off" spellCheck={false}
+                defaultValue={account.externalCode ?? ''} hint="64 文字まで。空にすると消えます。" />
+            </ActionForm>
+          </div>
+          <div className="p2-maker-add" data-partner-activation={account.isActive ? 'active' : 'inactive'}>
+            {account.isActive ? (
+              <ActionForm action={updatePartnerActivationAction} submitLabel="使用停止にする" submitContext={account.name} tone="danger"
+                confirm={{
+                  title: 'この顧客の使用を止めますか？',
+                  body: `${account.name} を新しい案件の顧客には選べなくします。既存の案件・履歴・書類は消しません。終わっていない案件があるときは、APIが停止をことわります。`
+                }}
+                hintKo="사용 정지 중 고객은 새 안건에 선택되지 않습니다.">
+                <input type="hidden" readOnly name="accountId" value={account.id} />
+                <input type="hidden" readOnly name="activation" value="stop" />
+              </ActionForm>
+            ) : (
+              <ActionForm action={updatePartnerActivationAction} submitLabel="使用を再開する" submitContext={account.name} quiet
+                hintKo="다시 사용하면 새 안건에 선택할 수 있게 됩니다.">
+                <input type="hidden" readOnly name="accountId" value={account.id} />
+                <input type="hidden" readOnly name="activation" value="restart" />
+              </ActionForm>
+            )}
+          </div>
+        </>
       ) : null}
     </section>
   );

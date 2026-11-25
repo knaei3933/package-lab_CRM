@@ -134,3 +134,22 @@ export async function updatePartnerIdentityAction(_prev: ActionState | null, for
   if (refreshesListOn(result.code)) revalidatePath('/partners');
   return refusalState(result);
 }
+
+export async function updatePartnerActivationAction(_prev: ActionState | null, formData: FormData): Promise<ActionState> {
+  const accountId = field(formData, 'accountId');
+  const activation = field(formData, 'activation');
+  if (!isPartnerAccountId(accountId)) return missing('取引先を読み取れませんでした。画面を再読み込みしてください。');
+  if (activation !== 'stop' && activation !== 'restart') return missing('使用停止か再開かを読み取れませんでした。画面を再読み込みしてください。');
+  const result = await callApi(`/api/partner-accounts/${encodeURIComponent(accountId)}/activation`, {
+    method: 'PATCH',
+    body: { isActive: activation === 'restart' },
+    idempotencyKey: idempotencyKeyOf(formData)
+  });
+  if (result.ok) {
+    revalidatePath('/partners');
+    const changed = (result.data as { changed?: unknown } | null)?.changed !== false;
+    return { ok: true, message: changed ? (activation === 'stop' ? 'この顧客を使用停止にしました。新しい案件には選べません。' : 'この顧客の使用を再開しました。') : '変更はありません（すでにその状態です）。', changedId: recordIdOf(result.data) };
+  }
+  if (refreshesListOn(result.code)) revalidatePath('/partners');
+  return refusalState(result);
+}
