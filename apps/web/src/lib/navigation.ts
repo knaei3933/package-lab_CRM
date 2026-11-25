@@ -241,9 +241,19 @@ export const SCREEN_GUIDES: Readonly<Record<string, ScreenGuide>> = {
 };
 
 /** The guide of the screen at `pathname`, or null (login screen, unknown path). */
-export function screenGuideFor(pathname: string | null): ScreenGuide | null {
+export function screenGuideFor(pathname: string | null, role?: string | null | undefined): ScreenGuide | null {
   if (!pathname) return null;
-  if (SCREEN_GUIDES[pathname]) return SCREEN_GUIDES[pathname]!;
-  const match = Object.keys(SCREEN_GUIDES).find((href) => isCurrentPath(pathname, href));
-  return match ? SCREEN_GUIDES[match]! : null;
+  const guide = SCREEN_GUIDES[pathname]
+    ?? (Object.keys(SCREEN_GUIDES).find((href) => isCurrentPath(pathname, href))
+      ? SCREEN_GUIDES[Object.keys(SCREEN_GUIDES).find((href) => isCurrentPath(pathname, href))!]!
+      : null);
+  if (!guide) return null;
+  // Y (p6 §6): viewer rows are not links. The staff wording would promise a screen they cannot open.
+  if (guide === SCREEN_GUIDES[DASHBOARD_PATH] && navRole(role) === 'viewer') {
+    return {
+      ...guide,
+      doHere: '「いま起きていること」を上から順に見ます。行は表示だけです。発注の画面は閲覧権限では開けません。'
+    };
+  }
+  return guide;
 }

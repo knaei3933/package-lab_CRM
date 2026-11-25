@@ -210,7 +210,7 @@ describe('sidebar menu by role (A)', () => {
     expect(layout).toContain('<main id="main" tabIndex={-1} className="app-main">');
     expect(layout).toContain('<SideNav groups={navGroupsForRole(user.role)} roleNote={navRoleNote(user.role)} korean=');
     expect(layout).toContain('<NavDrawerToggle />');
-    expect(layout).toContain('<ScreenGuideLine />');
+    expect(layout).toContain('<ScreenGuideLine role={user.role} />');
     expect(layout).toContain('href={GUIDE_PATH}');
     expect(layout).not.toContain('NavLinks items=');
   });

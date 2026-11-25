@@ -403,7 +403,7 @@
 /* Not found */
 .p1-notfound { display: grid; gap: var(--space-3); max-width: 720px; }
 .p1-link-list { display: grid; gap: var(--space-2); margin: 0; padding-left: 1.2em; }
-.p1-link-list a { display: inline-flex; min-height: 32px; align-items: center; }
+.p1-link-list a { display: inline-flex; min-height: 44px; align-items: center; }
 
 /* Narrow screens: the timeline folds to the current step, the panel takes the width. */
 @media (max-width: 720px) {

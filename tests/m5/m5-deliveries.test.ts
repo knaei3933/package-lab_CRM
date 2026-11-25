@@ -9,6 +9,7 @@ import {
   commissionReadiness,
   createDatabase,
   deliveryConfirmations,
+  filmDeliveries,
   filmSupplyOrders,
   projectAssignments,
   projects,
@@ -309,10 +310,24 @@ async function createChainOrderAt(projectIdValue: string, tag: string, targetSta
   });
   expect(accepted.status).toBe(200);
 
-  for (const to of ['FILM_IN_PRODUCTION', 'FILM_SHIPPED', 'FILM_DELIVERED']) {
+  for (const to of ['FILM_IN_PRODUCTION', 'FILM_SHIPPED']) {
     const transition = await postJson(`/api/film-supply-orders/${order.id}/transitions`, { to });
     expect(transition.status).toBe(200);
     if (to === targetStatus) break;
+  }
+  // Y2: FILM_DELIVERED now requires a delivery row. Tests below construct the
+  // legacy zero-row state deliberately, so pass the gate, then remove the fixture row.
+  if (targetStatus === 'FILM_DELIVERED') {
+    const delivery = await postJson(`/api/film-supply-orders/${order.id}/deliveries`, {
+      filmSupplyOrderLineId: order.lines[0]!.id,
+      deliveredQuantity: 5000,
+      unit: 'sheets'
+    });
+    expect(delivery.status).toBe(201);
+    const delivered = await postJson(`/api/film-supply-orders/${order.id}/transitions`, {
+      to: 'FILM_DELIVERED'
+    });
+    expect(delivered.status).toBe(200);
   }
   const [row] = await db.select().from(filmSupplyOrders).where(eq(filmSupplyOrders.id, order.id)).limit(1);
   expect(row?.status).toBe(targetStatus);
@@ -477,7 +492,7 @@ describe('M5 commission readiness and delivery confirmation (T-36)', () => {
 
     await setupVerifiedPo(projectId, 'T36');
     await createFillingDelivery(projectId, 'T36');
-    const chain = await createChainOrderAt(projectId, 'T36-CHAIN', 'FILM_DELIVERED');
+    const chain = await createChainOrderAt(projectId, 'T36-CHAIN', 'FILM_SHIPPED');
     const filmDelivery = await postJson(`/api/film-supply-orders/${chain.orderId}/deliveries`, {
       filmSupplyOrderLineId: chain.firstLineId,
       deliveredQuantity: 5000,
@@ -536,7 +551,7 @@ describe('M5 commission readiness and delivery confirmation (T-36)', () => {
     expect(stillPendingBody.isReady).toBe(false);
     expect(stillPendingBody.commissionCalculationAllowed).toBe(false);
 
-    const chain = await createChainOrderAt(readyProjectId, 'READY-FILM', 'FILM_DELIVERED');
+    const chain = await createChainOrderAt(readyProjectId, 'READY-FILM', 'FILM_SHIPPED');
     const delivery = await postJson(`/api/film-supply-orders/${chain.orderId}/deliveries`, {
       filmSupplyOrderLineId: chain.firstLineId,
       deliveredQuantity: 800,
@@ -675,7 +690,7 @@ describe('M5 commission readiness and delivery confirmation (T-36)', () => {
   });
 
   it('a film delivery confirmation demands evidence bound to its own film supply order', async () => {
-    const chain = await createChainOrderAt(projectId, 'FILM-EV', 'FILM_DELIVERED');
+    const chain = await createChainOrderAt(projectId, 'FILM-EV', 'FILM_SHIPPED');
     const delivery = await postJson(`/api/film-supply-orders/${chain.orderId}/deliveries`, {
       filmSupplyOrderLineId: chain.firstLineId,
       deliveredQuantity: 1200,
@@ -961,5 +976,38 @@ describe('M5 audit history endpoint', () => {
     const otherEvents = (other.body as { events: Array<{ entityId: string; entityType: string }> }).events;
     expect(otherEvents.some((event) => event.entityId === foreignPo.id)).toBe(true);
     expect(otherEvents.some((event) => event.entityType === 'film_supply_order')).toBe(false);
+  });
+});
+
+describe('M5 FILM_DELIVERED delivery-row gate (p7 Y2)', () => {
+  it('refuses a zero-row delivery transition with 409 and allows it after a delivery row exists', async () => {
+    const chain = await createChainOrderAt(projectId, 'Y2-ROWS', 'FILM_SHIPPED');
+    expect((await db.select({ id: filmDeliveries.id })
+      .from(filmDeliveries)
+      .where(eq(filmDeliveries.filmSupplyOrderId, chain.orderId))).length).toBe(0);
+
+    const refused = await postJson(`/api/film-supply-orders/${chain.orderId}/transitions`, {
+      to: 'FILM_DELIVERED'
+    });
+    expect(refused.status).toBe(409);
+    expect((refused.body as { code: string }).code).toBe('DELIVERY_ROWS_REQUIRED');
+    const [stillShipped] = await db.select().from(filmSupplyOrders)
+      .where(eq(filmSupplyOrders.id, chain.orderId)).limit(1);
+    expect(stillShipped?.status).toBe('FILM_SHIPPED');
+
+    const delivery = await postJson(`/api/film-supply-orders/${chain.orderId}/deliveries`, {
+      filmSupplyOrderLineId: chain.firstLineId,
+      deliveredQuantity: 5000,
+      unit: 'sheets'
+    });
+    expect(delivery.status).toBe(201);
+
+    const delivered = await postJson(`/api/film-supply-orders/${chain.orderId}/transitions`, {
+      to: 'FILM_DELIVERED'
+    });
+    expect(delivered.status).toBe(200);
+    const [deliveredRow] = await db.select().from(filmSupplyOrders)
+      .where(eq(filmSupplyOrders.id, chain.orderId)).limit(1);
+    expect(deliveredRow?.status).toBe('FILM_DELIVERED');
   });
 });

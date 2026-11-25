@@ -235,6 +235,8 @@ interface OrderLineInput {
 class HoldReleaseStateConflict extends Error {}
 
 class FilmOrderTransitionConflict extends Error {}
+/** Y2: FILM_DELIVERED is the fact that delivery rows were recorded, not just a status choice. */
+class DeliveryRowsRequired extends Error {}
 class HoldReleaseOriginUnknown extends Error {}
 class HoldReleaseTargetInvalid extends Error {}
 class HoldReleaseEvidenceMismatch extends Error {}
@@ -2334,6 +2336,22 @@ export function createApp({
       }, 422);
     }
 
+    // Y2: an order must carry at least one delivery row before it is called 納品済み.
+    // The normal screen records those rows in the same submit; this only closes the
+    // legacy/import hole where status moved while the evidence rows stayed at zero.
+    if (target === 'FILM_DELIVERED') {
+      const [deliveryRow] = await db.select({ id: filmDeliveries.id })
+        .from(filmDeliveries)
+        .where(eq(filmDeliveries.filmSupplyOrderId, orderId))
+        .limit(1);
+      if (!deliveryRow) {
+        return context.json({
+          error: '納品の記録がないため「納品済み」にできません。納品の明細を記録してから進めてください。',
+          code: 'DELIVERY_ROWS_REQUIRED'
+        }, 409);
+      }
+    }
+
     // P0 R12: the reason for moving on without the expected evidence used to be
     // a confirmation-only field that was thrown away. It is now kept in the
     // transition's audit row (optional; blank means none was given).
@@ -2362,6 +2380,13 @@ export function createApp({
         }
         if (!transitionFilmSupplyOrder(current.status, target).ok) {
           throw new FilmOrderTransitionConflict();
+        }
+        if (target === 'FILM_DELIVERED') {
+          const [lockedDeliveryRow] = await tx.select({ id: filmDeliveries.id })
+            .from(filmDeliveries)
+            .where(eq(filmDeliveries.filmSupplyOrderId, orderId))
+            .limit(1).for('update');
+          if (!lockedDeliveryRow) throw new DeliveryRowsRequired();
         }
         const updatedRows = await tx.update(filmSupplyOrders).set(updated)
           .where(and(
@@ -2404,6 +2429,12 @@ export function createApp({
           code: 'FILM_ORDER_STATE_CHANGED',
           from: order.status,
           to: target
+        }, 409);
+      }
+      if (error instanceof DeliveryRowsRequired) {
+        return context.json({
+          error: '納品の記録がないため「納品済み」にできません。納品の明細を記録してから進めてください。',
+          code: 'DELIVERY_ROWS_REQUIRED'
         }, 409);
       }
       throw error;

@@ -366,7 +366,7 @@ export function FormResult({ state, successHint }: { state: ActionState | null; 
   const korean = failed && state.messageKo && (context?.showKorean || state.code === KEY_REUSED_CODE || state.code === OUTCOME_UNKNOWN_CODE) ? state.messageKo : null;
   return (
     <>
-      <span role="alert" className="form-result form-result--error">
+      <span role="alert" className="form-result form-result--error" tabIndex={failed ? -1 : undefined}>
         {failed ? (
           <>
             <span className="form-result-mark" aria-hidden="true">
@@ -598,13 +598,17 @@ export function FeedbackForm({ action, state, pending, onReset, confirm, dialogD
     window.dispatchEvent(new CustomEvent(SAVED_RECORD_EVENT, { detail }));
   }, [state]);
 
-  // A refusal that names a field marks that field and moves focus to it.
+  // A refusal that names a field marks that field and moves focus to it. A refusal about the
+  // whole form (or an API refusal) must not fall back to BODY: its result line is focusable.
   useEffect(() => {
     const form = formRef.current;
     if (!form) return;
     const resolution = resolveActionFieldError(state, (field) => findControl(form, field) !== null);
     if (resolution.kind === 'clear') setErrors({});
-    if (resolution.kind !== 'field') return;
+    if (resolution.kind !== 'field') {
+      if (state?.ok === false) form.querySelector<HTMLElement>('span.form-result--error[role="alert"]')?.focus();
+      return;
+    }
     setErrors({ [resolution.field]: resolution.message });
     findControl(form, resolution.field)?.focus();
   }, [state]);
