@@ -75,6 +75,13 @@ export type ProjectAccountChoicesRead =
   | { kind: 'forbidden' }
   | { kind: 'error'; error: string };
 
+/** The human names of the three account slots, used when one became unusable while the form was open. */
+const PROJECT_ACCOUNT_SLOT_LABELS = {
+  endCustomerAccountId: '顧客',
+  sevenAccountId: 'セブン化学',
+  makerAccountId: 'メーカー'
+} as const;
+
 /** A stopped account is not offered (the API would answer PROJECT_ACCOUNT_INVALID). The same-name accounts are told apart by their code. */
 function labelOf(name: string, externalCode: string | null): string {
   return externalCode ? `${name}（${externalCode}）` : name;
@@ -97,10 +104,30 @@ export async function loadProjectAccountChoices(): Promise<ProjectAccountChoices
   };
 }
 
+/**
+ * p7/b0 integration: `PROJECT_ACCOUNT_INVALID` can mean an account was stopped after the choice lists
+ * were rendered. Name the stale slot from the freshly read lists; `null` means the refusal needs the
+ * ordinary dictionary (the submitted id was already wrong, or a race happened after this re-read).
+ */
+export function staleProjectAccountSlot(
+  input: ProjectInput,
+  choices: ProjectAccountChoices
+): string | null {
+  const available = {
+    endCustomerAccountId: new Set(choices.customers.map((choice) => choice.value)),
+    sevenAccountId: new Set(choices.sevens.map((choice) => choice.value)),
+    makerAccountId: new Set(choices.makers.map((choice) => choice.value))
+  };
+  const missing = (Object.keys(PROJECT_ACCOUNT_SLOT_LABELS) as Array<keyof typeof PROJECT_ACCOUNT_SLOT_LABELS>)
+    .filter((slot) => !available[slot].has(input[slot]));
+  if (missing.length === 0) return null;
+  const label = missing.map((slot) => PROJECT_ACCOUNT_SLOT_LABELS[slot]).join('・');
+  return label;
+}
+
 /** The project the create answered: only the code is needed to open it. */
 export function createdProjectCodeOf(data: unknown): string | null {
   if (typeof data !== 'object' || data === null) return null;
   const code = (data as { code?: unknown }).code;
   return typeof code === 'string' && isRouteCode(code) ? code : null;
 }
-

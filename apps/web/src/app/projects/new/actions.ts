@@ -4,7 +4,14 @@ import { redirect } from 'next/navigation';
 import { revalidatePath } from 'next/cache';
 import { callApi, loadSessionUser } from '../../../lib/api';
 import { refusalState } from '../../../lib/action-result';
-import { PROJECT_CODE_DUPLICATE_MESSAGE, PROJECT_CREATE_ONLY_NOTICE, checkProjectInput, createdProjectCodeOf } from '../../../lib/project-create';
+import { loadProjectAccountChoices } from '../../../lib/project-create';
+import {
+  PROJECT_CODE_DUPLICATE_MESSAGE,
+  PROJECT_CREATE_ONLY_NOTICE,
+  checkProjectInput,
+  createdProjectCodeOf,
+  staleProjectAccountSlot
+} from '../../../lib/project-create';
 import { idempotencyKeyOf } from '../../../lib/project-context';
 import { projectPath } from '../../../lib/project-route';
 import type { ActionState } from '../../../lib/types';
@@ -44,6 +51,21 @@ export async function createProjectAction(_prev: ActionState | null, formData: F
         messageKo: null,
         link: existingCode ? { href: projectPath(existingCode), label: '登録済みの案件を開く' } : null
       };
+    }
+    // p7/b0 integration: account lifecycle can make a rendered choice stale. Re-read the lists and
+    // refresh this route before explaining which slot must be chosen again.
+    if (result.code === 'PROJECT_ACCOUNT_INVALID') {
+      const refreshed = await loadProjectAccountChoices();
+      revalidatePath('/projects/new');
+      const staleSlot = refreshed.kind === 'ok' ? staleProjectAccountSlot(checked.input, refreshed.choices) : null;
+      if (staleSlot) {
+        return {
+          ...refused,
+          message: `選んだ${staleSlot}は、いま使えません。${staleSlot}の一覧を読み直しました。一覧から選び直してください。`,
+          messageKo: `고른 ${staleSlot === '顧客' ? '고객' : staleSlot === 'セブン化学' ? '세븐화학' : '메이커'}은(는) 지금 사용할 수 없습니다. 목록을 다시 읽었으니 목록에서 다시 고르세요.`,
+          link: { href: '/projects/new', label: '一覧を読み直して選び直す' }
+        };
+      }
     }
     return refused;
   }

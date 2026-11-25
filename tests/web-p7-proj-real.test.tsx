@@ -265,6 +265,27 @@ describe('the registration (real API)', () => {
     expect(await projectCount()).toBe(before);
   });
 
+  it('a customer stopped while the form is open: the action re-reads the lists, refreshes the route, and explains the stale customer', async () => {
+    signIn('admin');
+    const before = await projectCount();
+    const result = await run(createProjectAction(null, form(input(`P7-${tag()}`, { endCustomerAccountId: acc.customerStopped }))));
+    expect(result.redirect).toBeNull();
+    expect(result.state).toMatchObject({
+      ok: false,
+      code: 'PROJECT_ACCOUNT_INVALID',
+      settled: true,
+      message: '選んだ顧客は、いま使えません。顧客の一覧を読み直しました。一覧から選び直してください。',
+      link: { href: '/projects/new', label: '一覧を読み直して選び直す' }
+    });
+    expect(result.state.messageKo).toMatch(/[가-힯]/);
+    expect(revalidatePath).toHaveBeenCalledWith('/projects/new');
+    const paths = seen.requests.map((request) => `${request.method} ${request.path}`);
+    expect(paths).toContain('POST /api/projects');
+    expect(paths).toContain('GET /api/partner-accounts');
+    expect(paths).toContain('GET /api/maker-accounts');
+    expect(await projectCount()).toBe(before);
+  });
+
   it.each(['staff', 'viewer', 'auditor'] as const)('%s: the action refuses before the API, nothing stored and nothing sent', async (role) => {
     signIn(role);
     const before = await projectCount();
