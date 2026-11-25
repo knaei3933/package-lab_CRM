@@ -202,6 +202,9 @@ describe('P7 project order list', () => {
     expect(workspace.error).toBeNull();
     expect(workspace.filmOrders.map((order) => order.id)).toEqual([NEW_ID, OLD_ID]);
     expect(workspace.filmOrderPage.map((order) => order.id)).toEqual([NEW_ID]);
+    // The newest row has no audit event: only the table-backed seed can carry
+    // the viewer's detail-hiding flag.
+    expect(workspace.filmOrders[0]).toMatchObject({ code: 'FSO-NEW', detailsHidden: true });
     expect(workspace.filmOrders[1]).toMatchObject({ code: 'FSO-OLD', status: 'DRAFT', statusHidden: false, detailsHidden: true });
   });
 
@@ -241,5 +244,57 @@ describe('P7 project order list', () => {
     expect(workspace.filmOrders.map((order) => order.id)).toEqual([NEW_ID, OLD_ID]);
     expect(workspace.filmOrderPage.map((order) => order.id)).toEqual([NEW_ID, OLD_ID]);
     expect(workspace.filmOrderPage).toBe(workspace.filmOrders);
+  });
+
+  it('keeps the linked order identity when audit replay never saw the row', async () => {
+    const sevenPurchaseOrderId = '01a21130-0000-7000-8000-000000000005';
+    session.user = { id: 'user-staff', role: 'staff', displayName: '合成担当' };
+    const linkedAt = '2026-11-01T00:00:03.000Z';
+    callApi.mockImplementation(async (path: string) => {
+      const result = { ok: true, status: 200, error: null, errorKo: null, code: null, failure: null };
+      if (path === `/api/projects/${PROJECT_ID}`) {
+        return { ...result, data: { id: PROJECT_ID, code: 'PRJ', name: '合成案件', route: 'F1', status: 'ACTIVE' } };
+      }
+      if (path === '/api/status-labels') {
+        return {
+          ...result,
+          data: {
+            filmSupplyOrderStates: [], makerPurchaseOrderStatuses: [], commissionReadinessStates: [],
+            fillingDeliveryConfirmationStates: [], approvalOrganizations: []
+          }
+        };
+      }
+      if (path === `/api/projects/${PROJECT_ID}/film-supply-orders?limit=50&order=desc`) {
+        return {
+          ...result,
+          data: {
+            orders: [linkedListRow(NEW_ID, 'FSO-LINKED', linkedAt, sevenPurchaseOrderId)],
+            count: 1,
+            pagination: { hasMore: false, nextCursor: null }
+          }
+        };
+      }
+      if (path === `/api/projects/${PROJECT_ID}/film-supply-orders`) {
+        return {
+          ...result,
+          data: {
+            orders: [linkedListRow(NEW_ID, 'FSO-LINKED', linkedAt, sevenPurchaseOrderId)],
+            count: 1,
+            pagination: { hasMore: false, nextCursor: null }
+          }
+        };
+      }
+      const url = new URL(path, 'http://x');
+      if (url.pathname === `/api/projects/${PROJECT_ID}/audit-history`) return { ...result, data: { events: [] } };
+      return { ...result, data: {} };
+    });
+
+    const workspace = await actualProjectData.loadWorkspace(PROJECT_ID);
+    expect(workspace.filmOrderPage[0]).toMatchObject({
+      id: NEW_ID,
+      sevenPurchaseOrderId,
+      detailsHidden: false,
+      statusHidden: false
+    });
   });
 });

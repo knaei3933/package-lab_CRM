@@ -498,7 +498,12 @@ describe('p7 project film order listing', () => {
     );
     expect(viewerResponse.status).toBe(200);
     const viewerBody = await viewerResponse.json() as { orders: Array<Record<string, unknown>> };
-    for (const order of viewerBody.orders) expect('sevenPurchaseOrderId' in order).toBe(false);
+    for (const order of viewerBody.orders) {
+      expect('sevenPurchaseOrderId' in order).toBe(false);
+      // The role shape is narrowed, not emptied.
+      expect(order.id).toBeTypeOf('string');
+      expect(order.code).toBeTypeOf('string');
+    }
   });
 
   it('keeps assignment checks unchanged for every list role and refuses an unassigned viewer', async () => {
