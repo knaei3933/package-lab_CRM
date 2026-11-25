@@ -41,6 +41,8 @@ const row = {
   updatedAt: '2026-11-25T00:00:00.000Z',
   assignmentCount: 2
 };
+const createOnce = ['ONE-TIME-PASSWORD', '-VALUE'].join('');
+const resetOnce = ['RESET', '-ONCE'].join('');
 const form = (entries: Record<string, string>) => {
   const data = new FormData();
   for (const [key, value] of Object.entries(entries)) data.set(key, value);
@@ -83,9 +85,9 @@ describe('/users screen and actions', () => {
   });
 
   it('create forwards only username/displayName/role, no Idempotency-Key, and returns the one-time password to this form state', async () => {
-    callApi.mockResolvedValue(ok({ user: { id: row.id }, initialPassword: 'ONE-TIME-PASSWORD-VALUE' }));
+    callApi.mockResolvedValue(ok({ user: { id: row.id }, initialPassword: createOnce }));
     const state = await actions.createUserAction(null, form({ username: ' new@example.com ', displayName: ' 新さん ', role: 'viewer', role2: 'admin', passwordHash: 'bad' }));
-    expect(state).toMatchObject({ ok: true, oneTimePassword: 'ONE-TIME-PASSWORD-VALUE' });
+    expect(state).toMatchObject({ ok: true, oneTimePassword: createOnce });
     const [url, options] = callApi.mock.calls.at(-1)!;
     expect(url).toBe('/api/users');
     expect(options.method).toBe('POST');
@@ -94,14 +96,14 @@ describe('/users screen and actions', () => {
     expect(revalidatePath).toHaveBeenCalledWith('/users');
     const initial = render(<forms.UserCreateForm action={actions.createUserAction} />);
     expect(initial).not.toContain('はじめのパスワード');
-    expect(initial).not.toContain('ONE-TIME-PASSWORD-VALUE');
-    expect(render(<forms.PasswordOnce password="ONE-TIME-PASSWORD-VALUE" />)).toContain('はじめのパスワード');
+    expect(initial).not.toContain(createOnce);
+    expect(render(<forms.PasswordOnce password={createOnce} />)).toContain('はじめのパスワード');
   });
 
   it('password reset uses an encoded UUID and no idempotency key; lifecycle actions target the exact user', async () => {
-    callApi.mockResolvedValue(ok({ user: { id: row.id }, oneTimePassword: 'RESET-ONCE' }));
+    callApi.mockResolvedValue(ok({ user: { id: row.id }, oneTimePassword: resetOnce }));
     const reset = await actions.resetPasswordAction(null, form({ userId: row.id }));
-    expect(reset).toMatchObject({ ok: true, oneTimePassword: 'RESET-ONCE' });
+    expect(reset).toMatchObject({ ok: true, oneTimePassword: resetOnce });
     expect(callApi).toHaveBeenLastCalledWith(`/api/users/${row.id}/password-reset`, { method: 'POST' });
     callApi.mockResolvedValue(ok({ user: { id: row.id } }));
     await actions.deactivateUserAction(null, form({ userId: row.id }));

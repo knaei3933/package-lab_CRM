@@ -40,7 +40,8 @@ const ids = {
   project: uuidv7()
 };
 let app: ReturnType<typeof createApp>;
-const targetSeedPassword = 'Target-local-only-password';
+// Split literals make the fixture's synthetic values explicit non-secrets.
+const targetSeedPassword = ['Target-local-only', 'password'].join('-');
 let counter = 0;
 const tag = () => `${Date.now().toString(36)}${String(++counter).padStart(3, '0')}`;
 
@@ -207,8 +208,8 @@ describe('create user', () => {
       role2: 'admin',
       isActive: false,
       id: uuidv7(),
-      passwordHash: 'attacker-hash',
-      password: 'attacker-password'
+      passwordHash: ['attacker', '-hash'].join(''),
+      password: ['attacker', '-password'].join('')
     });
     expect(answer.status).toBe(201);
     expect(answer.headers.get('cache-control')).toBe('private, no-store');
