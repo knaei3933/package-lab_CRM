@@ -1,249 +1,226 @@
-# NAS 切りかえ Runbook（実行前定義・2026-11-25）
+# NAS 切りかえ Runbook（実行前定義・2026-11-25/fix）
 
 この文書は手順の定義である。NAS・本番 DB・Docker・systemd・DNS/TLS・既存リバースプロキシへの接続、変更、起動、切りかえは行っていない。実行は代表者の承認が先である。
 
 ## 0. 対象と安全の基本
 
-- コード起点は切りかえ用に検収されたコミット/成果物を `CUTOVER_RELEASE_TARGET` として記録して使う。本書作成時の作業起点は `p7/cutover` の `e7aaa9223087db27be8f28c023685c48859604ed` であり、統合後の最終承認対象と同一でなければ実行しない。
-- `scripts/nas-cutover.sh` と `scripts/nas-cutover-rollback.sh` は既定が DRYRUN である。実行の道は `--apply` と、あて先 DB 名/文書パスを打ちこむ確認を両方満たすときだけ動く。
-- `kanei_crm_mvp`、共用テストの `kanei_crm_mvp_test`、`postgres`、`template0`、`template1` は切りかえ/戻し補助のあて先に使えない。本番論理 DB 名は代表者が決め、`DATABASE_URL` と `CUTOVER_TARGET_DB` の一致を script が検査する。
-- `DATABASE_URL` に `?sslmode=` 等のクエリは付けない。スクリプトは接続文字列/パスワードを画面・ログ・レポートに出さない。出すのは論理 DB 名、ポート、状態、終了コードだけである。
-- この補助スクリプトは Docker・systemd・cron・DNS・既存 Caddy を変更しない。それらは Runbook の各停止点で代表者承認付き operator が実行する。
+- コード起点は切りかえ用に検収されたコミット/成果物を `CUTOVER_RELEASE_TARGET` として記録して使う。本 fix 作業のブランチは `p7/cutover` である。統合後の最終承認対象と同一でなければ実行しない。
+- `scripts/nas-cutover.sh` と `scripts/nas-cutover-rollback.sh` は既定が DRYRUN である。変更する実行の道は `--apply` と、あて先 DB 名/文書パスを打ちこむ確認を両方満たすときだけ動く。確認をとばす旗は追加していない。
+- 保護名は percent-decode と前後空白除去のうえ、大文字小文字を区別しないで `kanei_crm_mvp`、`kanei_crm_mvp_test`、`postgres`、`template0`、`template1` と比較する。DB名に空白・制御文字、URL query、`postgres://`/`postgresql://`以外のschemeは使えない。共通検査は `scripts/nas-cutover-common.sh` である。
+- DBを変える `migrate` と `full` の apply は、必ず文書preflight・migration形一致・backup health の後にのみ進む。`BACKUP_MAX_AGE_HOURS` 内の古い成功でも health は通る。書きこみ停止後の backup であることの判定は script の外で代表基準に従う。
+- この補助scriptは Docker・systemd・cron・DNS・既存 Caddy を変更しない。Docker起動・traffic切替は operator が各停止点で代表承認に従って行う。
+- `<REPO_DIR>`、`<COMPOSE_ENV>`、`<CUTOVER_ENV>`、`<BACKUP_ENV>`、`<HEALTH_ENV>`、`<ROLLBACK_ENV>` は全部 placeholder である。実pathは代表者が決め、secret値は repository/log/端末に出さない。
 
 ## 1. 代表者が先に決める値
 
 | 項目 | 変数/場所 | 未決のとき | 備考 |
 |---|---|---|---|
-| 公開 URL（ドメインと path を含む完全値） | `PUBLIC_ORIGIN`、公開 health URL | 実行禁止 | Caddy と API の `ALLOWED_ORIGINS` に同じ origin を注入する |
-| HTTP/HTTPS の bind アドレスとポート | `HTTP_BIND`、`HTTPS_BIND` | 実行禁止 | 省略時 compose は `0.0.0.0:80/443` になるため、必ず明示して競合を避ける |
-| 本番 DB URL と論理 DB 名 | `PROD_DATABASE_URL`、`DATABASE_URL`、`CUTOVER_TARGET_DB` | 実行禁止 | クエリなし。password は env ファイル外に出さない |
-| 切りかえ時間帯と作業枠 | メンテ記録 | 実行禁止 | 開始・終了・延長判断・連絡基準を決める |
-| 通知先と通知手段 | `BACKUP_ALERT_CMD`、`BACKUP_HEALTH_ALERT_CMD`、作業連絡先 | 実行禁止 | 未設定でも backup/health は失敗を状態ファイルに残すが、通知はない |
-| NAS 上の文書ルート | `DOCUMENT_STORAGE_DIR` | 実行禁止 | 実在・空・非 symlink・rep 0700 を前提にする |
-| backup primary/secondary/state | `BACKUP_ROOT` 等 | 実行禁止 | secondary は NAS/SMB/NFS を事前 mount したローカルパスにする |
-| 既存リバースプロキシ/TLS 方式 | 構成記録 | 実行禁止 | 既存 NAS Caddy へ route 追加か、compose の Caddy を使うかは両立できない選択である |
-| 初期 admin の作り方 | 未定 | 本番開始禁止 | 後述の「要判断」参照 |
-| 監視の実行間隔と継続期間 | メンテ記録 | 既定を決めない | 新しい監視機構は導入しない |
+| 公開 URL | `PUBLIC_ORIGIN`、公開 health URL | 実行禁止 | Caddy と API の `ALLOWED_ORIGINS` に同じ origin を注入する |
+| HTTP/HTTPS bind IP | `HTTP_BIND`、`HTTPS_BIND` | 実行禁止 | compose は `${VAR:-0.0.0.0}:80:80` の形でIPのみ受け入れる。portはこの変数では変えられない。既存 Caddy が80/443を持つNASでは compose Caddyと両立しない |
+| 入口方式 | 既存 Caddy route / compose Caddy | 実行禁止 | 両方起動するとport・証明書が競合する |
+| 本番 DB URL と論理 DB 名 | `PROD_DATABASE_URL`、`DATABASE_URL`、`CUTOVER_TARGET_DB` | 実行禁止 | queryなし。URL名と独立に打つ名前が一致必須 |
+| 切りかえ時間帯と作業枠 | メンテ記録 | 実行禁止 | 開始・終了・延長・連絡基準を決める |
+| 書きこみ停止の方法と完了判定 | メンテ記録 | migration実行禁止 | cron/service/UI/外部jobのどれを止めるかと、停止確認方法を決める |
+| backup新しさ基準 | メンテ記録 | migration実行禁止 | 書きこみ停止後であることと許容ageを区別して決める。script既定26時間は採用基準にしない |
+| 戻すか捨てるか決める時間枠 | メンテ記録 | 実行禁止 | 新書き込み廃棄判断の期限と承認者を決める |
+| 通知先と手段 | `BACKUP_ALERT_CMD`、`BACKUP_HEALTH_ALERT_CMD`、連絡先 | 実行禁止 | 未設定では状態/logのみ |
+| NAS上文書ルート | `DOCUMENT_STORAGE_DIR` | 実行禁止 | 実在・空・非 symlink・0700前提 |
+| backup宛先・state・鍵 | `BACKUP_ROOT` 等 | 実行禁止 | primary/secondary/state、GPG公開鍵・検証keyring・manifest鍵を決める |
+| 初期admin作成 | `p7/bootstrap` の確定手順 | 本番開始禁止 | seed を本番で使わない |
+| 監視間隔と継続期間 | メンテ記録 | 切りかえ禁止 | 既存tool手動確認のみ |
+| 本番DB rollback/promotion手順の承認 | 別承認記録 | rollback実行禁止 | restore drillは証明のみで本番に届かない。手順自体は本書では作らない |
 
 ## 2. 前日までの点検
 
-目的: 本番に入る前に、コード・設定・backup・資源・秘密の名前だけを確かめる。
-
-前提: 代表者が `CUTOVER_RELEASE_TARGET`、NAS 上リポジトリ場所、env ファイル場所を承認済み。NAS への読み取り点検は許可済みで、書き込みはしない。
+目的: コード・設定・backup資源・秘密名・空き容量・journal/SQL一致を、接続や変更なしに確かめる。
 
 ```bash
-# NAS で実行。env 値は画面・ログに出さない。
-set -a
-. /etc/kanei/cutover.env
-set +a
-/opt/kanei-crm/scripts/nas-cutover.sh full
+REPO_DIR=<代表者が承認したリポジトリpath>
+CUTOVER_ENV=<代表者が決めた0600 env path>
+set -a; . "$CUTOVER_ENV"; set +a
+"$REPO_DIR/scripts/nas-cutover.sh" full
 ```
 
-成功: 最後に `DRYRUN passed; no state was changed`、35 migration、承認 DB 名、空の文書ルート、両 backup 宛先の空き容量確認。
+成功: `DRYRUN passed; no state was changed`、journalとSQL数一致、空文書root、backup宛先の空き確認。DRYRUNはDBへ接続せず、backup healthのstate書き込みもしない。
 
-失敗: 非 0 で止まる。足りない変数名、保護 DB 名、URL query、容量不足、空でない文書ルート、35 以外の migration 数を修正してから再実行する。DRYRUN は接続・作成・書き込みをしない。
+失敗: 足りないenv名、保護DB名、query、scheme、不一致、容量不足、空でない文書root、journal/SQL不一致で止まる。修正まで進めない。
 
 追加点検:
 
 ```bash
-git -C /opt/kanei-crm rev-parse HEAD
-npm ci
-docker compose --env-file /etc/kanei/compose.env -f /opt/kanei-crm/docker-compose.prod.yml config --quiet
+git -C "$REPO_DIR" rev-parse HEAD
+npm --prefix "$REPO_DIR" ci
+docker compose --env-file <COMPOSE_ENV> -f "$REPO_DIR/docker-compose.prod.yml" config --quiet
 ```
 
-`config` の標準出力/証拠保存をしない。出力には解決済み secret が現いうる。`--quiet` でも失敗文に値が入る可能性があるため、証拠は終了コードのみとする。
+`compose config` の標準出力/失敗文を保存しない。証拠は終了コードのみにする。
 
-## 3. 切りかえ前 backup
+## 3. DB起動
 
-目的: DB・文書・schema・secondary copy・復元証明が揃った現時点の戻し点を作る。
+目的: migrationの前に、compose定義どおりのDBを起動しhealthyにする。本番DBをまだ書きかえない。
+
+前提: §1のDB名・bind・volume方針、§2のcompose config、backup資源、書きこみ停止方法が決定済み。既存CRMのDBを再利用する場合は代表者が接続先と破壊影響を承認済み。
 
 ```bash
-set -a; . /etc/kanei/backup.env; set +a
-/opt/kanei-crm/scripts/backup-kanei.sh
+docker compose --env-file <COMPOSE_ENV> -f "$REPO_DIR/docker-compose.prod.yml" up -d db
+docker compose --env-file <COMPOSE_ENV> -f "$REPO_DIR/docker-compose.prod.yml" ps db
 ```
 
-成功: `last-success.json` に `status=success`、`verified=true`、`secondary_copied=true`。直後に `backup-health-check.sh` が成功し、DB/documents/manifest 三つの primary/secondary hash が一致する。
+成功: db healthがhealthy。失敗: API/Web/Caddy起動禁止。logを残し、volume初期化・名前・接続設定を再確認する。戻しはこの段では新serviceをdownすることだが、既存volumeを消さない。
 
-失敗: 新しい成功印を作らず、`last-attempt.json` に理由を残す。古い backup は消さない。失敗原因を取り除くまで切りかえ禁止。
+## 4. 書きこみ停止と切りかえ前 backup
 
-## 4. DB 準備
+目的: 書きこみ停止を確認したうえで、検証済み復元可能な戻し点を作る。
 
-目的: 承認された本番論理 DB を API が要求する 35 migration に合わせる。
+前提: 書きこみ停止方法とbackup新しさ基準が承認済み。backup envに新formの必須名が揃っている。
 
 ```bash
-set -a; . /etc/kanei/cutover.env; set +a
-/opt/kanei-crm/scripts/nas-cutover.sh migrate --apply --confirm-db "$CUTOVER_TARGET_DB"
+BACKUP_ENV=<代表者が決めた0600 env path>
+set -a; . "$BACKUP_ENV"; set +a
+"$REPO_DIR/scripts/backup-kanei.sh"
+"$REPO_DIR/scripts/backup-health-check.sh"
 ```
 
-`CUTOVER_TARGET_DB` は URL 内 DB 名と一致し、`--confirm-db` に同じ名前を operator が打ちこむ。成功すると drizzle migrate の後に `run-schema-preflight.mjs` が走り、35/35 と内容一致を確認して report を `CUTOVER_REPORT_DIR` に置く。
+成功: `last-success.json` が `status=success`、`verified=true`、`secondary_copied=true`。healthが primary/secondary の DB/documents/manifest hash と復元証明 report を確認する。manifest暗号物も必要である。
 
-失敗: API を起動しない。report と migrate の終了コードを残し、DB を手で直さない。必要なら §9 の backup 復元へ戻る。
+事実: health は `BACKUP_MAX_AGE_HOURS`（既定26）内の最新成功を通す。書きこみ停止後に取得した backup であるかは見ない。オーナー基準が未決なら migration apply 禁止。
+
+失敗: 新成功印を作らず `last-attempt.json` に理由を残す。`retention_cleanup_failed` や `publication_cleanup_failed` は失敗状態として扱い、手動確認まで切りかえ禁止。古いbackupを消さない。
 
 ## 5. 文書置き場
 
-目的: private 文書ルートを空・実在・非 symlink・rep 0700 として用意する。
-
-operator が先に directory を作成/permission を設定する。スクリプトは directory を作らない。
+目的: private文書rootを空・実在・非 symlink・書込可能に確認する。scriptはdirectoryを作らない。
 
 ```bash
-set -a; . /etc/kanei/cutover.env; set +a
-/opt/kanei-crm/scripts/nas-cutover.sh documents --apply --confirm-db "$CUTOVER_TARGET_DB"
+CUTOVER_ENV=<0600 env path>
+set -a; . "$CUTOVER_ENV"; set +a
+"$REPO_DIR/scripts/nas-cutover.sh" documents --apply --confirm-db "$CUTOVER_TARGET_DB"
 ```
 
-成功: 空チェック、realpath、読み書き実行権限が通る。失敗: API は起動前に同じ検査で落ちるため、修正まで起動しない。
+成功: `cutover helper mode completed: documents`。失敗: API起動もmigration applyも進めない。directoryのowner/permission/mount/symlinkを修正する。
 
-## 6. 起動
+## 6. migration（1回だけ）
 
-目的: migration済み DB と空文書ルートの上で、DB → API → Web の順に起動する。
+目的: 承認DBをこのbuildが要求する schema に合わせる。どの入口から DB変更applyに入っても、直前に backup health を要求する。
 
 ```bash
-docker compose --env-file /etc/kanei/compose.env -f /opt/kanei-crm/docker-compose.prod.yml up -d db
-# db health が healthy になるまで待つ
-set -a; . /etc/kanei/cutover.env; set +a
-/opt/kanei-crm/scripts/nas-cutover.sh migrate --apply --confirm-db "$CUTOVER_TARGET_DB"
-docker compose --env-file /etc/kanei/compose.env -f /opt/kanei-crm/docker-compose.prod.yml up -d api
-# api health が healthy になるまで待つ
-docker compose --env-file /etc/kanei/compose.env -f /opt/kanei-crm/docker-compose.prod.yml up -d web
+set -a; . "$CUTOVER_ENV"; set +a
+"$REPO_DIR/scripts/nas-cutover.sh" migrate --apply --confirm-db "$CUTOVER_TARGET_DB"
 ```
 
-成功見分け:
+前提: §3 db healthy、§4 health pass、§5文書root pass。scriptはこの順を内部で強制する。
+
+成功: `drizzle-kit migrate` 後に `run-schema-preflight.mjs` が走り、ledger行数/journal数/SQL数が一致する。reportは `CUTOVER_REPORT_DIR` に残る。
+
+失敗: APIを起動しない。終了コードとpreflight reportを残す。DBを手で直さない。DB状態が途中失敗でどうなるかは本番実測がないため、§4のbackupから承認済みrollback手順へ戻す判断が必要である。その手順自体は未定義であり、決まるまで実行禁止。
+
+## 7. アプリ起動
+
+目的: migration済みDBと検査済み文書rootの上で API → Web の順に起動する。
 
 ```bash
-docker compose --env-file /etc/kanei/compose.env -f /opt/kanei-crm/docker-compose.prod.yml ps
-docker compose --env-file /etc/kanei/compose.env -f /opt/kanei-crm/docker-compose.prod.yml logs --no-log-prefix api web
+docker compose --env-file <COMPOSE_ENV> -f "$REPO_DIR/docker-compose.prod.yml" up -d api
+# api healthy待ち
+docker compose --env-file <COMPOSE_ENV> -f "$REPO_DIR/docker-compose.prod.yml" up -d web
+# web healthy待ち
 ```
 
-`ps` は db/api/web が healthy、api/web log の直近起動区間に `error`/`exception` がないことを目視する。traffic をまだ切りえないため、利用者にはまだ見えない。
+成功: `compose ps` で db/api/web healthy、直近起動logの `error`/`exception` 0。失敗: 後続serviceとtrafficを止める。logと§8 healthを残す。appのみ旧成果物に戻すか、全体停止して§4 backupで承認rollbackするか代表判断。
 
-失敗: 後続 service を起動しない。logs と health script の終了コードで止めた service だけ特定し、設定修正は report に残す。
-
-## 7. ヘルス確認
-
-目的: HTTP 200 だけでなく、API から見た DB `ok`、Web health、公開入口を確かめる。
+## 8. health確認
 
 ```bash
-set -a; . /etc/kanei/health.env; set +a
-/opt/kanei-crm/scripts/nas-cutover-health.sh
+HEALTH_ENV=<0600 env path>
+set -a; . "$HEALTH_ENV"; set +a
+"$REPO_DIR/scripts/nas-cutover-health.sh"
 ```
 
-必要な環境名: `CUTOVER_API_HEALTH_URL`（NAS 内 API 直）、`CUTOVER_WEB_HEALTH_URL`（NAS 内 Web 直）、省略可能な `CUTOVER_PUBLIC_HEALTH_URL`、`CUTOVER_HEALTH_TIMEOUT_MS`、証拠用 `CUTOVER_HEALTH_REPORT`。
+必須: `CUTOVER_API_HEALTH_URL`、`CUTOVER_WEB_HEALTH_URL`。任意: `CUTOVER_PUBLIC_HEALTH_URL`、timeout、report。APIは HTTP200 + `status=ok` + `db=ok`、Web/publicは200 + `status=ok`。redirectは不合格。
 
-成功: 全チェック `ok`。API は HTTP 200、`status=ok`、`db=ok` を要求する。Web/public は HTTP 200 と `status=ok` を要求する。response body は script が保存しない。
+失敗: traffic切替禁止。既知のcompose API healthcheckは `status:"ok"`のみ見るため、このscriptの `db=ok` が別に必要である。
 
-失敗: traffic 切りかえ禁止。API `db=down` は DB 依存の失敗として扱う。
+## 9. traffic切替
 
-既知の注意: compose の API healthcheck は `/api/health` の JSON `status:"ok"` だけを見る。DB が down でも endpoint は `status:"ok"` と `db:"down"` を返しうるため、health script の `db=ok` が別に必要である。
+承認された入口方式だけを実行する。既存Caddyへroute追加する場合は現行config backup、構文検査、reload、旧route無効化、新route有効化、certificate結果、戻しconfig場所を記録する。compose Caddyを使う場合は既存80/443 listenerと競合しないこと、`HTTP_BIND`/`HTTPS_BIND` がIP-only仕様であること、`caddy_data` 初回性を確認する。
 
-## 8. traffic 切りかえ
-
-目的: 点検済み Web へ利用者入口だけを移す。
-
-代表者が選んだ方式ごとに、次を事前記録する。本書は両方を同時に実行しない。
-
-1. 既存 NAS Caddy に CRM route を追加する: 現行 config backup、構文検査、reload、旧 route の無効化、新 route 有効化、certificate 発行結果、戻し config の場所。
-2. compose の Caddy を使う: 既存 80/443 listener との競合がないこと、`HTTP_BIND`/`HTTPS_BIND`、`PUBLIC_ORIGIN`、`caddy_data` volume を初回のみ使い、`docker compose ... up -d caddy`。
-
-traffic 切りかえはこの helper の対象外である。実行前に §7 の health が通り、戻し config と §9 の戻し点があることを確認する。
-
-成功: `CUTOVER_PUBLIC_HEALTH_URL` が ok、代表者承認の実ログイン動作確認、audit `occurred_at` が進む、旧入口に新 URL への明示案内が必要なら表示される。
-
-失敗: 新 route/config を無効化し、検証済み旧 config に戻す。公開 health と実ログイン確認が通るまで再切りかえしない。
-
-## 9. 戻し
-
-優先順は「traffic → app → documents → DB data」ではなく、確認できる最後の正常点から戻す。
-
-### 9.1 traffic だけを戻す
-
-対象: 新 route/TLS が悪いが DB・文書書き込みを破棄したくない。
-
-手順: 事前保存した旧 Caddy config に戻し、構文検査後 reload。必要なら新 CRM route を無効化する。公開 health と旧業務確認で閉じる。
-
-### 9.2 app だけを戻す
-
-対象: コード/build の問題で、新しい DB 書き込みをまだ業務データとして採用しない。
-
-```bash
-docker compose --env-file /etc/kanei/compose.env -f /opt/kanei-crm/docker-compose.prod.yml stop web api
-# 承認済み旧成果物/config に戻してから、旧 runbook の起動手順を使う
-```
-
-### 9.3 文書を戻す
-
-対象: 新文書ルートの書き込みを業務採用しない。`CUTOVER_DOCUMENT_BACKUP_DIR` は同一 parent の実 directory で、切りかえ前文書を含む。
-
-DRYRUN:
-
-```bash
-set -a; . /etc/kanei/rollback.env; set +a
-/opt/kanei-crm/scripts/nas-cutover-rollback.sh documents
-```
-
-実行:
-
-```bash
-/opt/kanei-crm/scripts/nas-cutover-rollback.sh documents --apply \
-  --confirm-path "$DOCUMENT_STORAGE_DIR"
-```
-
-成功: 現行を `*.rollback-<timestamp>` として先に退避し、backup directory を rename して元 path に置く。失敗時は退避を戻す。完全に不要になった退避の削除は代表者判断後である。
-
-### 9.4 DB を戻す
-
-対象: 新 DB 書き込みを破棄して、§3 の検証済み backup 時点に戻す。それ以降の DB/文書データは失われる。
-
-既存の `scripts/run-restore-drill.sh` を作り直さず呼ぶ。DRYRUN:
-
-```bash
-set -a; . /etc/kanei/rollback.env; set +a
-/opt/kanei-crm/scripts/nas-cutover-rollback.sh restore-db
-```
-
-実行（空の `kanei_restore_drill_<suffix>` に対する復元と検証）:
-
-```bash
-/opt/kanei-crm/scripts/nas-cutover-rollback.sh restore-db --apply --confirm-db "$RESTORE_TARGET_DB"
-```
-
-成功: drill report の `passed=true`、`schema_preflight.ok=true`、文書 hash 不一致 0、audit append-only trigger あり。scratch DB と復元文書を消さない。
-
-scratch の本番への載せかえは補助 script が行わない。手順を別記録として確定し、代表者承認の上で app 停止、現行 DB の安全退避、承認済み scratch の本番名への付け替え、接続設定確認、API 起動、health、traffic 戻しを行う。ここで行を手で merge しない。
-
-### 9.5 戻せない/追加判断が要る点
-
-- 一時停止中以外の新 DB 書き込みがあった後の backup 戻しは、その書き込みを失う。業務承認記録を先に取る。
-- 0034 は空欄のままなら列/制約削除の SQL が migration comment にあるが、実値が入った後は削除で値を失う。部分 rollback を手で組まない。
-- 0019/0031 の enum value 追加や過去 migration の完全な下向き rollback は単純に定義されていない。DB レベルの部分 rollback はしない。
-- 初回 backup より前に入った本番データはこの Runbook では戻せない。
+成功: public health、代表承認の実ログイン動作、audit進行。失敗: 検証済み旧入口へ戻し、public healthと旧業務確認で閉じる。
 
 ## 10. 見まもり
 
-既存物だけを使う。新しい監視 service、cron、systemd timer、外部 tool はこの手順では導入しない。
+既存toolと手動確認のみ。新しい監視service/cron/timerは導入しない。
 
-| 時間帯 | 何を | 間隔 | 成功基準 | 持ち場 |
-|---|---|---|---|---|
-| 切りかえ直後〜15分 | health script、`compose ps`、API/Web log、audit 最新行 | operator が決めた短い間隔で手動 | API `db=ok`、Web/public ok、unhandled error 0、書き込み audit が進む | 切りかえ担当 |
-| 15分〜1時間 | health script、文書 upload/download 試験（承認合成データ）、backup state | 5〜15分の代表者決定値 | 同上、失敗通知 0 | 切りかえ/運用 |
-| 当日〜24時間 | `backup-health-check.sh`、primary/secondary hash、log、公開 health | 代表者が決める | backup 26時間以内（設定値による）、hash 一致、`last-health.json.passed=true` | 運用 |
+| 時間帯 | 内容 | 間隔 | 成功基準 |
+|---|---|---|---|
+| 切替直後〜15分 | health script、compose ps、API/Web log、audit最新行 | 代表決定の短間隔 | API db=ok、Web/public ok、error 0、audit進行 |
+| 15分〜1時間 | health、承認合成文書upload/download、backup state | 代表決定5〜15分 | 同上、失敗通知0 |
+| 当日〜24時間 | backup health、hash、log、public health | 代表決定 | hash一致、health pass、通知確認 |
 
-既存 timer 定義は backup 本体 02:00、health 08:00、復元訓練第1土曜 03:00 だが、NAS への install/enable は別承認である。実行間隔を「決まった初期値」として採用しない。
+timer定義の install/enable は別承認。26時間はhealthの既定上限であり監視間隔やRPO承認値ではない。
 
-## 11. 時間見積り
+## 11. rollback
 
-本番 NAS の実測はない。正確な見積りは「分からない」として扱う。
+### 11.1 traffic/app
+
+trafficのみ: 旧Caddy configへ戻し、検査後reload。appのみ: web/api停止、承認旧成果物/configで旧手順起動。必要なら新文書書き込みを業務採用しない判断を記録する。
+
+### 11.2 文書
+
+DRYRUNが全確認を先に表示する。applyは `--confirm-path` に現行文書pathを打つ。
+
+```bash
+ROLLBACK_ENV=<0600 env path>
+set -a; . "$ROLLBACK_ENV"; set +a
+"$REPO_DIR/scripts/nas-cutover-rollback.sh" documents
+"$REPO_DIR/scripts/nas-cutover-rollback.sh" documents --apply --confirm-path "$DOCUMENT_STORAGE_DIR"
+```
+
+現行は `*.rollback-<timestamp>` に退避し、backup directoryを元pathへrenameする。2回のrename失敗では exit 18 と退避path・手動戻し案内を出す。退避削除は代表判断後。
+
+### 11.3 backup復元証明（本番DB変更はしない）
+
+この段は「backupが復元できることの証明」までである。新しい `run-restore-drill.sh` は `kanei_restore_drill_*` DBを作り、成功でも失敗でも必ずDROPする。成功時に `DRILL_REPORT` を残さないことがある。`BACKUP_MANIFEST_GPG` 必須である。`RESTORE_TARGET_DB` と `RESTORED_STORAGE_DIR` は caller envではない。
+
+DRYRUNは全確認と前提を先に検査する。applyは URL内の restore DB名を `--confirm-db` に同じ名前で打つ。
+
+```bash
+set -a; . "$ROLLBACK_ENV"; set +a
+"$REPO_DIR/scripts/nas-cutover-rollback.sh" restore-db
+"$REPO_DIR/scripts/nas-cutover-rollback.sh" restore-db --apply --confirm-db <kanei_restore_drill_承認suffix>
+```
+
+成功基準は command rc=0 と、作られた場合の drill出力/失敗時report。scratch DBはdrillが消す。本番DBは変わらない。`full --apply` は復元証明後に文書だけ旧へ戻る可能性があるため、DB新・文書旧の中間状態になる。これは代表者が明示に受理した場合だけ使う。両確認はdrill呼出前に検査する。
+
+### 11.4 本番DBを古い状態へ戻す
+
+手順は未定義であり、このbookでは実行しない。必要項目は「本番DB rollback/promotion手順の承認」である。drill証明だけでは本番は戻らない。書きこみ停止後の新DB書き込みを破棄する判断、停止・退避・promotion・接続切替・起動・health・trafficを含む手順を代表承認付きで別に確定するまで禁止。
+
+### 11.5 戻せない点
+
+- backup後の新書き込みは復元時に失われる。
+- 0034は実値入力後の列削除で値を失う。部分rollbackを手で組まない。
+- 0019/0031などのenum追加の下向きrollbackは単純に定義されていない。
+- 初回backup前の本番データは戻せない。
+- 本番DB promotion手順が未定のため、backup証明だけでは業務 DB を旧時点へ戻せない。
+
+## 12. 時間見積り
+
+本番NAS実測はない。以下は「分からない」を採用する。
 
 | 段階 | 見積り | 根拠 |
 |---|---|---|
-| migration | 本番データ量/I/O 未知のため分からない | 35件の内容と既存 scratch テストの存在は確認したが、本番実測値はない |
-| backup/復元 | 本番規模実測は分からない | 既存資料の合成復元 RTO 約1秒は本番規模と機械が違うため採用しない |
-| Docker image build/start | 分からない | R2 資料は build 成功のみ記録し、所要時間の根拠がない |
-| health/traffic | 数秒〜TLS 状況によるが分からない | DNS/Tunnel/既存 Caddy の実構成が未確認 |
+| migration | 分からない | journal/SQL数は確認したが、本番データ量・I/O・途中失敗実態は未測定 |
+| backup/復元 | 分からない | 旧合成RTO約1秒は本番規模・機械が違い、採用しない |
+| Docker image/start | 分からない | 旧資料は成功のみで所要時間根拠がない |
+| health/traffic | 分からない | DNS/Tunnel/既存Caddy実構成未確認 |
+| NAS作業用空き容量 | 分からない | work・backup・image・DB volumeの実測未取得 |
 
-## 12. 要判断
+## 13. 要判断
 
-- **初期 admin**: production 用の最初の admin 作成手順がない。`packages/db/src/seed.ts` は合成/テスト用であり、既知の初期パスワードを持つため本番で使わない。安全な初回 admin 発行、一時パスワード受け渡し、初回変更強制の設計が必須である。
-- **入口の方式**: 既存 Caddy route 追加と compose Caddy 起動は選択が必要。両方を重ねて port 競合/証明書競合を起こさない。
-- **API health**: `/api/health` が HTTP 200 のまま `db:"down"` を返す現仕様と、compose healthcheck の `status:"ok"` のみ検査は乖離がある。アプリ/ compose を直すか、外部 health script を必須にするか決める。
-- **DB scratch 載せかえ**: 名前付け替えと接続先切替の正確な SQL/手順は、NAS の Postgres 権限・停止手順が確定してから承認付きで定義する。
-- **監視の間隔/継続期間**: 既存 tool だけで実施するが、自動起動は導入しないため、operator の当番と間隔を決める。
-- **本番 DB 名と volume 再初期化**: 既存 compose の `POSTGRES_DB` は `kanei_crm_mvp` 固定である。代表者が別名を決めた場合、空の新 volume で初期化するか compose 成果物を変えるかが必要である。既存 volume の DB 名後付け変更はしない。
+- 初期admin: `p7/bootstrap` の確定を待つ。
+- 入口方式と `HTTP_BIND` IP-only仕様: compose変更の要否を含めオーナー決定。
+- 書きこみ停止方法と backup新しさ基準。
+- rollback/promotion手順と、新書き込み廃棄判断の時間枠。
+- API healthとcompose healthの乖離: `p7/health` の確定を待つ。
+- 監視間隔・継続期間・当番。
+- 本番DB名とcompose `POSTGRES_DB=kanei_crm_mvp` 固定、volume初期化方針。
+- `p7/ops` 89543e5との統合後結合試験（このbranchには実物新版がない）。

@@ -25,8 +25,19 @@ let failed = false;
 for (const check of checks) {
   const result = { label: check.label, ok: false };
   try {
-    const response = await fetch(check.url, { signal: AbortSignal.timeout(timeoutMs) });
+    const response = await fetch(check.url, {
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'manual'
+    });
     result.http_status = response.status;
+    if (response.status >= 300 && response.status < 400) {
+      result.error = 'redirect responses are rejected';
+      result.ok = false;
+      results.push(result);
+      failed = true;
+      console.log(`health failed label=${result.label} http=${result.http_status} status=none db=n/a`);
+      continue;
+    }
     const value = await response.json();
     result.response_status = value.status;
     result.database_state = value.db ?? null;

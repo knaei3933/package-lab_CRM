@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -13,8 +13,13 @@ const repo = process.cwd();
 const cutover = path.join(repo, 'scripts/nas-cutover.sh');
 const rollback = path.join(repo, 'scripts/nas-cutover-rollback.sh');
 const health = path.join(repo, 'scripts/nas-cutover-health.sh');
-const scratchDb = 'kanei_crm_p7cutover_20261125';
-const restoreDb = 'kanei_restore_drill_p7cutover_test';
+const runSuffix = `${process.pid}_${Date.now().toString(36)}`;
+const scratchDb = `kanei_crm_p7cutoverfix_${runSuffix}`;
+const restoreDb = `kanei_restore_drill_p7cutoverfix_${runSuffix}`;
+const expectedMigrations = (() => {
+  const journal = JSON.parse(readFileSync(path.join(repo, 'packages/db/drizzle/meta/_journal.json'), 'utf8')) as { entries: unknown[] };
+  return journal.entries.length;
+})();
 if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required before test module loading');
 const secretsToLeak = [new URL(process.env.DATABASE_URL).password, 'postgresql://'].filter(Boolean) as string[];
 
@@ -60,6 +65,14 @@ function prepareFakeCutover(root: string) {
   writeFileSync(path.join(root, 'backup-state/last-success.json'), '{}\n', { mode: 0o600 });
 }
 
+function addStubBin(root: string, name: string, body: string) {
+  const bin = path.join(root, 'bin');
+  mkdirSync(bin, { recursive: true, mode: 0o700 });
+  const file = path.join(bin, name);
+  writeFileSync(file, `#!/usr/bin/env bash\n${body}\n`, { mode: 0o700 });
+  return bin;
+}
+
 async function snapshot(root: string) {
   const values: Record<string, string> = {};
   const walk = (relative = '') => {
@@ -73,6 +86,75 @@ async function snapshot(root: string) {
   };
   walk();
   return values;
+}
+
+async function expectFailure(
+  promise: Promise<{ stdout: string; stderr: string }>,
+  messagePattern: RegExp,
+  afterCatch?: (output: string, error: unknown) => void
+) {
+  try {
+    await promise;
+  } catch (error) {
+    const failure = error as { stdout?: string; stderr?: string };
+    const output = `${failure.stdout ?? ''}\n${failure.stderr ?? ''}`;
+    expect(output).toMatch(messagePattern);
+    afterCatch?.(output, error);
+    return error;
+  }
+  throw new Error(`expected command to fail with ${messagePattern.source}`);
+}
+
+function restoreEnv(root: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const current = path.join(root, 'documents');
+  const backup = path.join(root, 'documents-before');
+  return {
+    ...process.env,
+    DATABASE_URL: syntheticUrl(),
+    CUTOVER_TARGET_DB: scratchDb,
+    DOCUMENT_STORAGE_DIR: current,
+    CUTOVER_DOCUMENT_BACKUP_DIR: backup,
+    CUTOVER_ROLLBACK_REPORT_DIR: path.join(root, 'report'),
+    ...extra
+  };
+}
+
+function prepareRollbackFiles(root: string) {
+  const current = path.join(root, 'documents');
+  const backup = path.join(root, 'documents-before');
+  const report = path.join(root, 'report');
+  const artifacts = path.join(root, 'artifacts');
+  mkdirSync(current, { recursive: true, mode: 0o700 });
+  mkdirSync(backup, { recursive: true, mode: 0o700 });
+  mkdirSync(report, { recursive: true, mode: 0o700 });
+  mkdirSync(artifacts, { recursive: true, mode: 0o700 });
+  writeFileSync(path.join(current, 'new.txt'), 'new');
+  writeFileSync(path.join(backup, 'old.txt'), 'old');
+  for (const name of ['database.gpg', 'documents.gpg', 'manifest.gpg']) {
+    writeFileSync(path.join(artifacts, name), 'not-run');
+  }
+  mkdirSync(path.join(root, 'gpg'), { recursive: true, mode: 0o700 });
+  mkdirSync(path.join(root, 'source'), { recursive: true, mode: 0o700 });
+  mkdirSync(path.join(root, 'tmp'), { recursive: true, mode: 0o700 });
+  return { current, backup, report, artifacts };
+}
+
+function validRestoreEnv(root: string, extra: Record<string, string> = {}) {
+  const { artifacts } = prepareRollbackFiles(root);
+  return restoreEnv(root, {
+    RESTORE_DATABASE_URL: databaseUrl(restoreDb),
+    RESTORE_CONFIRM_TOKEN: 'kanei-restore-confirm-20261119',
+    BACKUP_DATABASE_GPG: path.join(artifacts, 'database.gpg'),
+    BACKUP_DOCUMENTS_GPG: path.join(artifacts, 'documents.gpg'),
+    BACKUP_MANIFEST_GPG: path.join(artifacts, 'manifest.gpg'),
+    RESTORE_GPG_HOMEDIR: path.join(root, 'gpg'),
+    RESTORE_SOURCE_STORAGE_DIR: path.join(root, 'source'),
+    DRILL_REPORT: path.join(root, 'drill-failure.json'),
+    RESTORE_DB_ADMIN_DATABASE: 'postgres',
+    BACKUP_PGCONNECT_TIMEOUT: '7',
+    TMPDIR: path.join(root, 'tmp'),
+    ...extra
+  });
 }
 
 async function createScratch() {
@@ -111,17 +193,21 @@ async function ledgerRows(connectionString: string) {
   }
 }
 
-let root = '';
-
-beforeAll(async () => {
+async function testDbLedgerCount() {
   const client = new pg.Client({ connectionString: process.env.DATABASE_URL! });
   await client.connect();
   try {
-    const before = await client.query('select count(*)::int as n from drizzle.__drizzle_migrations');
-    expect(before.rows[0]?.n).toBe(35);
+    const result = await client.query('select count(*)::int as n from drizzle.__drizzle_migrations');
+    return result.rows[0]?.n ?? -1;
   } finally {
     await client.end();
   }
+}
+
+let root = '';
+
+beforeAll(async () => {
+  expect(await testDbLedgerCount()).toBe(expectedMigrations);
   await createScratch();
   root = await (await import('node:fs/promises')).mkdtemp(path.join(tmpdir(), 'kanei-cutover-scripts-'));
 });
@@ -129,14 +215,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await dropScratch();
   if (root && existsSync(root)) rmSync(root, { recursive: true, force: true });
-  const client = new pg.Client({ connectionString: process.env.DATABASE_URL! });
-  await client.connect();
-  try {
-    const after = await client.query('select count(*)::int as n from drizzle.__drizzle_migrations');
-    expect(after.rows[0]?.n).toBe(35);
-  } finally {
-    await client.end();
-  }
+  expect(await testDbLedgerCount()).toBe(expectedMigrations);
 });
 
 describe('NAS cutover scripts', () => {
@@ -149,17 +228,35 @@ describe('NAS cutover scripts', () => {
     const output = `${result.stdout}\n${result.stderr}`;
     expect(result.stdout).toContain('DRYRUN passed; no state was changed');
     expect(output).toContain(`target_database=${scratchDb}`);
+    expect(output).toContain(`migrations=${expectedMigrations}`);
     for (const secret of secretsToLeak) expect(output).not.toContain(secret);
     expect(await snapshot(work)).toEqual(before);
   }, 15_000);
+
+  it('rejects an inconsistent migration journal before DRYRUN', async () => {
+    const work = path.join(root, 'migration-shape');
+    const migrations = path.join(work, 'drizzle');
+    mkdirSync(path.join(migrations, 'meta'), { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(migrations, 'meta/_journal.json'), JSON.stringify({ entries: [{ tag: '0001_ok' }] }));
+    writeFileSync(path.join(migrations, '0001_ok.sql'), 'select 1;');
+    writeFileSync(path.join(migrations, '9999_extra.sql'), 'select 2;');
+    prepareFakeCutover(work);
+    await expectFailure(execFileAsync(cutover, ['full'], {
+      cwd: repo,
+      env: baseEnv({ __root: work, CUTOVER_MIGRATIONS_DIR: migrations })
+    }), /journal\/SQL count mismatch/);
+    await expectFailure(execFileAsync(cutover, ['migrate', '--apply', '--confirm-db', scratchDb], {
+      cwd: repo,
+      env: baseEnv({ __root: work, CUTOVER_MIGRATIONS_DIR: migrations })
+    }), /test-only and may not override an apply path/);
+  });
 
   it('fails closed on a missing destination name', async () => {
     const work = path.join(root, 'missing');
     prepareFakeCutover(work);
     const env = baseEnv({ __root: work });
     delete env.CUTOVER_TARGET_DB;
-    await expect(execFileAsync(cutover, ['full'], { cwd: repo, env }))
-      .rejects.toThrow(/missing environment variable: CUTOVER_TARGET_DB/);
+    await expectFailure(execFileAsync(cutover, ['full'], { cwd: repo, env }), /missing environment variable: CUTOVER_TARGET_DB/);
   });
 
   it.each([
@@ -168,44 +265,141 @@ describe('NAS cutover scripts', () => {
   ])('refuses the %s', async (_title, database) => {
     const work = path.join(root, `protected-${database}`);
     prepareFakeCutover(work);
-    await expect(execFileAsync(cutover, ['full'], { cwd: repo, env: baseEnv({ __root: work }, databaseUrl(database)) }))
-      .rejects.toThrow(/refusing protected destination database/);
+    await expectFailure(execFileAsync(cutover, ['full'], {
+      cwd: repo,
+      env: baseEnv({ __root: work }, databaseUrl(database))
+    }), /refuses protected destination database/);
   });
 
-  it('rejects database URLs that carry a query', async () => {
-    const work = path.join(root, 'query');
+  it('rejects database URLs that carry a query or bare query separator', async () => {
+    for (const [index, suffix] of ['?sslmode=disable', '?'].entries()) {
+      const work = path.join(root, `query-${index}`);
+      prepareFakeCutover(work);
+      await expectFailure(execFileAsync(cutover, ['full'], {
+        cwd: repo,
+        env: baseEnv({ __root: work }, `${syntheticUrl()}${suffix}`)
+      }), /must not contain a query/);
+    }
+  });
+
+  it('protects administrative names case-insensitively while allowing similarly named databases', async () => {
+    const bin = addStubBin(root, 'npx', `printf '%s\\n' "$*" >> ${path.join(root, 'npx-calls.tsv')}\nexit 97\n`);
+    const healthBin = addStubBin(root, 'backup-health-check.sh', `echo called >> ${path.join(root, 'health-calls.tsv')}\necho "backup health: passed"\n`);
+    const combinedPath = `${healthBin}:${bin}:${process.env.PATH}`;
+    for (const database of ['postgres', 'template0', 'template1', 'Kanei_CRM_MVP', 'KANEI_CRM_MVP_TEST', 'KANEI_CRM_MVP_TEST', 'POSTGRES', 'Template0']) {
+      const work = path.join(root, `admin-${database}`);
+      prepareFakeCutover(work);
+      await expectFailure(execFileAsync(cutover, ['migrate', '--apply', '--confirm-db', database], {
+        cwd: repo,
+        env: baseEnv({ __root: work, PATH: combinedPath }, databaseUrl(database))
+      }), /refuses protected destination database/);
+      expect(existsSync(path.join(root, 'health-calls.tsv'))).toBe(false);
+      expect(existsSync(path.join(root, 'npx-calls.tsv'))).toBe(false);
+    }
+    for (const database of ['kanei_crm_mvp2', 'kanei_crm_mvp_test_x', 'manei_crm_mvp']) {
+      const work = path.join(root, `distinct-${database}`);
+      prepareFakeCutover(work);
+      await expectFailure(execFileAsync(cutover, ['migrate', '--apply', '--confirm-db', database], {
+        cwd: repo,
+        env: baseEnv({ __root: work, PATH: combinedPath }, databaseUrl(database))
+      }), /refuses protected destination database|stage: database migration/);
+      expect(readFileSync(path.join(root, 'npx-calls.tsv'), 'utf8')).toContain('drizzle-kit migrate');
+      rmSync(path.join(root, 'npx-calls.tsv'), { force: true });
+    }
+  });
+
+  it('applies the review URL rejection matrix through the shared validator', async () => {
+    const cases: Array<{ label: string; target: string; url: string; pattern: RegExp }> = [
+      { label: 'postgres scheme protected', target: 'kanei_crm_mvp', url: `postgres://kanei:synthetic@127.0.0.1:5499/kanei_crm_mvp`, pattern: /refuses protected destination database/ },
+      { label: 'mixed case demo', target: 'Kanei_CRM_MVP', url: `postgresql://kanei:synthetic@127.0.0.1:5499/Kanei_CRM_MVP`, pattern: /refuses protected destination database/ },
+      { label: 'uppercase shared test', target: 'KANEI_CRM_MVP_TEST', url: `postgresql://kanei:synthetic@127.0.0.1:5499/KANEI_CRM_MVP_TEST`, pattern: /refuses protected destination database/ },
+      { label: 'uppercase admin', target: 'POSTGRES', url: `postgresql://kanei:synthetic@127.0.0.1:5499/POSTGRES`, pattern: /refuses protected destination database/ },
+      { label: 'mixed template', target: 'Template0', url: `postgresql://kanei:synthetic@127.0.0.1:5499/Template0`, pattern: /refuses protected destination database/ },
+      { label: 'trailing whitespace URL', target: 'kanei_crm_mvp', url: `postgresql://kanei:synthetic@127.0.0.1:5499/kanei_crm_mvp%20`, pattern: /whitespace or control/ },
+      { label: 'newline URL', target: 'kanei_crm_mvp', url: `postgresql://kanei:synthetic@127.0.0.1:5499/kanei_crm_mvp%0A`, pattern: /whitespace or control/ },
+      { label: 'trailing slash', target: 'kanei_crm_mvp', url: `postgresql://kanei:synthetic@127.0.0.1:5499/kanei_crm_mvp/`, pattern: /database name|confirmation database name does not match/ },
+      { label: 'hash treated as fragment', target: 'kanei_crm_mvp', url: `postgresql://kanei:synthetic@127.0.0.1:5499/kanei_crm_mvp#frag`, pattern: /refuses protected destination database/ },
+      { label: 'multihost', target: 'kanei_crm_mvp2', url: `postgresql://kanei:synthetic@a:5499,b:5498/kanei_crm_mvp2`, pattern: /invalid|shape/ },
+      { label: 'database missing', target: 'x', url: `postgresql://kanei:synthetic@127.0.0.1:5499/`, pattern: /database name/ },
+      { label: 'encoded user', target: 'kanei_crm_mvp', url: `postgresql://kanei%40example:synthetic%2Fsecret@127.0.0.1:5499/kanei_crm_mvp`, pattern: /refuses protected destination database/ },
+      { label: 'query value', target: 'kanei_crm_mvp2', url: `postgresql://kanei:synthetic@127.0.0.1:5499/kanei_crm_mvp2?sslmode=disable`, pattern: /query/ },
+      { label: 'query host', target: 'kanei_crm_mvp2', url: `postgresql://kanei:synthetic@127.0.0.1:5499/kanei_crm_mvp2?host=bad`, pattern: /query/ },
+      { label: 'bare query', target: 'kanei_crm_mvp2', url: `postgresql://kanei:synthetic@127.0.0.1:5499/kanei_crm_mvp2?`, pattern: /query/ },
+      { label: 'http scheme', target: 'kanei_crm_mvp2', url: `http://127.0.0.1:5499/kanei_crm_mvp2`, pattern: /postgres:\/\/ or postgresql:\/\// },
+      { label: 'file scheme', target: 'kanei_crm_mvp2', url: `file:///kanei_crm_mvp2`, pattern: /postgres:\/\/ or postgresql:\/\// }
+    ];
+    for (const [index, item] of cases.entries()) {
+      const work = path.join(root, `url-${index}`);
+      prepareFakeCutover(work);
+      const env = baseEnv({ __root: work });
+      env.CUTOVER_TARGET_DB = item.target;
+      env.DATABASE_URL = item.url;
+      await expectFailure(execFileAsync(cutover, ['preflight'], { cwd: repo, env }), item.pattern);
+    }
+  });
+
+  it('rejects an independently typed destination that differs from the URL', async () => {
+    const work = path.join(root, 'target-mismatch');
+    const bin = addStubBin(work, 'npx', `printf '%s\\n' "$*" >> ${path.join(work, 'npx-calls.tsv')}\nexit 97\n`);
     prepareFakeCutover(work);
-    const url = `${syntheticUrl()}?sslmode=disable`;
-    await expect(execFileAsync(cutover, ['full'], { cwd: repo, env: baseEnv({ __root: work }, url) }))
-      .rejects.toThrow(/must not contain a query/);
+    await expectFailure(execFileAsync(cutover, ['migrate', '--apply', '--confirm-db', `${scratchDb}-wrong`], {
+      cwd: repo,
+      env: baseEnv({ __root: work, PATH: `${bin}:${process.env.PATH}` })
+    }), /confirmation database name does not match/);
+    expect(existsSync(path.join(work, 'npx-calls.tsv'))).toBe(false);
   });
 
   it('does not enter the apply path without --apply and matching confirmation', async () => {
     const work = path.join(root, 'confirm');
     prepareFakeCutover(work);
-    await expect(execFileAsync(cutover, ['full', '--apply'], { cwd: repo, env: baseEnv({ __root: work }) }))
-      .rejects.toThrow(/confirmation database name does not match/);
-    await expect(execFileAsync(cutover, ['full', '--apply', '--confirm-db', 'not-the-target'], { cwd: repo, env: baseEnv({ __root: work }) }))
-      .rejects.toThrow(/confirmation database name does not match/);
+    await expectFailure(execFileAsync(cutover, ['full', '--apply'], { cwd: repo, env: baseEnv({ __root: work }) }), /confirmation database name does not match/);
+    await expectFailure(execFileAsync(cutover, ['full', '--apply', '--confirm-db', 'not-the-target'], { cwd: repo, env: baseEnv({ __root: work }) }), /confirmation database name does not match/);
     expect(existsSync(path.join(work, 'report/schema-preflight.json'))).toBe(false);
   });
 
-  it('applies migrations only to the confirmed scratch destination and verifies 35 rows', async () => {
+  it.each([
+    ['migrate', 'migrate'],
+    ['full', 'full']
+  ])('requires backup health before %s changes the database', async (_title, mode) => {
+    const work = path.join(root, `${mode}-backup-gate`);
+    const bin = addStubBin(work, 'npx', `printf '%s\\n' "$*" >> ${path.join(work, 'npx-calls.tsv')}\nexit 97\n`);
+    prepareFakeCutover(work);
+    await expectFailure(execFileAsync(cutover, [mode, '--apply', '--confirm-db', scratchDb], {
+      cwd: repo,
+      env: baseEnv({ __root: work, PATH: `${bin}:${process.env.PATH}` })
+    }), /backup health: failed/);
+    expect(existsSync(path.join(work, 'npx-calls.tsv'))).toBe(false);
+  });
+
+  it('performs document preflight before backup health in a full apply', async () => {
+    const work = path.join(root, 'full-read-preflight');
+    const bin = addStubBin(work, 'backup-health-check.sh', `echo called >> ${path.join(work, 'health-calls.tsv')}\nexit 0\n`);
+    prepareFakeCutover(work);
+    writeFileSync(path.join(work, 'documents/not-empty.txt'), 'x');
+    await expectFailure(execFileAsync(cutover, ['full', '--apply', '--confirm-db', scratchDb], {
+      cwd: repo,
+      env: baseEnv({ __root: work, PATH: `${bin}:${process.env.PATH}` })
+    }), /empty private directory/);
+    expect(existsSync(path.join(work, 'health-calls.tsv'))).toBe(false);
+  });
+
+  it('applies migrations only to the confirmed scratch destination and verifies the journal count', async () => {
     const work = path.join(root, 'apply');
+    const healthBin = addStubBin(work, 'backup-health-check.sh', 'echo "backup health: passed"\n');
     prepareFakeCutover(work);
     const result = await execFileAsync(cutover, ['migrate', '--apply', '--confirm-db', scratchDb], {
       cwd: repo,
-      env: baseEnv({ __root: work }),
+      env: baseEnv({ __root: work, PATH: `${healthBin}:${process.env.PATH}` }),
       timeout: 60_000
     });
     const output = `${result.stdout}\n${result.stderr}`;
     for (const secret of secretsToLeak) expect(output).not.toContain(secret);
     const rows = await ledgerRows(databaseUrl(scratchDb));
-    expect(rows).toHaveLength(35);
+    expect(rows).toHaveLength(expectedMigrations);
     const reports = readdirSync(path.join(work, 'report')).filter(name => name.startsWith('schema-preflight-'));
     expect(reports).toHaveLength(1);
     const report = JSON.parse(readFileSync(path.join(work, 'report', reports[0]!), 'utf8'));
-    expect(report).toMatchObject({ target: scratchDb, ok: true, applied: 35, required: 35 });
+    expect(report).toMatchObject({ target: scratchDb, ok: true, applied: expectedMigrations, required: expectedMigrations });
   }, 70_000);
 
   it('requires API health to contain status ok and database ok', async () => {
@@ -240,7 +434,7 @@ describe('NAS cutover scripts', () => {
       expect(value.passed).toBe(true);
       expect(value.results).toHaveLength(3);
       wantedDown = true;
-      await expect(execFileAsync(health, [], { cwd: repo, env })).rejects.toThrow();
+      await expectFailure(execFileAsync(health, [], { cwd: repo, env }), /health failed label=api/);
       const failed = JSON.parse(readFileSync(report, 'utf8'));
       expect(failed.passed).toBe(false);
       expect(failed.results[0]?.database_state).toBe('down');
@@ -249,123 +443,230 @@ describe('NAS cutover scripts', () => {
     }
   }, 15_000);
 
-  it('keeps a documents rollback DRYRUN unchanged', async () => {
-    const work = path.join(root, 'rollback-dryrun');
-    const current = path.join(work, 'documents');
-    const backup = path.join(work, 'documents-before');
-    const report = path.join(work, 'report');
-    mkdirSync(current, { recursive: true, mode: 0o700 });
-    mkdirSync(backup, { recursive: true, mode: 0o700 });
-    mkdirSync(report, { recursive: true, mode: 0o700 });
-    writeFileSync(path.join(current, 'new.txt'), 'new');
-    writeFileSync(path.join(backup, 'old.txt'), 'old');
-    const before = await snapshot(work);
-    const result = await execFileAsync(rollback, ['documents'], {
+  it('rejects a health redirect instead of following it', async () => {
+    let healthyHits = 0;
+    const server: Server = createServer((request, response) => {
+      if (request.url === '/redirect') {
+        response.statusCode = 302;
+        response.setHeader('location', '/healthy');
+        response.end();
+      } else {
+        healthyHits += 1;
+        response.setHeader('content-type', 'application/json');
+        response.end(JSON.stringify({ status: 'ok' }));
+      }
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('test server address unavailable');
+    try {
+      await expectFailure(execFileAsync(health, [], {
+        cwd: repo,
+        env: {
+          ...process.env,
+          CUTOVER_API_HEALTH_URL: `http://127.0.0.1:${address.port}/healthy`,
+          CUTOVER_WEB_HEALTH_URL: `http://127.0.0.1:${address.port}/healthy`,
+          CUTOVER_PUBLIC_HEALTH_URL: `http://127.0.0.1:${address.port}/redirect`,
+          CUTOVER_HEALTH_TIMEOUT_MS: '2000'
+        }
+      }), /http=302/);
+      expect(healthyHits).toBe(2);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
+  it('rejects a missing health status field', async () => {
+    const server: Server = createServer((request, response) => {
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({ db: 'ok' }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('test server address unavailable');
+    try {
+      await expectFailure(execFileAsync(health, [], {
+        cwd: repo,
+        env: {
+          ...process.env,
+          CUTOVER_API_HEALTH_URL: `http://127.0.0.1:${address.port}/api`,
+          CUTOVER_WEB_HEALTH_URL: `http://127.0.0.1:${address.port}/web`,
+          CUTOVER_HEALTH_TIMEOUT_MS: '2000'
+        }
+      }), /health failed/);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  });
+
+  it('rejects an invalid health timeout before making requests', async () => {
+    await expectFailure(execFileAsync(health, [], {
       cwd: repo,
       env: {
         ...process.env,
-        DATABASE_URL: syntheticUrl(),
-        CUTOVER_TARGET_DB: scratchDb,
-        DOCUMENT_STORAGE_DIR: current,
-        CUTOVER_DOCUMENT_BACKUP_DIR: backup,
-        CUTOVER_ROLLBACK_REPORT_DIR: report
+        CUTOVER_API_HEALTH_URL: 'http://127.0.0.1:5499/api-health',
+        CUTOVER_WEB_HEALTH_URL: 'http://127.0.0.1:5499/web-health',
+        CUTOVER_HEALTH_TIMEOUT_MS: '-1'
       }
-    });
+    }), /positive number/);
+  });
+
+  it('keeps a documents rollback DRYRUN unchanged', async () => {
+    const work = path.join(root, 'rollback-dryrun');
+    prepareRollbackFiles(work);
+    const before = await snapshot(work);
+    const result = await execFileAsync(rollback, ['documents'], { cwd: repo, env: restoreEnv(work) });
     expect(result.stdout).toContain('DRYRUN passed; no state was changed');
     expect(await snapshot(work)).toEqual(before);
   });
 
   it('rejects a rollback apply when the typed document path differs', async () => {
     const work = path.join(root, 'rollback-confirm');
-    const current = path.join(work, 'documents');
-    const backup = path.join(work, 'documents-before');
-    const report = path.join(work, 'report');
-    mkdirSync(current, { recursive: true, mode: 0o700 });
-    mkdirSync(backup, { recursive: true, mode: 0o700 });
-    mkdirSync(report, { recursive: true, mode: 0o700 });
-    writeFileSync(path.join(current, 'new.txt'), 'new');
-    writeFileSync(path.join(backup, 'old.txt'), 'old');
+    prepareRollbackFiles(work);
     const before = await snapshot(work);
-    await expect(execFileAsync(rollback, ['documents', '--apply', '--confirm-path', `${current}-wrong`], {
+    await expectFailure(execFileAsync(rollback, ['documents', '--apply', '--confirm-path', `${work}/documents-wrong`], {
       cwd: repo,
-      env: {
-        ...process.env,
-        DATABASE_URL: syntheticUrl(),
-        CUTOVER_TARGET_DB: scratchDb,
-        DOCUMENT_STORAGE_DIR: current,
-        CUTOVER_DOCUMENT_BACKUP_DIR: backup,
-        CUTOVER_ROLLBACK_REPORT_DIR: report
-      }
-    })).rejects.toThrow(/confirmation document path does not match/);
+      env: restoreEnv(work)
+    }), /confirmation document path does not match/);
     expect(await snapshot(work)).toEqual(before);
   });
 
   it('swaps only the confirmed local test document paths and preserves the current copy', async () => {
     const work = path.join(root, 'rollback-apply');
-    const current = path.join(work, 'documents');
-    const backup = path.join(work, 'documents-before');
-    const report = path.join(work, 'report');
-    mkdirSync(current, { recursive: true, mode: 0o700 });
-    mkdirSync(backup, { recursive: true, mode: 0o700 });
-    mkdirSync(report, { recursive: true, mode: 0o700 });
-    writeFileSync(path.join(current, 'new.txt'), 'new');
-    writeFileSync(path.join(backup, 'old.txt'), 'old');
-    const result = await execFileAsync(rollback, ['documents', '--apply', '--confirm-path', current], {
+    const paths = prepareRollbackFiles(work);
+    const result = await execFileAsync(rollback, ['documents', '--apply', '--confirm-path', paths.current], {
       cwd: repo,
-      env: {
-        ...process.env,
-        DATABASE_URL: syntheticUrl(),
-        CUTOVER_TARGET_DB: scratchDb,
-        DOCUMENT_STORAGE_DIR: current,
-        CUTOVER_DOCUMENT_BACKUP_DIR: backup,
-        CUTOVER_ROLLBACK_REPORT_DIR: report
-      }
+      env: restoreEnv(work)
     });
     expect(result.stdout).toContain('rollback helper mode completed: documents');
-    expect(readFileSync(path.join(current, 'old.txt'), 'utf8')).toBe('old');
-    expect(existsSync(path.join(current, 'new.txt'))).toBe(false);
+    expect(readFileSync(path.join(paths.current, 'old.txt'), 'utf8')).toBe('old');
+    expect(existsSync(path.join(paths.current, 'new.txt'))).toBe(false);
     const kept = readdirSync(work).find(name => name.startsWith('documents.rollback-'));
     expect(kept).toBeTruthy();
     expect(readFileSync(path.join(work, kept!, 'new.txt'), 'utf8')).toBe('new');
-    expect(readdirSync(report)).toHaveLength(1);
+    expect(readdirSync(paths.report)).toHaveLength(1);
   });
 
-  it('plans the existing restore drill without changing its inputs', async () => {
-    const work = path.join(root, 'restore-dryrun');
-    const restored = path.join(work, 'restored');
-    const current = path.join(work, 'documents');
-    const backup = path.join(work, 'documents-before');
-    const report = path.join(work, 'drill.json');
-    mkdirSync(restored, { recursive: true, mode: 0o700 });
-    mkdirSync(current, { recursive: true, mode: 0o700 });
-    mkdirSync(backup, { recursive: true, mode: 0o700 });
-    writeFileSync(path.join(current, 'current.txt'), 'current');
-    writeFileSync(path.join(backup, 'before.txt'), 'before');
-    writeFileSync(path.join(work, 'database.gpg'), 'not-run');
-    writeFileSync(path.join(work, 'documents.gpg'), 'not-run');
-    const before = await snapshot(work);
-    const result = await execFileAsync(rollback, ['restore-db'], {
+  it('reports and exits explicitly when both rollback renames fail', async () => {
+    const work = path.join(root, 'rollback-double-failure');
+    const paths = prepareRollbackFiles(work);
+    const bin = addStubBin(work, 'mv', `count_file="$CUTOVER_MV_COUNT"\ncount=0\n[[ -f "$count_file" ]] && count=$(cat "$count_file")\ncount=$((count + 1))\nprintf '%s\\n' "$count" > "$count_file"\nif (( count == 1 )); then exec /bin/mv "$@"; fi\nexit 93\n`);
+    await expectFailure(execFileAsync(rollback, ['documents', '--apply', '--confirm-path', paths.current], {
       cwd: repo,
-      env: {
-        ...process.env,
-        DATABASE_URL: syntheticUrl(),
-        CUTOVER_TARGET_DB: scratchDb,
-        DOCUMENT_STORAGE_DIR: current,
-        CUTOVER_DOCUMENT_BACKUP_DIR: backup,
-        RESTORE_DATABASE_URL: databaseUrl(restoreDb),
-        RESTORE_TARGET_DB: restoreDb,
-        RESTORE_CONFIRM_TOKEN: 'kanei-restore-confirm-20261119',
-        BACKUP_DATABASE_GPG: path.join(work, 'database.gpg'),
-        BACKUP_DOCUMENTS_GPG: path.join(work, 'documents.gpg'),
-        RESTORE_GPG_HOMEDIR: work,
-        RESTORED_STORAGE_DIR: restored,
-        RESTORE_SOURCE_STORAGE_DIR: work,
-        DRILL_REPORT: report
-      }
+      env: restoreEnv(work, { PATH: `${bin}:${process.env.PATH}`, CUTOVER_MV_COUNT: path.join(work, 'mv-count') })
+    }), /DOUBLE-FAILURE|current documents remain/);
+    expect((await readFileSync(path.join(work, 'mv-count'), 'utf8')).trim()).toBe('3');
+    expect(existsSync(paths.current)).toBe(false);
+    expect(readdirSync(work).some(name => name.startsWith('documents.rollback-'))).toBe(true);
+    expect(existsSync(path.join(paths.report, 'documents-rollback'))).toBe(false);
+  });
+
+  it('refuses a protected production destination before rollback', async () => {
+    const work = path.join(root, 'rollback-protected');
+    prepareRollbackFiles(work);
+    const bin = addStubBin(work, 'run-restore-drill.sh', `echo called >> ${path.join(work, 'drill-calls.tsv')}\nexit 0\n`);
+    const url = databaseUrl('postgres');
+    await expectFailure(execFileAsync(rollback, ['restore-db', '--apply', '--confirm-db', 'postgres'], {
+      cwd: repo,
+      env: restoreEnv(work, { PATH: `${bin}:${process.env.PATH}`, DATABASE_URL: url, CUTOVER_TARGET_DB: 'postgres', RESTORE_DATABASE_URL: url })
+    }), /refuses protected destination database/);
+    expect(existsSync(path.join(work, 'drill-calls.tsv'))).toBe(false);
+  });
+
+  it('requires the new restore drill form, prefix, and all preconditions before calling it', async () => {
+    const work = path.join(root, 'restore-new-form');
+    const paths = prepareRollbackFiles(work);
+    const missing = { ...validRestoreEnv(work) };
+    delete missing.BACKUP_MANIFEST_GPG;
+    const bin = addStubBin(work, 'run-restore-drill.sh', `echo called >> ${path.join(work, 'drill-calls.tsv')}\nexit 0\n`);
+    await expectFailure(execFileAsync(rollback, ['restore-db', '--apply', '--confirm-db', restoreDb], {
+      cwd: repo,
+      env: { ...missing, PATH: `${bin}:${process.env.PATH}` }
+    }), /BACKUP_MANIFEST_GPG/);
+    expect(existsSync(path.join(work, 'drill-calls.tsv'))).toBe(false);
+
+    const wrongPrefix = { ...validRestoreEnv(work), RESTORE_DATABASE_URL: databaseUrl(`${scratchDb}_wrong_prefix`) };
+    await expectFailure(execFileAsync(rollback, ['restore-db', '--apply', '--confirm-db', `${scratchDb}_wrong_prefix`], {
+      cwd: repo,
+      env: { ...wrongPrefix, PATH: `${bin}:${process.env.PATH}` }
+    }), /restore database must start with kanei_restore_drill_/);
+    expect(existsSync(path.join(work, 'drill-calls.tsv'))).toBe(false);
+
+    const mismatch = validRestoreEnv(work);
+    await expectFailure(execFileAsync(rollback, ['restore-db', '--apply', '--confirm-db', `${restoreDb}-wrong`], {
+      cwd: repo,
+      env: { ...mismatch, PATH: `${bin}:${process.env.PATH}` }
+    }), /confirmation restore database name does not match/);
+    expect(existsSync(path.join(work, 'drill-calls.tsv'))).toBe(false);
+  });
+
+  it('passes the new restore drill environment and ignores legacy target/storage inputs', async () => {
+    const work = path.join(root, 'restore-new-form-passed');
+    const bin = path.join(work, 'bin');
+    const env = validRestoreEnv(work, { PATH: `${bin}:${process.env.PATH}` });
+    mkdirSync(bin, { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(bin, 'run-restore-drill.sh'), `#!/usr/bin/env bash\n{
+      echo "BACKUP_MANIFEST_GPG_SET=\${BACKUP_MANIFEST_GPG:+yes}"
+      echo "RESTORE_DB_ADMIN_DATABASE_SET=\${RESTORE_DB_ADMIN_DATABASE:+yes}"
+      echo "BACKUP_PGCONNECT_TIMEOUT_SET=\${BACKUP_PGCONNECT_TIMEOUT:+yes}"
+      echo "TMPDIR_SET=\${TMPDIR:+yes}"
+      echo "RESTORE_TARGET_DB_SET=\${RESTORE_TARGET_DB:+yes}"
+      echo "RESTORED_STORAGE_DIR_SET=\${RESTORED_STORAGE_DIR:+yes}"
+    } > "$CUTOVER_DRILL_STUB_OUT"\nexit 0\n`, { mode: 0o700 });
+    const result = await execFileAsync(rollback, ['restore-db', '--apply', '--confirm-db', restoreDb], {
+      cwd: repo,
+      env: { ...env, CUTOVER_DRILL_STUB_OUT: path.join(work, 'drill-stub.env') }
     });
-    expect(result.stdout).toContain('restore selected encrypted backup');
-    expect(result.stdout).toContain('DRYRUN passed; no state was changed');
+    const stub = readFileSync(path.join(work, 'drill-stub.env'), 'utf8');
+    expect(stub).toContain('BACKUP_MANIFEST_GPG_SET=yes');
+    expect(stub).toContain('RESTORE_DB_ADMIN_DATABASE_SET=yes');
+    expect(stub).toContain('BACKUP_PGCONNECT_TIMEOUT_SET=yes');
+    expect(stub).toContain('TMPDIR_SET=yes');
+    expect(stub).not.toContain('RESTORE_TARGET_DB_SET=yes');
+    expect(stub).not.toContain('RESTORED_STORAGE_DIR_SET=yes');
+    expect(result.stdout).toContain('proof only');
+    expect(result.stdout).toContain('dropped its scratch database');
+  });
+
+  it('fails the full rollback when the restore drill fails and makes no document swap', async () => {
+    const work = path.join(root, 'restore-drill-failure');
+    const paths = prepareRollbackFiles(work);
+    const bin = addStubBin(work, 'run-restore-drill.sh', `echo called >> ${path.join(work, 'drill-calls.tsv')}\necho 'restore drill stub failed' >&2\nexit 17\n`);
+    const before = await snapshot(work);
+    await expectFailure(execFileAsync(rollback, ['full', '--apply', '--confirm-db', restoreDb, '--confirm-path', paths.current], {
+      cwd: repo,
+      env: { ...validRestoreEnv(work), PATH: `${bin}:${process.env.PATH}` }
+    }), /restore drill stub failed/);
+    expect((await readFileSync(path.join(work, 'drill-calls.tsv'), 'utf8')).trim().split('\n')).toHaveLength(1);
+    rmSync(path.join(work, 'drill-calls.tsv'), { force: true });
     expect(await snapshot(work)).toEqual(before);
-    expect(existsSync(report)).toBe(false);
+  });
+
+  it('checks every full rollback confirmation before invoking the restore drill', async () => {
+    const work = path.join(root, 'full-confirm-before-drill');
+    const paths = prepareRollbackFiles(work);
+    const bin = addStubBin(work, 'run-restore-drill.sh', `echo called >> ${path.join(work, 'drill-calls.tsv')}\nexit 0\n`);
+    const before = await snapshot(work);
+    await expectFailure(execFileAsync(rollback, ['full', '--apply', '--confirm-db', restoreDb], {
+      cwd: repo,
+      env: { ...validRestoreEnv(work), PATH: `${bin}:${process.env.PATH}` }
+    }), /confirmation document path does not match/);
+    expect(existsSync(path.join(work, 'drill-calls.tsv'))).toBe(false);
+    expect(await snapshot(work)).toEqual(before);
+  });
+
+  it('plans a proof-only full rollback without implying production promotion', async () => {
+    const work = path.join(root, 'restore-dryrun');
+    const paths = prepareRollbackFiles(work);
+    const before = await snapshot(work);
+    const result = await execFileAsync(rollback, ['full'], { cwd: repo, env: validRestoreEnv(work) });
+    const output = `${result.stdout}\n${result.stderr}`;
+    expect(output).toContain(`backup-restore proof into ${restoreDb}`);
+    expect(output).toContain('always drops that scratch database');
+    expect(output).toContain('production database rollback/promotion is not implemented');
+    expect(output).toContain('documents old while the production database remains new');
+    expect(output).toContain('DRYRUN passed; no state was changed');
+    expect(await snapshot(work)).toEqual(before);
+    expect(existsSync(paths.report)).toBe(true);
   });
 });

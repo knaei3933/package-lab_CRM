@@ -1,80 +1,108 @@
-# NAS 切りかえ 環境チェックリスト（値は書かない・2026-11-25）
+# NAS 切りかえ 環境チェックリスト（値は書かない・fix）
 
-この一覧は名前・意味・作り方・置き場所・欠落時挙動だけを扱う。実値はリポジトリに書かず、画面/ログ/証拠にも出さない。
+実値はrepository/画面/log/証拠に出さない。`<REPO_DIR>`、`<COMPOSE_ENV>`、`<CUTOVER_ENV>`、`<BACKUP_ENV>`、`<HEALTH_ENV>`、`<ROLLBACK_ENV>` は代表決定placeholderである。固定path扱いにしない。
 
 ## 1. 置き場所
 
-- compose 用: `/etc/kanei/compose.env`、rep 0600、repository 外。
-- cutover/rollback 用: `/etc/kanei/cutover.env` と `/etc/kanei/rollback.env`、rep 0600、repository 外。
-- backup 用: 既存の手順どおり `/etc/kanei/backup.env`、rep 0600。
-- health 用: `/etc/kanei/health.env`、rep 0600。
-- shell 履歴に値を貼らない。`set -a; . file; set +a` のとき xtrace を有効にしない。
+- 各envは代表者が決めたrepository外path、root/operation user 0600。
+- shell履歴・xtrace・report・evidence に値を出さない。
+- URLは `postgres://` か `postgresql://`、queryなし、DB名に空白/制御文字なし。
 
 ## 2. compose / アプリ
 
-| 名前 | 意味 | 作り方/置き場所 | 欠けたとき |
-|---|---|---|---|
-| `POSTGRES_PASSWORD` | DB 初期化/接続用 secret | 高 entropy を secret 台帳で発行し、compose env のみへ | compose が起動前に止まる |
-| `PROD_DATABASE_URL` | API コンテナの `DATABASE_URL` となる URL | host/service ポートと承認論理 DB 名を secret 台帳で作る | compose が起動前に止まる |
-| `PUBLIC_ORIGIN` | 公開 https origin | 代表決定 URL を env へ | API compose が止まる；Caddy は有効な site address を持てない |
-| `HTTP_BIND` / `HTTPS_BIND` | 80/443 の bind | 代表決定の競合しない bind/port を env へ | 省略すると `0.0.0.0:80/443` になり既存 listener と競合しうる |
-| `DATABASE_URL` | host 側 migration/preflight の接続先 | compose URL と同じ承認 DB を指す | cutover script が止まる |
-| `CUTOVER_TARGET_DB` | URL と照合する論理 DB 名 | URL から手で独立に書く | script が止まる |
-| `DOCUMENT_STORAGE_DIR` | API の private 文書ルート | NAS 上に空の非 symlink directory を用意 | API と script が止まる |
-| `CUTOVER_REPORT_DIR` | preflight/report 置場 | NAS の権限限定 directory を用意 | `--apply` が止まる |
-| `CUTOVER_MIN_FREE_MB` | 3つの検査 path の最低空き MB | 代表決定。未設定は1024 | 非整数なら止まる |
-| `NODE_ENV` / `API_HOST` / `API_PORT` / `TRUSTED_PROXY_CIDRS` / `KANEI_API_BASE_URL` / `KANEI_WEB_BEHIND_TRUSTED_PROXY` | compose が固定または導出する runtime 設定 | 手で設定しない；compose 成果物を検査する | prod guard で起動しない/内部疎通が壊れる |
+| 名前 | 意味 | 欠けたとき/注意 |
+|---|---|---|
+| `POSTGRES_PASSWORD` | DB secret | なしでcompose起動前stop。値は端末へ出さない |
+| `PROD_DATABASE_URL` | APIコンテナ接続URL | なしでcompose起動前stop |
+| `PUBLIC_ORIGIN` | 公開https origin | なしでAPI compose/Caddy確定不可 |
+| `HTTP_BIND` / `HTTPS_BIND` | container host portへbindする **IPのみ** | compose仕様は `${VAR:-0.0.0.0}:80:80`。IP:portは不可。既存Caddyが80/443を持つNASではcompose Caddyと両立不可。入口方式が決まるまで実行禁止 |
+| `DATABASE_URL` | host側 migration URL | なしでcutover script stop |
+| `CUTOVER_TARGET_DB` | URLと独立に打つDB名 | なし/不一致でstop。保護名大文字小文字無視も拒否 |
+| `DOCUMENT_STORAGE_DIR` | private文書root | なし・存在しない・symlink・空でない・書込不可でstop |
+| `CUTOVER_REPORT_DIR` | preflight report置場 | applyで必須 |
+| `CUTOVER_MIN_FREE_MB` | 空き容量下限 | 既定1024。本番値は代表判断 |
+| `CUTOVER_RELEASE_TARGET` | 検収済み成果物記録 | 統合後HEAD一致確認に使う |
+| `NODE_ENV`, `API_HOST`, `API_PORT`, `TRUSTED_PROXY_CIDRS`, `KANEI_API_BASE_URL`, `KANEI_WEB_BEHIND_TRUSTED_PROXY` | compose固定/導出 | 手入力せずcompose成果物を検査 |
 
-`ALLOWED_ORIGINS` は compose が `PUBLIC_ORIGIN` から注入する。別名で重複設定しない。
+`ALLOWED_ORIGINS` は `PUBLIC_ORIGIN` からcomposeが注入する。
 
-## 3. backup
+## 3. cutover
 
 | 名前 | 意味 | 欠けたとき |
 |---|---|---|
-| `DATABASE_URL` | backup 対象本番 DB URL | backup script が止まる |
-| `DOCUMENT_STORAGE_DIR` | tar 対象文書ルート | backup script が止まる |
-| `BACKUP_ROOT` | 暗号物一次保存先 | 止まる |
-| `BACKUP_SECONDARY_ROOT` | 独立二次保存先（事前 mount path） | 止まる |
-| `BACKUP_STATE_DIR` | `last-success.json` 等の状態 | 未設定なら root/state を作る運用定義になるが、Runbook では明示必須 |
-| `BACKUP_GPG_PUBLIC_KEY` | 暗号 recipient 公開鍵 path | 止まる |
-| `BACKUP_GPG_HOMEDIR` | 復元証明用秘密鍵 keyring | 止まる |
-| `BACKUP_VERIFY_DATABASE_URL` | 隔離 scratch DB URL | 止まる |
-| `BACKUP_RETENTION_DAYS`, `BACKUP_DAILY_KEEP`, `BACKUP_WEEKLY_KEEP` | 保持 | 既存初期値は35日/7代/4週；運用採用は代表判断 |
-| `BACKUP_MIN_FREE_MB` | 宛先最低空き | 初期1024 |
-| `BACKUP_ALERT_CMD` | subject/body を stdin で受ける通知 command | 通知なしで状態/journalのみ |
-| `BACKUP_MAX_AGE_HOURS` | health の上限時間 | 初期26 |
-| `BACKUP_HEALTH_ALERT_CMD` | health 失敗通知 command | 通知なし |
+| `CUTOVER_MIN_FREE_MB` | 文書・primary・secondary最低空きMB | 既定1024、非整数stop |
+| `BACKUP_MAX_AGE_HOURS` | backup health許容age | 既定26。書きこみ停止後基準は別に代表決定 |
+| `CUTOVER_REPORT_DIR` | schema preflight report置場 | apply必須 |
+| `CUTOVER_MIGRATIONS_DIR` | test専用 fake migrations root | applyでは設定自体拒否 |
 
-秘密値の作り方: GPG 対は backup 用専用 keyring で作る。fingerprint/保管記録は承認された秘密管理台帳へ置く。DB URL は query なし。検証 scratch DB 名は既存 restore drill の prefix 規則に従う。
-
-## 4. health
+## 4. backup現行form
 
 | 名前 | 意味 | 欠けたとき |
 |---|---|---|
-| `CUTOVER_API_HEALTH_URL` | API 直 `/api/health` | health script が止まる |
-| `CUTOVER_WEB_HEALTH_URL` | Web 直 `/api/health` | 止まる |
-| `CUTOVER_PUBLIC_HEALTH_URL` | 公開入口 health（任意だが切りかえ判定には推奨） | public 確認を skip する |
-| `CUTOVER_HEALTH_TIMEOUT_MS` | request timeout | 初期5000；非正数なら止まる |
-| `CUTOVER_HEALTH_REPORT` | JSON report path | report なしで stdout/終了コードのみ |
+| `DATABASE_URL` | backup対象本番DB URL | backup script stop |
+| `DOCUMENT_STORAGE_DIR` | 文書tar対象 | stop |
+| `BACKUP_ROOT` | primary暗号物 | stop |
+| `BACKUP_SECONDARY_ROOT` | 独立secondary（事前mount path） | stop。prune executeにも必須 |
+| `BACKUP_STATE_DIR` | last-success/last-attempt/health state | 本runbookは明示必須 |
+| `BACKUP_GPG_PUBLIC_KEY` | DB/文書/manifest暗号recipient | stop |
+| `BACKUP_GPG_HOMEDIR` | 復元証明秘密鍵keyring | stop |
+| `BACKUP_VERIFY_DATABASE_URL` | isolated scratch URL | stop |
+| `BACKUP_VERIFY_ADMIN_DATABASE` | verify DB作成drop用admin DB | 既定postgres。代表決定なら設定 |
+| `BACKUP_PGCONNECT_TIMEOUT` | libpq接続timeout | 既定10秒 |
+| `BACKUP_RETENTION_DAYS`, `BACKUP_DAILY_KEEP`, `BACKUP_WEEKLY_KEEP`, `BACKUP_MIN_FREE_MB`, `BACKUP_PRUNE_ENABLED`, `BACKUP_PRUNE_MAX_DELETE` | 保持/空き/prune | 既存初期値は運用承認なしには採用しない |
+| `BACKUP_ALERT_CMD` | backup通知command | 未設定は通知なし |
+| `BACKUP_MAX_AGE_HOURS` | health age上限 | 既定26 |
+| `BACKUP_HEALTH_ALERT_CMD` | health失敗通知command | 未設定は通知なし |
+| `PGPASSWORD` | URLにpasswordがない場合のlibpq補助 | 値を端末/logに出さない。必要かはsecret設計判断 |
 
-## 5. rollback / 既存復元 drill
+manifestは現行backup formで必須成果物であり、`BACKUP_MANIFEST_GPG` としてrestore drillに渡す。
+
+## 5. health
 
 | 名前 | 意味 | 欠けたとき |
 |---|---|---|
-| `CUTOVER_DOCUMENT_BACKUP_DIR` | 切りかえ前文書の同 parent backup | rollback script が止まる |
-| `CUTOVER_ROLLBACK_REPORT_DIR` | documents rollback 記録 | `--apply` が止まる |
-| `RESTORE_DATABASE_URL` | scratch 復元先 URL | restore drill が止まる |
-| `RESTORE_TARGET_DB` | `kanei_restore_drill_*` | 止まる/prefix 検査で拒否 |
-| `RESTORE_CONFIRM_TOKEN` | 既存固定 confirmation token | 止まる |
-| `BACKUP_DATABASE_GPG`, `BACKUP_DOCUMENTS_GPG` | 戻す暗号物 path | 止まる |
-| `RESTORE_GPG_HOMEDIR` | 復元秘密鍵 keyring | 止まる |
-| `RESTORED_STORAGE_DIR` | 空/非 symlink の一時復元文書 directory | 止まる |
-| `RESTORE_SOURCE_STORAGE_DIR` | hash 突合元 | 止まる |
-| `DRILL_REPORT` | 復元 drill report path | 止まる |
+| `CUTOVER_API_HEALTH_URL` | API直health | stop |
+| `CUTOVER_WEB_HEALTH_URL` | Web直health | stop |
+| `CUTOVER_PUBLIC_HEALTH_URL` | 公開入口health | 未設定ならpublic確認skip。切替判定には必須にするべきか代表判断 |
+| `CUTOVER_HEALTH_TIMEOUT_MS` | request timeout | 正数以外stop。redirectは不合格 |
+| `CUTOVER_HEALTH_REPORT` | JSON report path | 任意 |
+| `BACKUP_HEALTH_ALERT_CMD` | health失敗通知 | 未設定通知なし |
 
-## 6. 欠落時の共通挙動
+## 6. rollback restore drill（現行form）
 
-- DRYRUN は設定不足や保護名で非 0 になり、変更加えない。
-- `--apply` は confirm 値不一致で非 0 になり、変更加えない。
-- URL query 有無の検査失敗時は URL/パスワードを出さず非 0。
-- backup health は hash/age/report を検査し、失敗時 `last-health.json` を残す。
+| 名前 | 意味 | 欠けたとき |
+|---|---|---|
+| `DATABASE_URL`, `CUTOVER_TARGET_DB` | 現行本番宛先と確認名 | stop/不一致。保護名拒否 |
+| `DOCUMENT_STORAGE_DIR` | 現行文書root | stop |
+| `CUTOVER_DOCUMENT_BACKUP_DIR` | 同parent backup文書root | stop/空ならstop |
+| `CUTOVER_ROLLBACK_REPORT_DIR` | documents rollback report | apply必須 |
+| `RESTORE_DATABASE_URL` | `kanei_restore_drill_*` target URL | stop/prefix不一致stop。drillがtargetをURLから作り終了時DROP |
+| `RESTORE_CONFIRM_TOKEN` | 既存復元確認token | stop |
+| `BACKUP_DATABASE_GPG` | DB暗号物 readable | stop |
+| `BACKUP_DOCUMENTS_GPG` | 文書暗号物 readable | stop |
+| `BACKUP_MANIFEST_GPG` | manifest暗号物 readable | **stop。現行form必須** |
+| `RESTORE_GPG_HOMEDIR` | 復元keyring | stop |
+| `RESTORE_SOURCE_STORAGE_DIR` | hash突合元 | stop |
+| `DRILL_REPORT` | 失敗時report path | stop。成功時は残らないことがある |
+| `RESTORE_DB_ADMIN_DATABASE` | drill作成drop用admin DB | 既定postgres |
+| `BACKUP_PGCONNECT_TIMEOUT` | libpq timeout | 既定10秒、非整数はcutover前提でstop |
+| `TMPDIR` | drill work root | 任意。短い権限限定path推奨 |
+
+`RESTORE_TARGET_DB` と `RESTORED_STORAGE_DIR` は現行 drillのcaller envではなくなった。設定してもcutover rollbackは前提として要求しない。
+
+## 7. 承認前に決まっていなければならないこと
+
+- 書きこみ停止の方法と完了判定。
+- backupが書きこみ停止後であることを示す新しさ基準。
+- 本番DB rollback/promotion手順そのものとその承認。
+- 新書き込みを廃棄するか残すか決める時間枠。
+- 入口方式、bind IP、公開URL、通知先、監視間隔。
+- 初期adminは `p7/bootstrap` 確定後。
+
+## 8. 欠落時共通
+
+- DRYRUNは設定不足・保護名・query・scheme・不一致・journal/SQL不一致で非0、変更0。
+- applyは全confirmと前提を、最初の変更前に検査する。
+- migrate/fullはbackup health passの前にDB変更へ進まない。
+- restore drillはscratch targetを成功でも失敗でもDROPする。
+- URL/接続文字列/passwordは出力しない。

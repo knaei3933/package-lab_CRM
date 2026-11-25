@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# Kanei NAS cutover helper. DRYRUN is the default and prints only. The apply
-# path requires --apply, a typed destination database name, and the pre-cutover
-# backup health gate. It never starts Docker, changes systemd, or prints the
-# database URL/password.
+# Kanei NAS cutover helper. DRYRUN is the default and prints only. Every apply
+# path that changes the database requires --apply, a typed destination database
+# name, document preflight, and a passing pre-cutover backup health gate. It
+# never starts Docker, changes systemd, or prints the database URL/password.
 set -euo pipefail
 umask 077
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
+source "$repo_root/scripts/nas-cutover-common.sh"
+# Production uses repository scripts; a caller may prepend a test stub.
+PATH="$PATH:$repo_root/scripts"
 
 usage() {
   cat >&2 <<'EOF'
@@ -26,6 +29,8 @@ Optional:
   CUTOVER_REPORT_DIR    existing report directory; required by --apply
 
 Without --apply nothing is created, written, migrated, or connected.
+Every migrate/full apply runs document and migration-shape preflight, then
+backup health, before the database is changed.
 EOF
 }
 
@@ -57,39 +62,8 @@ for name in DATABASE_URL CUTOVER_TARGET_DB DOCUMENT_STORAGE_DIR BACKUP_ROOT \
   require_env "$name"
 done
 
-# URL parsing stays inside Node; only non-credential fields are printed.
-url_fields=$(DATABASE_URL="$DATABASE_URL" CUTOVER_TARGET_DB="$CUTOVER_TARGET_DB" node --input-type=module <<'JS'
-const value = process.env.DATABASE_URL ?? '';
-try {
-  const url = new URL(value);
-  if (!url.hostname || url.pathname.length <= 1) throw new Error('shape');
-  if (url.search) throw new Error('query');
-  const database = decodeURIComponent(url.pathname.slice(1));
-  if (!database) throw new Error('database');
-  const expected = process.env.CUTOVER_TARGET_DB ?? '';
-  if (database !== expected) {
-    console.error('CUTOVER_TARGET_DB does not match DATABASE_URL; connection details were not printed');
-    process.exit(2);
-  }
-  console.log(`target_database=${database}`);
-  console.log(`target_port=${url.port || '5432'}`);
-} catch (error) {
-  if (error.message === 'query') {
-    console.error('DATABASE_URL must not contain a query string; connection details were not printed');
-  } else {
-    console.error('DATABASE_URL is invalid; connection details were not printed');
-  }
-  process.exit(2);
-}
-JS
-) || exit 2
-# shellcheck disable=SC2312
-target_database=$(printf '%s\n' "$url_fields" | sed -n 's/^target_database=//p')
-
-case "$target_database" in
-  kanei_crm_mvp|kanei_crm_mvp_test|postgres|template0|template1)
-    die "refusing protected destination database: $target_database" ;;
-esac
+validated_target=$(validate_database_destination DATABASE_URL CUTOVER_TARGET_DB 'destination database' false) || exit 2
+target_database=${validated_target#target_database=}
 
 minimum_free_mb=${CUTOVER_MIN_FREE_MB:-1024}
 [[ "$minimum_free_mb" =~ ^[0-9]+$ ]] || die 'CUTOVER_MIN_FREE_MB must be a non-negative integer'
@@ -117,13 +91,29 @@ check_free_space 'DOCUMENT_STORAGE_DIR' "$DOCUMENT_STORAGE_DIR"
 check_free_space 'BACKUP_ROOT' "$BACKUP_ROOT"
 check_free_space 'BACKUP_SECONDARY_ROOT' "$BACKUP_SECONDARY_ROOT"
 
-migration_count=$(DATABASE_URL='' node --input-type=module <<'JS'
-import { readFileSync } from 'node:fs';
-const journal = JSON.parse(readFileSync(process.cwd() + '/packages/db/drizzle/meta/_journal.json', 'utf8'));
-console.log(journal.entries.length);
+if [[ "$apply" == true && -n "${CUTOVER_MIGRATIONS_DIR:-}" ]]; then
+  die 'CUTOVER_MIGRATIONS_DIR is test-only and may not override an apply path'
+fi
+migrations_dir=${CUTOVER_MIGRATIONS_DIR:-$repo_root/packages/db/drizzle}
+migration_count=$(MIGRATIONS_DIR="$migrations_dir" node --input-type=module <<'JS'
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+const dir = process.env.MIGRATIONS_DIR ?? '';
+const journal = JSON.parse(readFileSync(join(dir, 'meta/_journal.json'), 'utf8'));
+const tags = journal.entries.map(entry => {
+  if (!/^[0-9]{4}_[a-z0-9_]+$/.test(entry.tag ?? '')) throw new Error(`invalid journal tag: ${entry.tag}`);
+  if (!existsSync(join(dir, `${entry.tag}.sql`))) throw new Error(`journal SQL missing: ${entry.tag}`);
+  return entry.tag;
+});
+if (new Set(tags).size !== tags.length) throw new Error('duplicate journal tag');
+const files = readdirSync(dir).filter(name => /^[0-9]{4}_[a-z0-9_]+\.sql$/.test(name));
+const extra = files.filter(name => !tags.includes(name.replace(/\.sql$/, '')));
+if (files.length !== tags.length || extra.length > 0) {
+  throw new Error(`journal/SQL count mismatch: journal=${tags.length} sql=${files.length} extra=${extra.length}`);
+}
+console.log(tags.length);
 JS
 )
-[[ "$migration_count" == 35 ]] || die "this build expects 35 migrations, found $migration_count"
 
 validate_documents() {
   local stats
@@ -148,12 +138,12 @@ JS
 
 plan() {
   echo "mode=$mode apply=false target_database=$target_database migrations=$migration_count"
-  if [[ "$mode" == full || "$mode" == backup ]]; then
+  if [[ "$mode" == full || "$mode" == backup || "$mode" == migrate ]]; then
     echo 'plan: run scripts/backup-health-check.sh and require the pre-cutover backup to pass'
   fi
   if [[ "$mode" == full || "$mode" == migrate ]]; then
     echo 'plan: run drizzle-kit migrate against the confirmed target database'
-    echo 'plan: run scripts/run-schema-preflight.mjs and require 35/35 migrations'
+    echo "plan: run scripts/run-schema-preflight.mjs and require the ledger to equal journal count $migration_count"
   fi
   if [[ "$mode" == full || "$mode" == documents ]]; then
     echo 'plan: validate the empty private document root without creating it'
@@ -178,7 +168,7 @@ backup_health() {
   echo 'stage: backup health'
   BACKUP_ROOT="$BACKUP_ROOT" BACKUP_SECONDARY_ROOT="$BACKUP_SECONDARY_ROOT" \
     BACKUP_STATE_DIR="$BACKUP_STATE_DIR" \
-    "$repo_root/scripts/backup-health-check.sh"
+    backup-health-check.sh
 }
 
 run_migration() {
@@ -188,19 +178,29 @@ run_migration() {
   PGDATABASE="$target_database" DATABASE_URL="$DATABASE_URL" \
     "$repo_root/node_modules/.bin/tsx" "$repo_root/scripts/run-schema-preflight.mjs" \
     --report "$report" --database-url-env DATABASE_URL
+  MIGRATION_COUNT="$migration_count" REPORT_PATH="$report" node --input-type=module <<'JS'
+import { readFile } from 'node:fs/promises';
+const report = JSON.parse(await readFile(process.env.REPORT_PATH ?? '', 'utf8'));
+const required = Number(process.env.MIGRATION_COUNT);
+if (report.ok !== true || report.applied !== required || report.required !== required) {
+  console.error(`migration ledger does not match journal: applied=${report.applied} required=${report.required} journal=${required}`);
+  process.exit(1);
+}
+JS
   echo "stage: migration preflight report=$report"
 }
 
 case "$mode" in
   full)
+    validate_documents
     backup_health
     run_migration
-    echo 'stage: document root validation'
-    validate_documents
     ;;
   backup) backup_health ;;
   preflight) echo 'preflight passed; no connection or write was made' ;;
   migrate)
+    validate_documents
+    backup_health
     run_migration
     ;;
   documents)
