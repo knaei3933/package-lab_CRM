@@ -57,9 +57,14 @@ export async function updatePartnerContactEmailAction(_prev: ActionState | null,
  */
 function profileProblem(postalCode: string, address: string, phone: string): string | null {
   if (postalCode.length > 0 && normalizePostalCode(postalCode) === null) return '郵便番号は 7 桁の数字（例: 100-0005）で入力してください。';
-  if (address.length > 300) return '住所は 300 文字までで入力してください。';
+  if ([...address].length > 300) return '住所は 300 文字までで入力してください。';
   if (phone.length > 0 && !isPhoneNumber(phone)) return '電話番号は数字とハイフンで入力してください（例: 03-1234-5678）。';
   return null;
+}
+
+/** Count the same characters as the API (code points, not UTF-16 units). */
+function codePoints(value: string): number {
+  return [...value].length;
 }
 
 export async function createPartnerAccountAction(_prev: ActionState | null, formData: FormData): Promise<ActionState> {
@@ -69,7 +74,7 @@ export async function createPartnerAccountAction(_prev: ActionState | null, form
   const address = field(formData, 'address');
   const phone = field(formData, 'phone');
   if (name.length === 0) return missing('顧客の名前を入力してください。');
-  if (name.length > 200) return missing('顧客の名前は 200 文字までで入力してください。');
+  if (codePoints(name) > 200) return missing('顧客の名前は 200 文字までで入力してください。');
   if (externalCode.length > 64) return missing('取引先コードは 64 文字までで入力してください。');
   const problem = profileProblem(postalCode, address, phone);
   if (problem) return missing(problem);
@@ -103,6 +108,47 @@ export async function updatePartnerProfileAction(_prev: ActionState | null, form
     revalidatePath('/partners');
     const changed = (result.data as { changed?: unknown } | null)?.changed !== false;
     return { ok: true, message: changed ? '住所・郵便番号・電話番号を保存しました。変更は履歴に残ります。' : '変更はありません（同じ内容がすでに登録されています）。', changedId: recordIdOf(result.data) };
+  }
+  if (refreshesListOn(result.code)) revalidatePath('/partners');
+  return refusalState(result);
+}
+
+export async function updatePartnerIdentityAction(_prev: ActionState | null, formData: FormData): Promise<ActionState> {
+  const accountId = field(formData, 'accountId');
+  const name = field(formData, 'name');
+  const externalCode = field(formData, 'externalCode');
+  if (!isPartnerAccountId(accountId)) return missing('取引先を読み取れませんでした。画面を再読み込みしてください。');
+  if (name.length === 0) return missing('顧客の名前を入力してください。');
+  if (codePoints(name) > 200) return missing('顧客の名前は 200 文字までで入力してください。');
+  if (externalCode.length > 64) return missing('取引先コードは 64 文字までで入力してください。');
+  const result = await callApi(`/api/partner-accounts/${encodeURIComponent(accountId)}/identity`, {
+    method: 'PATCH',
+    body: { name, externalCode: externalCode || null },
+    idempotencyKey: idempotencyKeyOf(formData)
+  });
+  if (result.ok) {
+    revalidatePath('/partners');
+    const changed = (result.data as { changed?: unknown } | null)?.changed !== false;
+    return { ok: true, message: changed ? '名前と取引先コードを保存しました。前の値は履歴に残ります。' : '変更はありません（同じ名前とコードがすでに登録されています）。', changedId: recordIdOf(result.data) };
+  }
+  if (refreshesListOn(result.code)) revalidatePath('/partners');
+  return refusalState(result);
+}
+
+export async function updatePartnerActivationAction(_prev: ActionState | null, formData: FormData): Promise<ActionState> {
+  const accountId = field(formData, 'accountId');
+  const activation = field(formData, 'activation');
+  if (!isPartnerAccountId(accountId)) return missing('取引先を読み取れませんでした。画面を再読み込みしてください。');
+  if (activation !== 'stop' && activation !== 'restart') return missing('使用停止か再開かを読み取れませんでした。画面を再読み込みしてください。');
+  const result = await callApi(`/api/partner-accounts/${encodeURIComponent(accountId)}/activation`, {
+    method: 'PATCH',
+    body: { isActive: activation === 'restart' },
+    idempotencyKey: idempotencyKeyOf(formData)
+  });
+  if (result.ok) {
+    revalidatePath('/partners');
+    const changed = (result.data as { changed?: unknown } | null)?.changed !== false;
+    return { ok: true, message: changed ? (activation === 'stop' ? 'この顧客を使用停止にしました。新しい案件には選べません。' : 'この顧客の使用を再開しました。') : '変更はありません（すでにその状態です）。', changedId: recordIdOf(result.data) };
   }
   if (refreshesListOn(result.code)) revalidatePath('/partners');
   return refusalState(result);

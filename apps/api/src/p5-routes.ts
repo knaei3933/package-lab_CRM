@@ -1,5 +1,5 @@
 import type { Hono } from 'hono';
-import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { accounts, auditEvents, projects, users } from '@kanei/db/schema';
 import { uuidv7 } from '@kanei/db';
 import { canPerform } from '@kanei/core';
@@ -21,6 +21,8 @@ import { PROFILE_FIELDS, PROFILE_PARSERS, type ProfileField } from './partner-pr
  * P7 (migration 0034: accounts.postal_code / address / phone, all nullable):
  * - POST  /api/partner-accounts                         create a customer (role end_customer) → 201, PARTNER_ACCOUNT_CREATED
  * - PATCH /api/partner-accounts/:accountId/profile      { postalCode?, address?, phone? } → 200, PARTNER_PROFILE_UPDATED
+ * - PATCH /api/partner-accounts/:accountId/identity     { name, externalCode } → 200, PARTNER_IDENTITY_UPDATED
+ * - PATCH /api/partner-accounts/:accountId/activation   { isActive } → 200, PARTNER_ACTIVATION_UPDATED
  * - GET   /api/partner-accounts/history                 the recent audit rows of these accounts (admin only)
  * All three are admin only (`partner_account:manage`): an address and a telephone number are company
  * information the other roles never read (the GET answers and every audit view keep them back).
@@ -40,12 +42,43 @@ export interface P5RouteDeps {
 
 /** P7: customers are created here; the セブン化学 account stays a fixed master row. */
 const CREATABLE_ROLE = 'end_customer' as const;
+/** This batch changes only customers; セブン化学 and makers stay on their existing paths. */
+const CUSTOMER_ROLE = CREATABLE_ROLE;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const isUuid = (value: unknown): value is string => typeof value === 'string' && UUID_PATTERN.test(value);
 
 /** The account roles whose contact address the sender check reads (顧客・セブン化学). */
 export const PARTNER_ACCOUNT_ROLES = ['end_customer', 'seven'] as const;
+
+type Identity = { name: string; externalCode: string | null };
+
+/**
+ * The same shapes as creation: whitespace collapses in the name, an optional code is trimmed,
+ * name length is code points, and control/format characters are refused.
+ * `externalCode: null` removes the code; omission is a request shape error.
+ */
+function parseIdentity(body: Record<string, unknown>): { ok: true; identity: Identity } | {
+  ok: false; field: 'name' | 'externalCode'; message: string;
+} {
+  if (!Object.hasOwn(body, 'name') || !Object.hasOwn(body, 'externalCode')) {
+    return { ok: false, field: 'name', message: '顧客の名前（name）と取引先コード（externalCode）を指定してください。コードを消すときは null です' };
+  }
+  const name = typeof body.name === 'string' ? body.name.replace(/\s+/g, ' ').trim() : '';
+  if (name.length === 0 || [...name].length > 200 || /[\p{Cc}\p{Cf}]/u.test(name)) {
+    return { ok: false, field: 'name', message: '顧客の名前（200 文字まで）を入力してください' };
+  }
+  const rawCode = body.externalCode;
+  const externalCode = rawCode === null || rawCode === ''
+    ? null
+    : typeof rawCode === 'string' && rawCode.trim().length > 0 && rawCode.trim().length <= 64 && !/[\p{Cc}\p{Cf}]/u.test(rawCode)
+      ? rawCode.trim()
+      : undefined;
+  if (externalCode === undefined) {
+    return { ok: false, field: 'externalCode', message: '取引先コードは 64 文字までで入力してください。消すときは null です' };
+  }
+  return { ok: true, identity: { name, externalCode } };
+}
 
 export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5RouteDeps): void {
   const unauthorized = { error: '認証が必要です', code: 'AUTH_REQUIRED' } as const;
@@ -79,11 +112,17 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
       isActive: accounts.isActive,
       updatedAt: accounts.updatedAt
     }).from(accounts)
-      .where(and(inArray(accounts.role, [...PARTNER_ACCOUNT_ROLES]), isNull(accounts.deletedAt)))
+      .where(and(
+        inArray(accounts.role, [...PARTNER_ACCOUNT_ROLES]),
+        isNull(accounts.deletedAt),
+        // The project-creation picker can call this read without the query; /partners asks for stopped rows too.
+        context.req.query('includeInactive') === 'true' ? undefined : eq(accounts.isActive, true)
+      ))
       .orderBy(asc(accounts.role), asc(accounts.name), asc(accounts.id));
     // Which projects name each account (code only), so two 「株式会社…」 can be told apart.
     const used = rows.length === 0 ? [] : await db.select({
       code: projects.code,
+      status: sql<string>`${projects.status}::text`,
       endCustomerAccountId: projects.endCustomerAccountId,
       sevenAccountId: projects.sevenAccountId
     }).from(projects).where(isNull(projects.deletedAt)).orderBy(asc(projects.code));
@@ -93,7 +132,10 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
         projectCodes: used
           .filter((project) => (row.role === 'seven' ? project.sevenAccountId : project.endCustomerAccountId) === row.id)
           .map((project) => project.code)
-          .slice(0, 20)
+          .slice(0, 20),
+        openProjectCount: used
+          .filter((project) => project.status !== 'ARCHIVED' && (row.role === 'seven' ? project.sevenAccountId : project.endCustomerAccountId) === row.id)
+          .length
       }))
     }, 200, NO_STORE);
   });
@@ -120,7 +162,7 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
     const now = new Date();
     const outcome = await db.transaction(async (tx) => {
       const [locked] = await tx.select({
-        id: accounts.id, name: accounts.name, role: sql<string>`${accounts.role}::text`,
+        id: accounts.id, name: accounts.name, role: sql<string>`${accounts.role}::text`, isActive: accounts.isActive,
         contactEmail: accounts.contactEmail, deletedAt: accounts.deletedAt
       }).from(accounts).where(eq(accounts.id, accountId)).limit(1).for('update');
       if (!locked || locked.deletedAt || !(PARTNER_ACCOUNT_ROLES as readonly string[]).includes(locked.role)) return null;
@@ -150,7 +192,7 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
   });
 
   // ---- P7: create a customer, edit its postal code / address / telephone, read the history.
-  const PARTNER_ACTIONS = ['PARTNER_ACCOUNT_CREATED', 'PARTNER_PROFILE_UPDATED', 'PARTNER_CONTACT_EMAIL_UPDATED'] as const;
+  const PARTNER_ACTIONS = ['PARTNER_ACCOUNT_CREATED', 'PARTNER_PROFILE_UPDATED', 'PARTNER_IDENTITY_UPDATED', 'PARTNER_ACTIVATION_UPDATED', 'PARTNER_CONTACT_EMAIL_UPDATED'] as const;
 
   function profileInvalid(context: any, field: ProfileField, message: string) {
     return reply(context, { error: message, code: 'PARTNER_PROFILE_INVALID', field }, 422);
@@ -246,7 +288,7 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
     if (!profile.ok) return profileInvalid(context, profile.field, profile.message);
     const outcome = await db.transaction(async (tx) => {
       const [locked] = await tx.select({
-        id: accounts.id, name: accounts.name, role: sql<string>`${accounts.role}::text`,
+        id: accounts.id, name: accounts.name, role: sql<string>`${accounts.role}::text`, isActive: accounts.isActive,
         postalCode: accounts.postalCode, address: accounts.address, phone: accounts.phone, deletedAt: accounts.deletedAt
       }).from(accounts).where(eq(accounts.id, accountId)).limit(1).for('update');
       if (!locked || locked.deletedAt || !(PARTNER_ACCOUNT_ROLES as readonly string[]).includes(locked.role)) return null;
@@ -277,6 +319,137 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
       id: outcome.account.id, name: outcome.account.name, role: outcome.account.role,
       postalCode: outcome.account.postalCode, address: outcome.account.address, phone: outcome.account.phone,
       changed: outcome.changed, changedFields: outcome.changedFields
+    }, 200);
+  });
+
+  app.patch('/api/partner-accounts/:accountId/identity', async (context) => {
+    const auth = await authorize(context, 'partner_account:manage');
+    if (!auth.ok) return auth.response;
+    const accountId = context.req.param('accountId');
+    if (!isUuid(accountId)) {
+      return reply(context, { error: '経路パラメータ（accountId）はUUIDである必要があります', code: 'INVALID_PATH_PARAMETER' }, 400);
+    }
+    const body = await context.req.json().catch(() => null) as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return reply(context, { error: '顧客の名前（name）と取引先コード（externalCode）を指定してください', code: 'PARTNER_ACCOUNT_INVALID', field: 'name' }, 422);
+    }
+    const identity = parseIdentity(body);
+    if (!identity.ok) {
+      return reply(context, { error: identity.message, code: 'PARTNER_ACCOUNT_INVALID', field: identity.field }, 422);
+    }
+    const outcome = await db.transaction(async (tx) => {
+      const [locked] = await tx.select({
+        id: accounts.id, name: accounts.name, role: sql<string>`${accounts.role}::text`, isActive: accounts.isActive,
+        externalCode: accounts.externalCode, deletedAt: accounts.deletedAt
+      }).from(accounts).where(eq(accounts.id, accountId)).limit(1).for('update');
+      if (!locked || locked.deletedAt || locked.role !== CUSTOMER_ROLE) return null;
+      // Taken after the row lock, like the profile route, so applied order = audit order.
+      const now = new Date();
+      const changedFields = (['name', 'externalCode'] as const)
+        .filter((field) => locked[field] !== identity.identity[field]);
+      if (changedFields.length === 0) return { changed: false as const, account: locked, changedFields };
+      const [sameName] = await tx.select({ id: accounts.id }).from(accounts)
+        .where(and(eq(accounts.name, identity.identity.name), eq(accounts.role, CUSTOMER_ROLE), ne(accounts.id, accountId))).limit(1);
+      if (sameName) throw Object.assign(new Error('duplicate'), { code: '23505', field: 'name' });
+      if (identity.identity.externalCode !== null) {
+        const [sameCode] = await tx.select({ id: accounts.id }).from(accounts)
+          .where(and(eq(accounts.externalCode, identity.identity.externalCode), ne(accounts.id, accountId))).limit(1);
+        if (sameCode) throw Object.assign(new Error('duplicate'), { code: '23505', field: 'externalCode' });
+      }
+      await tx.update(accounts).set({ ...identity.identity, updatedAt: now }).where(eq(accounts.id, accountId));
+      await recordAuditEvent(tx, {
+        projectId: null,
+        actorUserId: auth.user.id,
+        action: 'PARTNER_IDENTITY_UPDATED',
+        entityType: 'account',
+        entityId: accountId,
+        beforeState: { id: accountId, role: locked.role, name: locked.name, externalCode: locked.externalCode },
+        afterState: { id: accountId, role: locked.role, ...identity.identity },
+        occurredAt: now,
+        requestMetadata: { operation: 'partner_account:manage', fields: changedFields }
+      });
+      return { changed: true as const, account: { ...locked, ...identity.identity }, changedFields };
+    }).catch((error) => {
+      if (postgresCode(error) === '23505') {
+        const constraint = String((error as { cause?: { constraint?: string } }).cause?.constraint ?? (error as { constraint?: string }).constraint ?? '');
+        const field = (error as { field?: string }).field ?? (/external_code/.test(constraint) ? 'externalCode' : 'name');
+        return { duplicate: { field } as const };
+      }
+      throw error;
+    });
+    if (!outcome) return reply(context, notFound, 404);
+    if ('duplicate' in outcome) {
+      return reply(context, {
+        error: outcome.duplicate.field === 'name' ? '同じ名前の顧客がすでに登録されています。一覧で確認してください' : 'この取引先コードはすでに使われています',
+        code: 'PARTNER_ACCOUNT_DUPLICATE',
+        field: outcome.duplicate.field
+      }, 409);
+    }
+    return reply(context, {
+      id: outcome.account.id, name: outcome.account.name, role: outcome.account.role,
+      externalCode: outcome.account.externalCode, isActive: outcome.account.isActive, changed: outcome.changed, changedFields: outcome.changedFields
+    }, 200);
+  });
+
+  app.patch('/api/partner-accounts/:accountId/activation', async (context) => {
+    const auth = await authorize(context, 'partner_account:manage');
+    if (!auth.ok) return auth.response;
+    const accountId = context.req.param('accountId');
+    if (!isUuid(accountId)) {
+      return reply(context, { error: '経路パラメータ（accountId）はUUIDである必要があります', code: 'INVALID_PATH_PARAMETER' }, 400);
+    }
+    const body = await context.req.json().catch(() => null) as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body) || !Object.hasOwn(body, 'isActive') || typeof body.isActive !== 'boolean') {
+      return reply(context, { error: '使用停止・再開（isActive）には true か false を指定してください', code: 'PARTNER_ACCOUNT_INVALID', field: 'isActive' }, 422);
+    }
+    const wanted = body.isActive;
+    const outcome = await db.transaction(async (tx) => {
+      const [locked] = await tx.select({
+        id: accounts.id, name: accounts.name, role: sql<string>`${accounts.role}::text`,
+        isActive: accounts.isActive, deletedAt: accounts.deletedAt
+      }).from(accounts).where(eq(accounts.id, accountId)).limit(1).for('update');
+      if (!locked || locked.deletedAt || locked.role !== CUSTOMER_ROLE) return null;
+      if (locked.isActive === wanted) return { changed: false as const, account: locked };
+      if (!wanted) {
+        // DRAFT and ACTIVE still belong to work; ARCHIVED is the project's explicit closed state.
+        const [open] = await tx.select({ id: projects.id }).from(projects)
+          .where(and(
+            eq(projects.endCustomerAccountId, accountId),
+            isNull(projects.deletedAt),
+            sql`${projects.status}::text <> 'ARCHIVED'`
+          )).limit(1);
+        if (open) throw Object.assign(new Error('open projects'), { code: 'PARTNER_HAS_OPEN_PROJECTS' });
+      }
+      const now = new Date();
+      await tx.update(accounts).set({ isActive: wanted, updatedAt: now }).where(eq(accounts.id, accountId));
+      await recordAuditEvent(tx, {
+        projectId: null,
+        actorUserId: auth.user.id,
+        action: 'PARTNER_ACTIVATION_UPDATED',
+        entityType: 'account',
+        entityId: accountId,
+        beforeState: { id: accountId, role: locked.role, isActive: locked.isActive },
+        afterState: { id: accountId, role: locked.role, isActive: wanted },
+        occurredAt: now,
+        requestMetadata: { operation: 'partner_account:manage' }
+      });
+      return { changed: true as const, account: { ...locked, isActive: wanted } };
+    }).catch((error) => {
+      if ((error as { code?: unknown }).code === 'PARTNER_HAS_OPEN_PROJECTS') {
+        return { refusal: 'PARTNER_HAS_OPEN_PROJECTS' as const };
+      }
+      throw error;
+    });
+    if (!outcome) return reply(context, notFound, 404);
+    if ('refusal' in outcome) {
+      return reply(context, {
+        error: '終わっていない案件があるため、この顧客を使用停止にできません。案件を終了してから行うか、顧客の名前・連絡先を直してください',
+        code: 'PARTNER_HAS_OPEN_PROJECTS'
+      }, 409);
+    }
+    return reply(context, {
+      id: outcome.account.id, name: outcome.account.name, role: outcome.account.role,
+      isActive: outcome.account.isActive, changed: outcome.changed
     }, 200);
   });
 

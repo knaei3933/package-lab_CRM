@@ -723,6 +723,8 @@ export const ACTION_LABELS: Readonly<Record<string, string>> = {
   MAKER_ACCOUNT_CREATED: 'メーカーを登録',
   PARTNER_ACCOUNT_CREATED: '顧客を登録',
   PARTNER_PROFILE_UPDATED: '取引先の住所・電話を変更',
+  PARTNER_IDENTITY_UPDATED: '顧客の名前・コードを変更',
+  PARTNER_ACTIVATION_UPDATED: '顧客の使用停止・再開',
   MAKER_RECIPIENT_ADDRESS_CREATED: 'メーカーの宛先を登録',
   MAKER_RECIPIENT_ADDRESS_UPDATED: 'メーカーの宛先を変更',
   USER_DISPLAY_LANGUAGE_UPDATED: '表示言語を変更',

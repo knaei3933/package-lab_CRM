@@ -107,6 +107,8 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   PARTNER_CONTACT_EMAIL_UPDATED: '取引先の連絡先を変更',
   // P7 (admin only): the project's customer's address / telephone changed.
   PARTNER_PROFILE_UPDATED: '取引先の住所・電話を変更',
+  PARTNER_IDENTITY_UPDATED: '取引先の名前・コードを変更',
+  PARTNER_ACTIVATION_UPDATED: '取引先の使用停止・再開',
   FILLING_DELIVERY_CONFIRMED: '充填製品納品の確認を記録'
 };
 

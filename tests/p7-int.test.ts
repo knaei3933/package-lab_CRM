@@ -121,10 +121,12 @@ describe('input shapes (pure)', () => {
     expect(parsePhone('+81 3 1234 5678')).toEqual({ ok: true, value: '+81 3 1234 5678' });
     for (const bad of ['12345', 'abc-1234', '03-1234-5678 ext 9', '0'.repeat(21), '03-12<script>', 123456]) expect(parsePhone(bad).ok, String(bad)).toBe(false);
   });
-  it('address: 1–300 characters, white space collapsed, no control characters', () => {
+  it('address: 1–300 code points; newline and tab are collapsed to spaces, other control characters are refused', () => {
     expect(parseAddress('東京都  千代田区\n丸の内1-2-3')).toEqual({ ok: true, value: '東京都 千代田区 丸の内1-2-3' });
+    expect(parseAddress('東京都\t千代田区')).toEqual({ ok: true, value: '東京都 千代田区' });
     expect(parseAddress('a'.repeat(300)).ok).toBe(true);
     for (const bad of ['a'.repeat(301), 'x\u0000y', 'x‮y', 5]) expect(parseAddress(bad).ok, String(bad)).toBe(false);
+    expect(parseAddress('住所は 300 文字までで入力してください。改行・タブは空白に直し、他の制御文字は使えません').ok).toBe(true);
   });
 });
 
@@ -315,6 +317,192 @@ describe('permissions: only the representative creates, edits or reads the custo
     expect((await pool.query('select count(*)::int as n from accounts')).rows[0].n).toBe(accountsBefore);
     expect((await pool.query('select count(*)::int as n from audit_events')).rows[0].n).toBe(auditBefore);
     expect((await dbAccount(created.id)).address).toBe(CANARY.address);
+  });
+});
+
+describe('rename and external code', () => {
+  it('renames a customer and changes/clears its code; the old values stay only in before_state and issued records are not rewritten', async () => {
+    const created = await createCustomer({ externalCode: `OLD-${tag()}` });
+    const oldName = created.name;
+    const oldCode = created.externalCode;
+    const newName = `合成P7改名${tag()}`;
+    const newCode = `NEW-${tag()}`;
+    const answer = await patch('admin', `/api/partner-accounts/${created.id}/identity`, { name: `  ${newName}  `, externalCode: ` ${newCode} ` });
+    expect(answer.status, answer.text).toBe(200);
+    expect(answer.body).toMatchObject({ id: created.id, name: newName, externalCode: newCode, role: 'end_customer', isActive: true, changed: true, changedFields: ['name', 'externalCode'] });
+    expect(await dbAccount(created.id)).toMatchObject({ name: newName, external_code: newCode });
+    const audit = (await auditRows(created.id)).filter((entry) => entry.action === 'PARTNER_IDENTITY_UPDATED');
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ before_state: { name: oldName, externalCode: oldCode }, after_state: { name: newName, externalCode: newCode }, project_id: null, actor_user_id: ids.admin });
+
+    const cleared = await patch('admin', `/api/partner-accounts/${created.id}/identity`, { name: newName, externalCode: null });
+    expect(cleared.status).toBe(200);
+    expect(cleared.body).toMatchObject({ externalCode: null, changedFields: ['externalCode'] });
+    expect(await dbAccount(created.id)).toMatchObject({ external_code: null });
+    expect(await db.select({ id: accounts.id }).from(accounts).where(eq(accounts.name, oldName))).toHaveLength(0);
+  });
+
+  it('refuses invalid values with 422 and duplicate name/code with 409; a no-change save writes no audit row', async () => {
+    const created = await createCustomer({ externalCode: `SAME-${tag()}` });
+    const before = (await auditRows(created.id)).filter((entry) => entry.action === 'PARTNER_IDENTITY_UPDATED').length;
+    const same = await patch('admin', `/api/partner-accounts/${created.id}/identity`, { name: created.name, externalCode: created.externalCode });
+    expect(same.body).toMatchObject({ changed: false, changedFields: [] });
+    expect((await auditRows(created.id)).filter((entry) => entry.action === 'PARTNER_IDENTITY_UPDATED')).toHaveLength(before);
+
+    const sameName = await patch('admin', `/api/partner-accounts/${created.id}/identity`, { name: '合成P7顧客（案件あり）', externalCode: null });
+    expect(sameName.status).toBe(409);
+    expect(sameName.body).toMatchObject({ code: 'PARTNER_ACCOUNT_DUPLICATE', field: 'name' });
+    const sameCode = await patch('admin', `/api/partner-accounts/${created.id}/identity`, { name: `別名${tag()}`, externalCode: 'P7-CUST' });
+    expect(sameCode.status).toBe(409);
+    expect(sameCode.body).toMatchObject({ code: 'PARTNER_ACCOUNT_DUPLICATE', field: 'externalCode' });
+    for (const body of [{}, { name: '', externalCode: null }, { name: 'あ'.repeat(201), externalCode: null }, { name: 'x', externalCode: 0 }, { name: 'x', externalCode: 'c'.repeat(65) }]) {
+      const refused = await patch('admin', `/api/partner-accounts/${created.id}/identity`, body);
+      expect(refused.status, JSON.stringify(body)).toBe(422);
+      expect(refused.body.code).toBe('PARTNER_ACCOUNT_INVALID');
+    }
+    expect((await auditRows(created.id)).filter((entry) => entry.action === 'PARTNER_IDENTITY_UPDATED')).toHaveLength(before);
+  });
+
+  it('serializes concurrent renames with a row lock and preserves the applied order in audit before → after', async () => {
+    const created = await createCustomer();
+    const wanted = Array.from({ length: 6 }, (_, index) => ({ name: `合成P7連続改名${index}-${tag()}`, externalCode: `CHAIN-${index}-${tag()}` }));
+    const answers = await Promise.all(wanted.map((identity) => patch('admin', `/api/partner-accounts/${created.id}/identity`, identity)));
+    expect(answers.map((answer) => answer.status)).toEqual(Array(6).fill(200));
+    const final = await dbAccount(created.id);
+    expect(wanted.some((identity) => identity.name === final.name)).toBe(true);
+    const { rows } = await pool.query("select before_state->>'name' as before, after_state->>'name' as after from audit_events where entity_id = $1 and action = 'PARTNER_IDENTITY_UPDATED' order by occurred_at, id", [created.id]);
+    expect(rows).toHaveLength(6);
+    expect(rows[0].before).toBe(created.name);
+    for (let index = 1; index < rows.length; index += 1) expect(rows[index].before, `row ${index}`).toBe(rows[index - 1].after);
+    expect(wanted.some((identity) => identity.name === rows.at(-1).after)).toBe(true);
+  });
+
+  it('two simultaneous customers renamed to one duplicate target produce exactly one success and one 409', async () => {
+    const first = await createCustomer();
+    const second = await createCustomer();
+    const targetName = `合成P7競合同名${tag()}`;
+    const answers = await Promise.all([
+      patch('admin', `/api/partner-accounts/${first.id}/identity`, { name: targetName, externalCode: null }, `identity-race-a-${tag()}`),
+      patch('admin', `/api/partner-accounts/${second.id}/identity`, { name: targetName, externalCode: null }, `identity-race-b-${tag()}`)
+    ]);
+    expect(answers.map((answer) => answer.status).sort()).toEqual([200, 409]);
+    expect((await db.select({ id: accounts.id }).from(accounts).where(eq(accounts.name, targetName))).length).toBe(1);
+  });
+});
+
+describe('stop and restart a customer', () => {
+  it('refuses stopping a customer that has DRAFT / ACTIVE work, allows it after ARCHIVED, hides it from the selectable default list, and restarts it', async () => {
+    const stopped = await patch('admin', `/api/partner-accounts/${ids.customer}/activation`, { isActive: false });
+    expect(stopped.status).toBe(409);
+    expect(stopped.body).toMatchObject({ code: 'PARTNER_HAS_OPEN_PROJECTS' });
+    expect((await dbAccount(ids.customer)).is_active).toBe(true);
+    await pool.query("update projects set status = 'ACTIVE' where id = $1", [ids.projectA]);
+    expect((await patch('admin', `/api/partner-accounts/${ids.customer}/activation`, { isActive: false })).body.code).toBe('PARTNER_HAS_OPEN_PROJECTS');
+    await pool.query("update projects set status = 'DRAFT' where id = $1", [ids.projectA]);
+    expect((await auditRows(ids.customer)).some((entry) => entry.action === 'PARTNER_ACTIVATION_UPDATED')).toBe(false);
+
+    const customer = await createCustomer();
+    const now = new Date();
+    await db.insert(projects).values({
+      id: uuidv7(), code: `P7-ARCH-${tag()}`, name: '合成P7完了案件', businessUnit: 'F1', route: 'F1', leadSource: 'KANEI', status: 'ARCHIVED',
+      endCustomerAccountId: customer.id, sevenAccountId: ids.seven, makerAccountId: ids.maker, createdByUserId: ids.admin, createdAt: now, updatedAt: now
+    } as any);
+    await pool.query('update projects set status = $2 where id = $1', [customer.id, 'ARCHIVED']);
+    const stop = await patch('admin', `/api/partner-accounts/${customer.id}/activation`, { isActive: false });
+    expect(stop.status, stop.text).toBe(200);
+    expect(stop.body).toMatchObject({ isActive: false, changed: true });
+    expect((await dbAccount(customer.id)).is_active).toBe(false);
+    const selectable = await get('admin', '/api/partner-accounts');
+    expect(selectable.body.accounts.some((row: any) => row.id === customer.id)).toBe(false);
+    const withInactive = await get('admin', '/api/partner-accounts?includeInactive=true');
+    expect(withInactive.body.accounts.find((row: any) => row.id === customer.id)).toMatchObject({ isActive: false, name: customer.name });
+    const audit = (await auditRows(customer.id)).filter((entry) => entry.action === 'PARTNER_ACTIVATION_UPDATED');
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ before_state: { isActive: true }, after_state: { isActive: false } });
+
+    const restart = await patch('admin', `/api/partner-accounts/${customer.id}/activation`, { isActive: true });
+    expect(restart.status).toBe(200);
+    expect((await dbAccount(customer.id)).is_active).toBe(true);
+    expect((await get('admin', '/api/partner-accounts')).body.accounts.some((row: any) => row.id === customer.id)).toBe(true);
+    expect((await auditRows(customer.id)).filter((entry) => entry.action === 'PARTNER_ACTIVATION_UPDATED')).toHaveLength(2);
+  });
+
+  it('an inactive customer cannot become a new project; seven and maker targets are not customer lifecycle routes', async () => {
+    const customer = await createCustomer();
+    await patch('admin', `/api/partner-accounts/${customer.id}/activation`, { isActive: false });
+    const refused = await post('admin', '/api/projects', {
+      code: `P7-INACTIVE-${tag()}`, name: '停止顧客の新規', route: 'F1',
+      endCustomerAccountId: customer.id, sevenAccountId: ids.seven, makerAccountId: ids.maker
+    });
+    expect(refused.status).toBe(422);
+    expect(refused.body).toMatchObject({ code: 'PROJECT_ACCOUNT_INVALID' });
+    for (const id of [ids.seven, ids.maker, uuidv7()]) {
+      expect((await patch('admin', `/api/partner-accounts/${id}/activation`, { isActive: false })).status).toBe(404);
+      expect((await patch('admin', `/api/partner-accounts/${id}/identity`, { name: 'x', externalCode: null })).status).toBe(404);
+    }
+  });
+
+  it('stopping and project creation are serialized: exactly one wins, and the database agrees with the answer', async () => {
+    const customer = await createCustomer();
+    const code = `P7-RACE-${tag()}`;
+    const [created, stopped] = await Promise.all([
+      post('admin', '/api/projects', {
+        code, name: '停止と競合', route: 'F1',
+        endCustomerAccountId: customer.id, sevenAccountId: ids.seven, makerAccountId: ids.maker
+      }, `project-race-${tag()}`),
+      patch('admin', `/api/partner-accounts/${customer.id}/activation`, { isActive: false }, `stop-race-${tag()}`)
+    ]);
+    expect([created.status, stopped.status]).not.toEqual([201, 200]);
+    const project = await db.select({ id: projects.id }).from(projects).where(eq(projects.code, code));
+    if (created.status === 201) {
+      expect(stopped.status).toBe(409);
+      expect(project).toHaveLength(1);
+      expect((await dbAccount(customer.id)).is_active).toBe(true);
+    } else {
+      expect(created.status).toBe(422);
+      expect(stopped.status).toBe(200);
+      expect(project).toHaveLength(0);
+      expect((await dbAccount(customer.id)).is_active).toBe(false);
+    }
+  });
+
+  it('anonymous and non-representative roles cannot read identity / activation routes; new rows stay out of non-admin project history', async () => {
+    const created = await createCustomer();
+    const attempts: Array<[Role | null, string, string, unknown]> = [
+      [null, 'PATCH', `/api/partner-accounts/${created.id}/identity`, { name: 'x', externalCode: null }],
+      [null, 'PATCH', `/api/partner-accounts/${created.id}/activation`, { isActive: false }],
+      ...(['staff', 'viewer', 'auditor'] as const).flatMap((role): Array<[Role, string, string, unknown]> => [
+        [role, 'PATCH', `/api/partner-accounts/${created.id}/identity`, { name: 'x', externalCode: null }],
+        [role, 'PATCH', `/api/partner-accounts/${created.id}/activation`, { isActive: false }]
+      ])
+    ];
+    const accountsBefore = (await pool.query('select count(*)::int as n from accounts')).rows[0].n;
+    const auditBefore = (await pool.query('select count(*)::int as n from audit_events')).rows[0].n;
+    for (const [role, method, url, body] of attempts) {
+      const answer = await send(role, method, url, body);
+      expect(answer.status, `${role} ${method} ${url}`).toBe(role === null ? 401 : 403);
+      if (role !== null) expect(answer.body.code).toBe('CEO_ONLY');
+    }
+    expect((await pool.query('select count(*)::int as n from accounts')).rows[0].n).toBe(accountsBefore);
+    expect((await pool.query('select count(*)::int as n from audit_events')).rows[0].n).toBe(auditBefore);
+  });
+
+  it('the representative sees identity / activation in project history; staff, viewer and auditor see neither', async () => {
+    await patch('admin', `/api/partner-accounts/${ids.customer}/identity`, { name: '合成P7顧客（案件あり・改名）', externalCode: 'P7-CUST-2' });
+    const originalStatus = (await pool.query('select status::text as status from projects where id = $1', [ids.projectA])).rows[0].status;
+    await pool.query("update projects set status = 'ARCHIVED' where id = $1", [ids.projectA]);
+    await patch('admin', `/api/partner-accounts/${ids.customer}/activation`, { isActive: false });
+    await pool.query('update projects set status = $2 where id = $1', [ids.projectA, originalStatus]);
+    await patch('admin', `/api/partner-accounts/${ids.customer}/activation`, { isActive: true });
+    const url = `/api/projects/${ids.projectA}/audit-history?limit=500`;
+    const actions = async (role: Role) => (await get(role, url)).body.events?.map((event: any) => event.action) ?? [];
+    const admin = await actions('admin');
+    expect(admin).toContain('PARTNER_IDENTITY_UPDATED');
+    expect(admin).toContain('PARTNER_ACTIVATION_UPDATED');
+    for (const role of ['staff', 'viewer', 'auditor'] as const) {
+      const seen = await actions(role);
+      expect(seen.filter((action: string) => ['PARTNER_IDENTITY_UPDATED', 'PARTNER_ACTIVATION_UPDATED'].includes(action)), role).toEqual([]);
+    }
   });
 });
 

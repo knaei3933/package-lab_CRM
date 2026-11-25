@@ -19,5 +19,6 @@ export default async function PartnersPage() {
   if (session.kind === 'anonymous') redirect('/');
   if (session.kind !== 'user') return null;
   if (session.user.role !== 'admin') return <PartnerContactsNotice />;
-  return <PartnerContactsScreen read={await loadPartnerAccounts()} history={await loadPartnerHistory()} />;
+  // /partners itself shows stopped customers with a clear tag and a restart action.
+  return <PartnerContactsScreen read={await loadPartnerAccounts(true)} history={await loadPartnerHistory()} />;
 }

@@ -21,6 +21,8 @@ export interface PartnerAccountView {
   phone: string | null;
   isActive: boolean;
   projectCodes: string[];
+  /** DRAFT / ACTIVE, non-deleted projects; the API still repeats the stop gate. */
+  openProjectCount: number;
 }
 
 export type PartnerAccountsRead =
@@ -53,13 +55,14 @@ export function partnerAccountOf(value: unknown): PartnerAccountView | null {
     address: str(row.address),
     phone: str(row.phone),
     isActive: row.isActive !== false,
-    projectCodes: Array.isArray(row.projectCodes) ? row.projectCodes.filter((code): code is string => typeof code === 'string').slice(0, 20) : []
+    projectCodes: Array.isArray(row.projectCodes) ? row.projectCodes.filter((code): code is string => typeof code === 'string').slice(0, 20) : [],
+    openProjectCount: typeof row.openProjectCount === 'number' && Number.isInteger(row.openProjectCount) && row.openProjectCount >= 0 ? row.openProjectCount : 0
   };
 }
 
-export async function loadPartnerAccounts(): Promise<PartnerAccountsRead> {
+export async function loadPartnerAccounts(includeInactive = false): Promise<PartnerAccountsRead> {
   try {
-    const result = await callApi<{ accounts?: unknown }>('/api/partner-accounts');
+    const result = await callApi<{ accounts?: unknown }>(includeInactive ? '/api/partner-accounts?includeInactive=true' : '/api/partner-accounts');
     if (result.status === 403) return { kind: 'forbidden' };
     if (!result.ok) return { kind: 'error', error: result.error ?? '取引先の一覧を取得できませんでした' };
     const accounts = Array.isArray(result.data?.accounts) ? result.data.accounts : null;
@@ -107,6 +110,8 @@ export type PartnerHistoryRead = { kind: 'ok'; events: PartnerHistoryEvent[] } |
 export const PARTNER_HISTORY_LABELS: Readonly<Record<string, string>> = {
   PARTNER_ACCOUNT_CREATED: '顧客を登録',
   PARTNER_PROFILE_UPDATED: '住所・電話などを変更',
+  PARTNER_IDENTITY_UPDATED: '名前・取引先コードを変更',
+  PARTNER_ACTIVATION_UPDATED: '使用停止・再開',
   PARTNER_CONTACT_EMAIL_UPDATED: '連絡先メールを変更'
 };
 
