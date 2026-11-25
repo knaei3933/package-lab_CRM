@@ -9,6 +9,7 @@ import { expectedProjectMiddleware } from './project-context.js';
 import { orderFactsViewForRole, parseCalendarDate, registerP2Routes } from './p2-routes.js';
 import { registerP4Routes } from './p4-routes.js';
 import { registerP5Routes } from './p5-routes.js';
+import { registerUserRoutes } from './user-routes.js';
 import {
   buildMakerPoSnapshot,
   canPerform,
@@ -921,6 +922,20 @@ export function createApp({
     if (!['POST', 'PATCH', 'PUT', 'DELETE'].includes(context.req.method)) return next();
     const key = context.req.header(IDEMPOTENCY_HEADER);
     if (key === undefined) return next();
+    // A password answer is never cached under an Idempotency-Key: a replay
+    // would show the same secret again, even with no-store on the HTTP answer.
+    // Authentication and role errors still take their normal path, without
+    // filling the idempotency store.
+    if (/^\/api\/users(?:\/[^/]+)?\/(?:password-reset)?$/.test(context.req.path) || context.req.path === '/api/users') {
+      const user = await getSessionUser(context.req.raw, db);
+      if (user && canPerform(toActor(user), 'user_account:manage', 'F1').allowed) {
+        return context.json({
+          error: 'はじめのパスワードは一度だけ表示します。画面からもう一度新しい操作として送ってください',
+          code: 'USER_ONE_TIME_KEY_FORBIDDEN'
+        }, 400);
+      }
+      return next();
+    }
     if (!isValidIdempotencyKey(key)) {
       return context.json({
         error: '送信の識別キーが正しくありません。画面を再読み込みしてからやり直してください',
@@ -10999,6 +11014,7 @@ export function createApp({
   // P4 N1: project assignments (admin only, audited). See p4-routes.ts.
   registerP4Routes(app, { db, recordAuditEvent });
   registerP5Routes(app, { db, recordAuditEvent });
+  registerUserRoutes(app, { db, recordAuditEvent });
 
   return app;
 }

@@ -451,3 +451,25 @@ P4 で既存コードに足した項目（コードは同じ）:
 | `EVIDENCE_NOT_A_MAIL` | — | メールとして確認できないため、代表の確認が必要です | P5 round 3: 拒否コードではなく、手動確認待ちの**理由**（承認記録の応答 `manualCheckReason`、承認ゲート `pendingManualVerifications[].manualCheckReason`、承認箱の行 `reason`）。発行組織に登録連絡先があり、承認証跡が読めるメールでない（`senderDomainCheck.status = not_email`: ヘッダーのない本文だけの .txt、`> ` で引用した転送文、PDF・画像など）とき。識別子の部分一致（`verified_in_document`）があっても自動では数えない（`countsTowardDualApproval = false`）。登録連絡先がない取引先は従来どおり |
 
 - P5 round 3 の判定（許可リスト）: 登録連絡先がある取引先では「読めるメールで、From がちょうど1つ、そのドメインが登録ドメインと完全一致（`match`）」のときだけ自動で数える。それ以外（`mismatch`・`from_missing`・`multiple_from`・`not_email`）はすべて代表の手動確認。
+
+## P7 users: representative-only user management
+
+Routes (admin only):
+- `GET /api/users` — login name, display name, role, active state, assignment count. `Cache-Control: private, no-store`.
+- `POST /api/users` — `{ username, displayName, role }`; `role` is staff/viewer/auditor. Returns `user` and `initialPassword` once with `Cache-Control: private, no-store`. An `Idempotency-Key` is refused so the secret cannot be stored/replayed.
+- `POST /api/users/:userId/deactivate` — revokes every live session and keeps historical records and assignments.
+- `POST /api/users/:userId/resume`
+- `POST /api/users/:userId/password-reset` — returns `oneTimePassword` once with no-store, revokes every live session. An `Idempotency-Key` is refused.
+- `PATCH /api/users/:userId/role` — between staff/viewer/auditor. Every request re-reads the role and assignments from DB.
+
+Targets that are admin, self-deactivation, and physical deletion are not supported.
+
+| code | HTTP | 意味（サーバー既定の日本語文） | 追加項目・画面での扱い |
+|---|---|---|---|
+| `USER_NOT_FOUND` | 404 | 利用者が見つかりません | 停止済み・再開済み・パスワード出しなおし・役割変更の対象が有効な staff/viewer/auditor でない |
+| `USER_LOGIN_NAME_EXISTS` | 409 | このログイン名はすでに使われています。別のログイン名を入力してください | 大文字・小文字を区別しないで同じとみなす。`POST /api/users` |
+| `USER_ONE_TIME_KEY_FORBIDDEN` | 400 | はじめのパスワードは一度だけ表示します。画面からもう一度新しい操作として送ってください | `POST /api/users` と `POST /api/users/:userId/password-reset` に `Idempotency-Key` を付けた |
+| `USER_ADMIN_TARGET_FORBIDDEN` | 422 | 代表者の停止・役割変更はこの画面では行えません | 対象が admin。admin の追加・昇格・降格の道は P7 では作らない |
+| `USER_SELF_DEACTIVATION_FORBIDDEN` | 422 | 自分自身は停止できません | 呼び出した代表が自分を `deactivate` しようとした |
+| `USER_INACTIVE` | 422 | 停止中の利用者は、再開してからパスワードを出しなおせます | 停止中の対象に対する `password-reset` |
+| `USER_ROLE_UNCHANGED` | 422 | 選んだ役割は、いまの役割と同じです | 役割変更で前後が同じ |
