@@ -6,7 +6,7 @@ import {
 } from '@kanei/core';
 import type { FilmSupplyOrderState, Operation } from '@kanei/core';
 import { cache } from 'react';
-import { callApi } from './api';
+import { callApi, loadSessionUser } from './api';
 import { standardTerm } from './terms';
 import { operationRefusal } from './permissions';
 import { evidenceLineFrom, senderStatusOf, senderWarningsOf } from './sender-check';
@@ -145,12 +145,26 @@ export interface FilmOrderListRow {
   id: string;
   code?: string;
   status?: string;
+  lineCount?: number;
   requestedDeliveryDate?: string | null;
   plannedDeliveryDate?: string | null;
   updatedAt?: string;
   paymentTerms?: string | null;
   paymentTermsEditable?: unknown;
   attention?: Array<{ code?: unknown }> | null;
+  createdAt?: string;
+}
+
+/** One keyset page of GET /api/projects/:id/film-supply-orders. */
+export interface FilmOrderPagination {
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+export interface FilmOrderPage {
+  orders: FilmOrderListRow[];
+  count: number;
+  pagination: FilmOrderPagination;
 }
 
 /** P2 R30: the list's dates, by order id; null when the list could not be read. */
@@ -158,6 +172,59 @@ export async function loadFilmOrderList(projectId: string): Promise<Map<string, 
   const result = await callApi<{ orders: FilmOrderListRow[] }>(`/api/projects/${encodeURIComponent(projectId)}/film-supply-orders`);
   if (!result.ok || !result.data || !Array.isArray(result.data.orders)) return null;
   return new Map(result.data.orders.filter((row) => typeof row?.id === 'string').map((row) => [row.id, row]));
+}
+
+/** P7 R06: read the order table itself, newest first, by opaque table cursor. */
+export async function loadFilmOrderPage(projectId: string, cursor?: string | null): Promise<{ page: FilmOrderPage | null; error: string | null }> {
+  const search = new URLSearchParams({ limit: '50', order: 'desc' });
+  if (cursor) search.set('cursor', cursor);
+  const result = await callApi<FilmOrderPage>(`/api/projects/${encodeURIComponent(projectId)}/film-supply-orders?${search}`);
+  if (!result.ok || !result.data || !Array.isArray(result.data.orders)) {
+    return { page: null, error: result.error ?? `発注の一覧を取得できませんでした（${result.status}）。` };
+  }
+  const pagination = result.data.pagination;
+  return {
+    page: {
+      orders: result.data.orders.filter((row) => typeof row?.id === 'string'),
+      count: typeof result.data.count === 'number' ? result.data.count : result.data.orders.length,
+      pagination: {
+        hasMore: pagination?.hasMore === true,
+        nextCursor: typeof pagination?.nextCursor === 'string' && pagination.nextCursor.length > 0 ? pagination.nextCursor : null
+      }
+    },
+    error: null
+  };
+}
+
+/**
+ * A table-backed order view before audit replay fills its process detail. The
+ * role flag mirrors the audit contract: a viewer gets the order identity and
+ * status needed by the list, while linked process detail stays hidden.
+ */
+function filmOrderViewFromListRow(row: FilmOrderListRow, role: string | null): FilmSupplyOrderView {
+  const createdAt = row.createdAt ?? row.updatedAt ?? '';
+  const status = row.status ?? 'DRAFT';
+  return {
+    id: row.id,
+    code: row.code ?? '（コード未記録）',
+    status,
+    sevenPurchaseOrderId: null,
+    lineCount: typeof row.lineCount === 'number' && Number.isFinite(row.lineCount) ? row.lineCount : 0,
+    lines: [],
+    detailsHidden: role === 'viewer',
+    statusHidden: false,
+    lastNormalStatus: normalStatusOrNull(status),
+    paymentTerms: row.paymentTerms ?? null,
+    paymentTermsHidden: false,
+    requestedDeliveryDate: row.requestedDeliveryDate ?? null,
+    plannedDeliveryDate: row.plannedDeliveryDate ?? null,
+    deliveryDatesRead: true,
+    paymentTermsUndetermined: Array.isArray(row.attention)
+      && row.attention.some((entry) => entry?.code === 'PAYMENT_TERMS_UNDETERMINED'),
+    rowUpdatedAt: row.updatedAt ?? null,
+    createdAt,
+    updatedAt: row.updatedAt ?? createdAt
+  };
 }
 
 const CALENDAR_DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -478,6 +545,10 @@ export interface Workspace {
   project: ProjectView | null;
   labels: LabelSurface | null;
   filmOrders: FilmSupplyOrderView[];
+  /** P7 R06: the project screen's newest-first page; the full list above stays for existing screens. */
+  filmOrderPage: FilmSupplyOrderView[];
+  filmOrderPagination: FilmOrderPagination;
+  filmOrderPageError: string | null;
   fillingOrders: FillingOrderView[];
   sevenPurchaseOrders: SevenPurchaseOrderView[];
   documents: DocumentView[];
@@ -655,14 +726,16 @@ export const loadSelectableProjectList = cache(async (): Promise<{ projects: Pro
 
 export async function loadWorkspace(
   projectId: string,
-  options: { makerPaperCleanup?: boolean } = {}
+  options: { makerPaperCleanup?: boolean; filmOrderCursor?: string | null | undefined } = {}
 ): Promise<Workspace> {
   // P2 R30: the order list (delivery dates) is read beside the audit replay.
   const filmOrderListRead = loadFilmOrderList(projectId);
-  const [projectResult, labelResult, filmOrderEvents, filmLineEvents, fillingOrderEvents, fillingLineEvents, poEvents, documentEvents, versionEvents, revisionEvents, approvalEvents, filmDeliveryEvents, fillingDeliveryEvents, confirmationEvents, readinessEvents] =
+  const filmOrderPageRead = loadFilmOrderPage(projectId, options.filmOrderCursor);
+  const [projectResult, labelResult, sessionUser, filmOrderEvents, filmLineEvents, fillingOrderEvents, fillingLineEvents, poEvents, documentEvents, versionEvents, revisionEvents, approvalEvents, filmDeliveryEvents, fillingDeliveryEvents, confirmationEvents, readinessEvents] =
     await Promise.all([
       loadProject(projectId),
       loadLabels(),
+      loadSessionUser(),
       loadEvents(projectId, 'film_supply_order'),
       loadEvents(projectId, 'film_supply_order_line'),
       loadEvents(projectId, 'filling_order'),
@@ -697,6 +770,15 @@ export async function loadWorkspace(
   // ---- film supply orders: create + transition replay (latest status wins).
   const filmLines = readLines(filmLineEvents.events, 'filmSupplyOrderId');
   const filmOrders = new Map<string, FilmSupplyOrderView>();
+  // R06: the order table owns membership. Audit history remains the source of
+  // role-shaped detail for rows whose events are in the read window.
+  const orderList = await filmOrderListRead;
+  const role = sessionUser?.role ?? null;
+  if (orderList) {
+    for (const row of orderList.values()) {
+      filmOrders.set(row.id, filmOrderViewFromListRow(row, role));
+    }
+  }
   for (const event of filmOrderEvents.events) {
     const after = state(event.afterState);
     if (event.action === 'FILM_SUPPLY_ORDER_CREATED') {
@@ -1030,14 +1112,26 @@ export async function loadWorkspace(
 
   const filmOrderList = [...filmOrders.values()];
   mergeDeliveryDates(filmOrderList, await filmOrderListRead);
+  const filmOrderPageResult = await filmOrderPageRead;
+  const filmOrderPage = filmOrderPageResult.page
+    ? filmOrderPageResult.page.orders.map((row) => filmOrders.get(row.id) ?? filmOrderViewFromListRow(row, role))
+    // An older API without the pagination envelope (or a failed page read) can
+    // still supply the complete legacy table answer; never turn it into a false
+    // empty list.
+    : filmOrderList;
+  const filmOrderPageError = filmOrderPageResult.page ? null
+    : filmOrderList.length > 0 ? null : filmOrderPageResult.error;
 
   return {
-    error: firstError,
+    error: firstError ?? filmOrderPageError,
     project: projectResult.project,
     projectRefused: projectResult.refused === true,
     labels: labelResult.labels,
     makerPaperCleanup,
     filmOrders: filmOrderList,
+    filmOrderPage,
+    filmOrderPagination: filmOrderPageResult.page?.pagination ?? { hasMore: false, nextCursor: null },
+    filmOrderPageError,
     fillingOrders: [...fillingOrders.values()],
     sevenPurchaseOrders: [...sevenPurchaseOrders.values()],
     documents: [...documents.values()],

@@ -22,8 +22,14 @@ const ids = {
   project: uuidv7(),
   otherProject: uuidv7()
 };
-const tokens: Partial<Record<'admin' | 'staff' | 'viewer' | 'auditor' | 'outsideViewer', string>> = {};
+const tokens: Partial<Record<'admin' | 'staff' | 'viewer' | 'auditor' | 'outside', string>> = {};
 const ORDER_COUNT = 80;
+
+interface FilmOrderPage {
+  orders: Array<{ id: string; code: string }>;
+  count: number;
+  pagination: { hasMore: boolean; nextCursor: string | null };
+}
 
 function get(token: string, path: string) {
   return {
@@ -114,6 +120,17 @@ beforeAll(async () => {
               ${new Date(base - index * 1_000).toISOString()}, jsonb_build_object('operation', 'film_order:update_payment_terms'))
     `);
   }
+
+  // Four rows at one timestamp prove that the UUID tie-breaker stays stable
+  // across page boundaries instead of relying on created_at alone.
+  const tiedAt = '2026-11-02T00:00:00.000Z';
+  for (let index = 1; index <= 4; index += 1) {
+    await db.execute(sql`
+      insert into film_supply_orders (id, project_id, code, payment_terms, created_by_user_id, created_at, updated_at)
+      values (${uuidv7()}, ${ids.otherProject}, ${`FSO-P7LIST-TIE-${index}`},
+              'undetermined', ${ids.staff}, ${tiedAt}, ${tiedAt})
+    `);
+  }
 });
 
 afterAll(async () => {
@@ -155,5 +172,146 @@ describe('p7 project film order listing', () => {
     const body = await page.json() as { orders: unknown[]; pagination?: { hasMore: boolean; nextCursor: string | null } };
     expect(body.orders).toHaveLength(50);
     expect(body.pagination).toEqual({ hasMore: true, nextCursor: expect.any(String) });
+  });
+
+  it('pages newest first without overlap or loss across the boundary', async () => {
+    const app = createApp({ db });
+    const first = await app.request(
+      `/api/projects/${ids.project}/film-supply-orders?limit=50&order=desc`,
+      get(tokens.admin!, '')
+    );
+    expect(first.status).toBe(200);
+    const firstBody = await first.json() as FilmOrderPage;
+    expect(firstBody.orders.map((order) => order.code)).toEqual(
+      Array.from({ length: 50 }, (_, index) => `FSO-P7LIST-${String(80 - index).padStart(3, '0')}`)
+    );
+    expect(firstBody.count).toBe(50);
+    expect(firstBody.pagination).toEqual({ hasMore: true, nextCursor: expect.any(String) });
+
+    const next = await app.request(
+      `/api/projects/${ids.project}/film-supply-orders?limit=50&order=desc&cursor=${encodeURIComponent(firstBody.pagination!.nextCursor!)}`,
+      get(tokens.admin!, '')
+    );
+    expect(next.status).toBe(200);
+    const nextBody = await next.json() as FilmOrderPage;
+    expect(nextBody.orders.map((order) => order.code)).toEqual(
+      Array.from({ length: 30 }, (_, index) => `FSO-P7LIST-${String(30 - index).padStart(3, '0')}`)
+    );
+    expect(nextBody.count).toBe(30);
+    expect(nextBody.pagination).toEqual({ hasMore: false, nextCursor: null });
+    const firstIds = new Set(firstBody.orders.map((order) => order.id));
+    for (const order of nextBody.orders) expect(firstIds.has(order.id)).toBe(false);
+  });
+
+  it('uses a stable row-id tie-breaker when created_at is identical', async () => {
+    const app = createApp({ db });
+    const first = await app.request(
+      `/api/projects/${ids.otherProject}/film-supply-orders?limit=2&order=desc`,
+      get(tokens.admin!, '')
+    );
+    const firstBody = await first.json() as FilmOrderPage;
+    expect(first.status).toBe(200);
+    expect(firstBody.orders).toHaveLength(2);
+    expect(firstBody.pagination?.hasMore).toBe(true);
+    const second = await app.request(
+      `/api/projects/${ids.otherProject}/film-supply-orders?limit=2&order=desc&cursor=${encodeURIComponent(firstBody.pagination!.nextCursor!)}`,
+      get(tokens.admin!, '')
+    );
+    const secondBody = await second.json() as FilmOrderPage;
+    expect(second.status).toBe(200);
+    expect(secondBody.orders).toHaveLength(2);
+    expect(secondBody.pagination).toEqual({ hasMore: false, nextCursor: null });
+    const idsSeen = [...firstBody.orders, ...secondBody.orders].map((order) => order.id);
+    expect(new Set(idsSeen).size).toBe(4);
+    expect(idsSeen).toEqual([...idsSeen].sort().reverse());
+  });
+
+  it('keeps a concurrent insertion stable on the already-open cursor page', async () => {
+    const app = createApp({ db });
+    const first = await app.request(
+      `/api/projects/${ids.project}/film-supply-orders?limit=1&order=desc`,
+      get(tokens.staff!, '')
+    );
+    const firstBody = await first.json() as FilmOrderPage;
+    expect(firstBody.orders.map((order) => order.code)).toEqual(['FSO-P7LIST-080']);
+
+    const concurrentAt = new Date(Date.parse('2026-11-01T00:01:20.000Z') + 1_000).toISOString();
+    const concurrentId = uuidv7();
+    await db.execute(sql`
+      insert into film_supply_orders (id, project_id, code, payment_terms, created_by_user_id, created_at, updated_at)
+      values (${concurrentId}, ${ids.project}, 'FSO-P7LIST-081', 'undetermined',
+              ${ids.staff}, ${concurrentAt}, ${concurrentAt})
+    `);
+    const continuation = await app.request(
+      `/api/projects/${ids.project}/film-supply-orders?limit=1&order=desc&cursor=${encodeURIComponent(firstBody.pagination!.nextCursor!)}`,
+      get(tokens.staff!, '')
+    );
+    const continuationBody = await continuation.json() as FilmOrderPage;
+    expect(continuation.status).toBe(200);
+    expect(continuationBody.orders.map((order) => order.code)).toEqual(['FSO-P7LIST-079']);
+
+    const refreshed = await app.request(
+      `/api/projects/${ids.project}/film-supply-orders?limit=1&order=desc`,
+      get(tokens.staff!, '')
+    );
+    const refreshedBody = await refreshed.json() as FilmOrderPage;
+    expect(refreshedBody.orders.map((order) => order.code)).toEqual(['FSO-P7LIST-081']);
+  });
+
+  it('rejects malformed pagination and a cursor scoped to another project', async () => {
+    const app = createApp({ db });
+    const badLimit = await app.request(
+      `/api/projects/${ids.project}/film-supply-orders?limit=101&order=desc`,
+      get(tokens.staff!, '')
+    );
+    expect(badLimit.status).toBe(422);
+    expect((await badLimit.json() as { code: string }).code).toBe('VALIDATION_FAILED');
+
+    const legacySortWithPage = await app.request(
+      `/api/projects/${ids.project}/film-supply-orders?limit=50`,
+      get(tokens.staff!, '')
+    );
+    expect(legacySortWithPage.status).toBe(422);
+
+    const badCursor = await app.request(
+      `/api/projects/${ids.project}/film-supply-orders?limit=50&order=desc&cursor=not-a-cursor`,
+      get(tokens.staff!, '')
+    );
+    expect(badCursor.status).toBe(422);
+
+    const otherCursor = Buffer.from(JSON.stringify({
+      projectId: ids.otherProject,
+      createdAt: '2026-11-02T00:00:00.000001+00:00',
+      id: uuidv7()
+    }), 'utf8').toString('base64url');
+    const crossed = await app.request(
+      `/api/projects/${ids.project}/film-supply-orders?limit=50&order=desc&cursor=${encodeURIComponent(otherCursor)}`,
+      get(tokens.staff!, '')
+    );
+    expect(crossed.status).toBe(422);
+  });
+
+  it('keeps assignment checks unchanged for every list role and refuses an unassigned viewer', async () => {
+    const app = createApp({ db });
+    for (const role of ['admin', 'staff', 'viewer', 'auditor'] as const) {
+      const response = await app.request(
+        `/api/projects/${ids.project}/film-supply-orders?limit=1&order=desc`,
+        get(tokens[role]!, '')
+      );
+      expect(response.status).toBe(200);
+      const body = await response.json() as { orders: Array<{ id: string; lineCount: number }> };
+      expect(body.orders).toHaveLength(1);
+      // This existing endpoint remains the table-backed list; the web screen
+      // applies the audit-history payload shape (tested separately).
+      expect(body.orders[0]!.id).toBeTypeOf('string');
+      expect(body.orders[0]!.lineCount).toBe(0);
+    }
+
+    const outside = await app.request(
+      `/api/projects/${ids.project}/film-supply-orders`,
+      get(tokens.outside!, '')
+    );
+    expect(outside.status).toBe(403);
+    expect((await outside.json() as { code: string }).code).toBe('FORBIDDEN');
   });
 });

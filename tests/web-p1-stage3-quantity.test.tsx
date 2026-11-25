@@ -31,7 +31,17 @@ const workspace = () => ({
       { id: 'l1', lineNumber: 1, description: '合成フィルム', orderedQuantity: '500.000', unit: 'meters' },
       { id: 'l2', lineNumber: 2, description: 'ロール巻', orderedQuantity: '2.000', unit: 'rolls' }
     ]
-  }]
+  }],
+  filmOrderPage: [{
+    id: 'ord-1', code: 'FSO-1', status: 'DRAFT', sevenPurchaseOrderId: null, lineCount: 2, detailsHidden: false, statusHidden: false,
+    lastNormalStatus: null, paymentTerms: 'prepaid', createdAt: '2026-11-01T00:00:00Z', updatedAt: '2026-11-01T00:00:00Z',
+    lines: [
+      { id: 'l1', lineNumber: 1, description: '合成フィルム', orderedQuantity: '500.000', unit: 'meters' },
+      { id: 'l2', lineNumber: 2, description: 'ロール巻', orderedQuantity: '2.000', unit: 'rolls' }
+    ]
+  }],
+  filmOrderPagination: { hasMore: false, nextCursor: null },
+  filmOrderPageError: null
 });
 
 beforeEach(() => {
