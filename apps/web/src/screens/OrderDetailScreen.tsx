@@ -9,7 +9,7 @@ import { standardTerm } from '../lib/terms';
 import { ClearDrafts } from '../components/ClearDrafts';
 import { StatusBadge } from '../components/StatusBadge';
 import { callApi, loadSessionUser } from '../lib/api';
-import { liveMakerPapers, loadMakerPaperCleanup, loadMakerPoBoard, loadMakerPoDetail, makerPoName, makerPoNumberOf, sendManualVerificationsFromAuditEvents, undisclosedSendDecisionEventIds, MAKER_PO_AUDIT_WINDOW } from '../lib/maker-po-data';
+import { liveMakerPapers, loadMakerPaperCleanup, loadMakerPoBoard, loadMakerPoDetail, loadPaymentGate, makerPoName, makerPoNumberOf, sendManualVerificationsFromAuditEvents, undisclosedSendDecisionEventIds, MAKER_PO_AUDIT_WINDOW } from '../lib/maker-po-data';
 import type { MakerPoEventRow } from '../lib/maker-po-data';
 import { buildOrderFlow, currentPaymentTerms, liveMakerPo, nextStepText, ORDER_STEPS, STEP_COUNT } from '../lib/order-flow';
 import { loadApprovalCard } from '../lib/approval-card';
@@ -105,11 +105,14 @@ export async function OrderDetailScreen({
   const entry = board.boards.find((candidate) => candidate.order.id === order.id) ?? null;
   const makerPos = entry?.makerPurchaseOrders ?? [];
   const maker = liveMakerPo(makerPos);
-  const [gate, makerDetail, orderFacts] = await Promise.all([
+  const [gate, makerDetail, orderFacts, paymentGate] = await Promise.all([
     status && GATE_STATES.has(status) ? loadApprovalGate(order.id) : Promise.resolve<ApprovalGateView | null>(null),
     maker ? loadMakerPoDetail(maker.id) : Promise.resolve({ purchaseOrder: null, events: [] as MakerPoEventRow[], error: null }),
     // P2 R30 / P-8: the セブン化学発注書 quantity (and, for admin, amount) of 「発注の条件」.
-    loadOrderFacts(order.sevenPurchaseOrderId, user.role)
+    loadOrderFacts(order.sevenPurchaseOrderId, user.role),
+    // P7 pay: the confirmation status is read from the API, not derived from
+    // the 支払条件 or the maker-paper chain.
+    loadPaymentGate(order.id)
   ]);
   const auditRows = makerAudit.ok && makerAudit.data && Array.isArray(makerAudit.data.events) ? makerAudit.data.events : [];
   const settled = new Set<string>([
@@ -329,6 +332,10 @@ export async function OrderDetailScreen({
         lock={termsLock}
         projectCode={projectCode}
         cancelled={status === 'CANCELLED'}
+        paymentConfirmation={{
+          confirmedAt: paymentGate?.paymentConfirmedAt ?? null,
+          read: paymentGate !== null
+        }}
         // p5 R13: the step panel already carries the payment-terms form (a 「未定」 order at step 7): one form, not two.
         hidePaymentTermsChange={flow.panel.blocked?.fix === 'payment_terms' && flow.panel.canAct}
       />

@@ -8,6 +8,7 @@ import { FocusOnAnchor } from './FocusOnAnchor';
 import { DateTextField, SelectField, TextField } from './fields';
 import { updateFilmPaymentTermsAction } from '../app/actions';
 import { saveOrderAmountAction, saveOrderQuantityAction, updateDeliveryDatesAction } from '../app/order-terms-actions';
+import { confirmFilmPaymentAction, revokeFilmPaymentAction } from '../app/order-terms-actions';
 import { makerPoNumberOf, PAYMENT_TERMS_LABELS } from '../lib/maker-po-data';
 import {
   beforeFieldOf,
@@ -19,6 +20,7 @@ import {
   plainNumberText
 } from '../lib/order-terms';
 import { deliveryDateText } from '../lib/delivery-dates';
+import { formatTimestamp } from '../lib/vocabulary';
 import type { DeliveryTermsLock, OrderFactsRead } from '../lib/order-terms';
 import type { FilmSupplyOrderView } from '../lib/project-data';
 
@@ -172,6 +174,82 @@ export function PaymentTermsChange({ order, role, cancelled, locked = false }: {
   );
 }
 
+/**
+ * P7 pay: the representative's assertion that money actually arrived. The state
+ * is visible beside the 支払条件, but it is deliberately not a gate; the only
+ * operation shown is the one the signed-in role can actually send, and the API
+ * decides it again.
+ */
+export function PaymentConfirmationSection({
+  order,
+  role,
+  cancelled,
+  paymentConfirmation
+}: {
+  order: FilmSupplyOrderView;
+  role: string | null | undefined;
+  cancelled: boolean;
+  paymentConfirmation: { confirmedAt: string | null; read: boolean };
+}) {
+  const admin = role === 'admin';
+  const confirmedAt = paymentConfirmation.read ? paymentConfirmation.confirmedAt : null;
+  const state = !paymentConfirmation.read
+    ? '入金確認の状態を読み込めませんでした。再読み込みしてください。'
+    : confirmedAt
+      ? `確認日時: ${formatTimestamp(confirmedAt)}`
+      : 'まだ確認されていません。';
+  const confirm = {
+    title: `発注 ${order.code} の入金確認を記録しますか？`,
+    body: '入金を確かめた日時と記録者を残します。承認・発注・納品の進み方は変わりません。',
+    tone: 'primary' as const
+  };
+  const revoke = {
+    title: `発注 ${order.code} の入金確認を取り消しますか？`,
+    body: 'いまの入金確認を取り消し、取り消しも履歴に残します。承認・発注・納品の進み方は変わりません。',
+    tone: 'danger' as const
+  };
+  return (
+    <section className="p7-payment-confirmation" aria-labelledby="payment-confirmation-title" data-payment-confirmation={confirmedAt ? 'confirmed' : paymentConfirmation.read ? 'unrecorded' : 'unreadable'}>
+      <h3 id="payment-confirmation-title">
+        <Bilingual ja="入金確認の記録" ko="입금 확인 기록" />
+      </h3>
+      <p className="p7-payment-confirmation-state" data-payment-confirmation-at={confirmedAt ?? ''}>{state}</p>
+      {admin && confirmedAt ? (
+        <ActionForm
+          action={revokeFilmPaymentAction}
+          submitLabel="入金確認を取り消す"
+          submitLabelKo="입금 확인 취소"
+          hint="まちがえた記録を取り消します。取り消し自体も履歴に残ります。承認や発注の状態は変わりません。"
+          hintKo="잘못 기록한 내용을 취소합니다. 취소 자체도 이력에 남습니다. 승인이나 발주 상태는 바뀌지 않습니다."
+          confirm={revoke}
+          tone="danger"
+          submitContext={order.code}
+          draft={false}
+        >
+          <input type="hidden" readOnly name="orderId" value={order.id} />
+        </ActionForm>
+      ) : admin && !cancelled && paymentConfirmation.read ? (
+        <ActionForm
+          action={confirmFilmPaymentAction}
+          submitLabel="入金を確認したと記録する"
+          submitLabelKo="입금 확인 기록"
+          hint="入金を確かめた事実だけを残します。支払条件とは別で、承認や発注の状態を変えません。"
+          hintKo="입금을 확인한 사실만 남깁니다. 결제 조건과는 별개이며 승인이나 발주 상태를 바꾸지 않습니다."
+          confirm={confirm}
+          submitContext={order.code}
+          draft={false}
+        >
+          <input type="hidden" readOnly name="orderId" value={order.id} />
+        </ActionForm>
+      ) : admin ? null : paymentConfirmation.read ? (
+        <p className="p1-note">
+          <Bilingual ja="入金確認の記録は代表者が行います。" ko="입금 확인 기록은 대표자가 합니다." />
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
 /** 1 行の要約 (現在の手順が メーカー発注書の作成 / 代表承認 のとき、手順パネルの下に出す). */
 export function deliveryTermsSummary(order: FilmSupplyOrderView, facts: OrderFactsRead): string {
   const read = order.deliveryDatesRead !== false;
@@ -195,6 +273,7 @@ export function OrderTermsSection({
   lock,
   projectCode,
   cancelled,
+  paymentConfirmation = { confirmedAt: null, read: false },
   hidePaymentTermsChange = false
 }: {
   order: FilmSupplyOrderView;
@@ -204,6 +283,7 @@ export function OrderTermsSection({
   lock: DeliveryTermsLock;
   projectCode: string;
   cancelled: boolean;
+  paymentConfirmation?: { confirmedAt: string | null; read: boolean };
   /** p5 R13: the step panel shows the 支払条件 form itself (blocked at step 7), so this section does not repeat it. */
   hidePaymentTermsChange?: boolean;
 }) {
@@ -331,6 +411,13 @@ export function OrderTermsSection({
 
       {/* An approved maker paper fixes the 支払条件 too (the API: paymentTermsEditable false). */}
       {hidePaymentTermsChange ? null : <PaymentTermsChange order={order} role={role} cancelled={cancelled} locked={locked} />}
+
+      <PaymentConfirmationSection
+        order={order}
+        role={role}
+        cancelled={cancelled}
+        paymentConfirmation={paymentConfirmation}
+      />
 
       {editable && isAdmin && poId && readFacts ? (
         <div key={`amount-${readFacts.amount?.totalAmount ?? ''}-${readFacts.amount?.currency ?? ''}`} className="p2-terms-form p2-terms-forms">

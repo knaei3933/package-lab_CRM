@@ -33,6 +33,10 @@ export type Operation =
   | 'maker_po:verify_send'
   | 'film_order:create'
   | 'film_order:update_payment_terms'
+  // P7 pay: recording that money actually arrived is a financial fact, kept
+  // separate from the editable 支払条件 and never delegated below the
+  // representative.
+  | 'film_order:confirm_payment'
   | 'film_order_line:create'
   | 'film_order:transition'
   | 'film_order:release_hold'
@@ -108,6 +112,9 @@ const MAKER_PO_STAFF_OPERATIONS: readonly Operation[] = [
  * them), and the maker master decides where a maker PO may be sent.
  */
 const P2_ADMIN_ONLY_OPERATIONS: readonly Operation[] = [
+  // P7 pay: 入金確認 is the representative's assertion about money, not staff
+  // bookkeeping; viewer and auditor get no write operation at all.
+  'film_order:confirm_payment',
   'seven_po:update_amount',
   'maker_master:manage',
   // P4 N1: the assignment decides what staff, viewer and auditor may open, so

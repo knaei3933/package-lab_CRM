@@ -680,8 +680,8 @@ function MakerPoOrderSection({
                 : ` ／ 代表承認の前提: 満たしていません（${paymentGateBlockText(gate.gate.code)}）`}
               <div className="ui-note">
                 入金確認: {gate.paymentConfirmedAt ? formatTimestamp(gate.paymentConfirmedAt) : '未確認'}。
-                支払条件の記録（前払い・納品後払い）は入金確認ではありません。入金の確認は別に記録する
-                手動のステップで、入金確認の記録はこの画面ではできません。
+                支払条件の記録（前払い・納品後払い）は入金確認ではありません。入金を確かめた事実は、
+                発注の詳細の「発注の条件」から代表者が記録します。
               </div>
             </>
           ) : (

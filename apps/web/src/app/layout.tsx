@@ -40,6 +40,7 @@ import './p4-web4.css';
 import './p5-web.css';
 import './p6-web.css';
 import './p7-proj.css';
+import './p7-pay.css';
 
 // UI batch A: each screen sets its own title (tabs stay distinguishable); the
 // template adds the product name.

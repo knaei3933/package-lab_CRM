@@ -717,7 +717,7 @@ describe('2-④ /maker-po card: stages, one open current stage, folded history, 
     expect(html.match(/<p class="gate-line">/g) ?? []).toHaveLength(3); // FSO-SEND (③), FSO-DONE, FSO-DELIV
     expect(html).not.toContain('檢証');
     expect(html).not.toContain('現在はまだ記録操作がありません');
-    expect(html).toContain('入金確認の記録はこの画面ではできません');
+    expect(html).toContain('発注の詳細の「発注の条件」から代表者が記録します');
   });
 
   it('admin, review M1: an unmet gate keeps the badge short (the reason is wrapping text), and an all-cancelled order shows the large box again', async () => {

@@ -11006,6 +11006,135 @@ export function createApp({
     }
   });
 
+  // P7 pay: 入金確認 is a manual, recording-only fact. It does not move the
+  // order and does not participate in any approval gate. The order row lock is
+  // the same lock used by payment terms and transitions, so a confirmation,
+  // a revocation and an order-state change serialize; the losing repeat sees
+  // the winner's value and answers idempotently without a second audit row.
+  app.post('/api/film-supply-orders/:orderId/payment-confirmation', async (context) => {
+    const user = await getSessionUser(context.req.raw, db);
+    if (!user) return context.json({ error: '認証が必要です', code: 'AUTH_REQUIRED' }, 401);
+    const orderId = context.req.param('orderId');
+    if (!isUuid(orderId)) {
+      return context.json({
+        error: '経路パラメータ（orderId）はUUIDである必要があります',
+        code: 'INVALID_PATH_PARAMETER'
+      }, 400);
+    }
+
+    const [order] = await db.select().from(filmSupplyOrders).where(eq(filmSupplyOrders.id, orderId)).limit(1);
+    if (!order || order.deletedAt) return context.json({ error: 'フィルム発注が見つかりません', code: 'FILM_SUPPLY_ORDER_NOT_FOUND' }, 404);
+    const decision = canPerform(toActor(user), 'film_order:confirm_payment', 'F1', order.projectId);
+    if (!decision.allowed) return context.json({ error: '権限がありません', code: 'FORBIDDEN' }, 403);
+
+    const now = new Date();
+    const outcome = await db.transaction(async (tx) => {
+      const [locked] = await tx.select().from(filmSupplyOrders)
+        .where(eq(filmSupplyOrders.id, orderId)).limit(1).for('update');
+      if (!locked || locked.deletedAt) return { kind: 'gone' as const };
+      if (String(locked.status) === 'CANCELLED') return { kind: 'cancelled' as const };
+      const before = locked.paymentConfirmedAt ?? null;
+      if (before) return { kind: 'unchanged' as const, paymentConfirmedAt: before, orderStatus: locked.status };
+      await tx.update(filmSupplyOrders).set({
+        paymentConfirmedAt: now,
+        updatedAt: now
+      }).where(eq(filmSupplyOrders.id, orderId));
+      await recordAuditEvent(tx, {
+        projectId: locked.projectId,
+        id: uuidv7(now),
+        actorUserId: user.id,
+        action: 'FILM_SUPPLY_ORDER_PAYMENT_CONFIRMED',
+        entityType: 'film_supply_order',
+        entityId: orderId,
+        beforeState: { paymentConfirmedAt: null },
+        afterState: { paymentConfirmedAt: now.toISOString() },
+        occurredAt: now,
+        requestMetadata: {
+          operation: 'film_order:confirm_payment',
+          actorRole: user.role,
+          orderStatus: locked.status
+        }
+      });
+      return { kind: 'recorded' as const, paymentConfirmedAt: now, orderStatus: locked.status };
+    });
+
+    if (outcome.kind === 'gone') return context.json({ error: 'フィルム発注が見つかりません', code: 'FILM_SUPPLY_ORDER_NOT_FOUND' }, 404);
+    if (outcome.kind === 'cancelled') {
+      return context.json({
+        error: ERROR_MESSAGES_JA.PAYMENT_CONFIRMATION_ORDER_CANCELLED,
+        code: 'PAYMENT_CONFIRMATION_ORDER_CANCELLED'
+      }, 422);
+    }
+    return context.json({
+      orderId,
+      orderStatus: outcome.orderStatus,
+      paymentConfirmedAt: outcome.paymentConfirmedAt.toISOString(),
+      changed: outcome.kind === 'recorded'
+    }, outcome.kind === 'recorded' ? 201 : 200);
+  });
+
+  app.delete('/api/film-supply-orders/:orderId/payment-confirmation', async (context) => {
+    const user = await getSessionUser(context.req.raw, db);
+    if (!user) return context.json({ error: '認証が必要です', code: 'AUTH_REQUIRED' }, 401);
+    const orderId = context.req.param('orderId');
+    if (!isUuid(orderId)) {
+      return context.json({
+        error: '経路パラメータ（orderId）はUUIDである必要があります',
+        code: 'INVALID_PATH_PARAMETER'
+      }, 400);
+    }
+
+    const [order] = await db.select().from(filmSupplyOrders).where(eq(filmSupplyOrders.id, orderId)).limit(1);
+    if (!order || order.deletedAt) return context.json({ error: 'フィルム発注が見つかりません', code: 'FILM_SUPPLY_ORDER_NOT_FOUND' }, 404);
+    const decision = canPerform(toActor(user), 'film_order:confirm_payment', 'F1', order.projectId);
+    if (!decision.allowed) return context.json({ error: '権限がありません', code: 'FORBIDDEN' }, 403);
+
+    const now = new Date();
+    const outcome = await db.transaction(async (tx) => {
+      const [locked] = await tx.select().from(filmSupplyOrders)
+        .where(eq(filmSupplyOrders.id, orderId)).limit(1).for('update');
+      if (!locked || locked.deletedAt) return { kind: 'gone' as const };
+      const before = locked.paymentConfirmedAt ?? null;
+      if (!before) return { kind: 'missing' as const };
+      await tx.update(filmSupplyOrders).set({
+        paymentConfirmedAt: null,
+        updatedAt: now
+      }).where(eq(filmSupplyOrders.id, orderId));
+      await recordAuditEvent(tx, {
+        projectId: locked.projectId,
+        id: uuidv7(now),
+        actorUserId: user.id,
+        action: 'FILM_SUPPLY_ORDER_PAYMENT_CONFIRMATION_REVOKED',
+        entityType: 'film_supply_order',
+        entityId: orderId,
+        beforeState: { paymentConfirmedAt: before.toISOString() },
+        afterState: { paymentConfirmedAt: null },
+        occurredAt: now,
+        requestMetadata: {
+          operation: 'film_order:confirm_payment:revoke',
+          actorRole: user.role,
+          orderStatus: locked.status
+        }
+      });
+      return { kind: 'revoked' as const, paymentConfirmedAt: before, orderStatus: locked.status };
+    });
+
+    if (outcome.kind === 'gone') return context.json({ error: 'フィルム発注が見つかりません', code: 'FILM_SUPPLY_ORDER_NOT_FOUND' }, 404);
+    if (outcome.kind === 'missing') {
+      return context.json({
+        error: ERROR_MESSAGES_JA.PAYMENT_CONFIRMATION_NOT_RECORDED,
+        code: 'PAYMENT_CONFIRMATION_NOT_RECORDED'
+      }, 422);
+    }
+    return context.json({
+      orderId,
+      orderStatus: outcome.orderStatus,
+      revokedPaymentConfirmedAt: outcome.paymentConfirmedAt.toISOString(),
+      paymentConfirmedAt: null,
+      changed: true
+    }, 200);
+  });
+
   // M8-OPERATOR FIX 3: the G6 payment gate as a read, so the 大代表承認 screen
   // can show 決済条件の状態 and the block reason before anyone tries to approve.
   // The gate answers only whether the recorded terms open the approval; it is
