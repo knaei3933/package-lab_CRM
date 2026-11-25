@@ -252,6 +252,27 @@ describe('visibility stays inside the current payment-gate read and the recordin
     expect((await send('outsideStaff', 'GET', `/api/film-supply-orders/${order.id}/payment-gate`)).status).toBe(403);
   });
 
+  it('payment-confirmation canary sweep: the exact value reaches only the current gate readers and no write path', async () => {
+    const order = await makeOrder();
+    const canaryAt = new Date('2026-11-25T04:44:44.444Z');
+    await pool.query('update film_supply_orders set payment_confirmed_at = $1 where id = $2', [canaryAt, order.id]);
+    const expected = canaryAt.toISOString();
+    for (const role of ['admin', 'staff', 'viewer', 'auditor'] as const) {
+      const gate = await send(role, 'GET', `/api/film-supply-orders/${order.id}/payment-gate`);
+      expect(gate.status, `${role} gate ${gate.text}`).toBe(200);
+      expect(gate.body.paymentConfirmedAt).toBe(expected);
+    }
+    expect((await send('outsideStaff', 'GET', `/api/film-supply-orders/${order.id}/payment-gate`)).status).toBe(403);
+    for (const role of ['staff', 'outsideStaff', 'viewer', 'auditor'] as const) {
+      const post = await send(role, 'POST', `/api/film-supply-orders/${order.id}/payment-confirmation`, {});
+      const del = await send(role, 'DELETE', `/api/film-supply-orders/${order.id}/payment-confirmation`);
+      expect(post.status, `${role} post`).toBe(403);
+      expect(del.status, `${role} delete`).toBe(403);
+      expect((await orderRow(order.id)).payment_confirmed_at?.toISOString()).toBe(expected);
+    }
+    expect(await auditRows(order.id)).toEqual([]);
+  });
+
   it('an order with no confirmation can still complete the existing FILM_DELIVERED closure', async () => {
     const order = await makeOrder('FILM_DELIVERED');
     const answer = await send('staff', 'POST', `/api/film-supply-orders/${order.id}/receipt-assumption`, {
