@@ -121,6 +121,7 @@ interface FakeForm {
   container: FakeContainer;
   elements: FakeElement[];
   querySelectorAll: () => FakeElement[];
+  querySelector: () => null;
   reset: ReturnType<typeof vi.fn>;
   addEventListener: () => void;
   removeEventListener: () => void;
@@ -135,6 +136,7 @@ function fakeForm(nodes: FakeElement[], id = ''): FakeForm {
       return container.nodes;
     },
     querySelectorAll: () => [],
+    querySelector: () => null,
     reset: vi.fn(),
     addEventListener: () => undefined,
     removeEventListener: () => undefined

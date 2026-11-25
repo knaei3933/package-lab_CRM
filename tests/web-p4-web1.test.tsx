@@ -721,7 +721,7 @@ describe('N15 the WIG leftovers', () => {
         </FormFeedbackContext.Provider>
       </RenderedContextProvider>
     );
-    const alertOf = (html: string) => /<span role="alert" class="form-result form-result--error">[\s\S]*?<\/span><\/span>/.exec(html)![0];
+    const alertOf = (html: string) => /<span role="alert" class="form-result form-result--error"(?: tabindex="-1")?>[\s\S]*?<\/span><\/span>/.exec(html)![0];
     const cases: Array<[Record<string, unknown>, Record<string, unknown>]> = [
       [{ code: 'IDEMPOTENCY_KEY_REUSED' }, { keyReuseLocked: true }],
       [{ code: 'IDEMPOTENCY_OUTCOME_UNKNOWN' }, { outcomeCheckPending: true }],
