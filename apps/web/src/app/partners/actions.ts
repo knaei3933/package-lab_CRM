@@ -112,3 +112,25 @@ export async function updatePartnerProfileAction(_prev: ActionState | null, form
   if (refreshesListOn(result.code)) revalidatePath('/partners');
   return refusalState(result);
 }
+
+export async function updatePartnerIdentityAction(_prev: ActionState | null, formData: FormData): Promise<ActionState> {
+  const accountId = field(formData, 'accountId');
+  const name = field(formData, 'name');
+  const externalCode = field(formData, 'externalCode');
+  if (!isPartnerAccountId(accountId)) return missing('取引先を読み取れませんでした。画面を再読み込みしてください。');
+  if (name.length === 0) return missing('顧客の名前を入力してください。');
+  if (codePoints(name) > 200) return missing('顧客の名前は 200 文字までで入力してください。');
+  if (externalCode.length > 64) return missing('取引先コードは 64 文字までで入力してください。');
+  const result = await callApi(`/api/partner-accounts/${encodeURIComponent(accountId)}/identity`, {
+    method: 'PATCH',
+    body: { name, externalCode: externalCode || null },
+    idempotencyKey: idempotencyKeyOf(formData)
+  });
+  if (result.ok) {
+    revalidatePath('/partners');
+    const changed = (result.data as { changed?: unknown } | null)?.changed !== false;
+    return { ok: true, message: changed ? '名前と取引先コードを保存しました。前の値は履歴に残ります。' : '変更はありません（同じ名前とコードがすでに登録されています）。', changedId: recordIdOf(result.data) };
+  }
+  if (refreshesListOn(result.code)) revalidatePath('/partners');
+  return refusalState(result);
+}

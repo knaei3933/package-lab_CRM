@@ -107,6 +107,7 @@ export type PartnerHistoryRead = { kind: 'ok'; events: PartnerHistoryEvent[] } |
 export const PARTNER_HISTORY_LABELS: Readonly<Record<string, string>> = {
   PARTNER_ACCOUNT_CREATED: '顧客を登録',
   PARTNER_PROFILE_UPDATED: '住所・電話などを変更',
+  PARTNER_IDENTITY_UPDATED: '名前・取引先コードを変更',
   PARTNER_CONTACT_EMAIL_UPDATED: '連絡先メールを変更'
 };
 

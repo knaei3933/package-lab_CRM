@@ -1,7 +1,7 @@
 import { ActionForm } from './ActionForm';
 import { Bilingual } from './Bilingual';
 import { TextField } from './fields';
-import { createPartnerAccountAction, updatePartnerContactEmailAction, updatePartnerProfileAction } from '../app/partners/actions';
+import { createPartnerAccountAction, updatePartnerContactEmailAction, updatePartnerIdentityAction, updatePartnerProfileAction } from '../app/partners/actions';
 import { PARTNER_HISTORY_LABELS, PARTNER_ROLE_LABELS } from '../lib/partner-contacts';
 import type { PartnerAccountsRead, PartnerAccountView, PartnerHistoryEvent, PartnerHistoryRead } from '../lib/partner-contacts';
 
@@ -15,7 +15,7 @@ import type { PartnerAccountsRead, PartnerAccountView, PartnerHistoryEvent, Part
 
 export const PARTNERS_TITLE = '取引先の連絡先';
 export const PARTNERS_ONLY_NOTICE = 'この画面は代表者だけが使います。';
-const LEAD = '顧客とセブン化学の連絡先メールアドレスを登録します。承認メール（.eml）の差出人のドメインがこのアドレスのドメインと完全に一致するときだけ自動で承認に数えます。違うとき・差出人を読み取れないとき・メールでない証跡（本文だけのテキスト・PDF・画像）のときは、代表の確認に回します。';
+const LEAD = '顧客とセブン化学の連絡先メールアドレスを登録します。顧客の名前・取引先コードは後から直せます。承認メール（.eml）の差出人のドメインがこのアドレスのドメインと完全に一致するときだけ自動で承認に数えます。違うとき・差出人を読み取れないとき・メールでない証跡（本文だけのテキスト・PDF・画像）のときは、代表の確認に回します。';
 
 function Header() {
   return (
@@ -124,6 +124,19 @@ function PartnerPanel({ account }: { account: PartnerAccountView }) {
           <ProfileFields account={account} />
         </ActionForm>
       </div>
+      {account.role === 'end_customer' ? (
+        <div className="p2-maker-add">
+          <ActionForm action={updatePartnerIdentityAction} submitLabel="名前・コードを保存する" submitContext={account.name}
+            hint="前の名前とコードは監査履歴に残ります。発行ずみの書類・送信記録は書きかえません。"
+            hintKo="이전 이름과 코드는 감사 이력에 남습니다. 이미 발행된 서류·송신 기록은 바꾸지 않습니다.">
+            <input type="hidden" readOnly name="accountId" value={account.id} />
+            <TextField name="name" label="顧客の名前" required width={420} autoComplete="off"
+              defaultValue={account.name} hint="200 文字まで。同じ名前の顧客は登録できません。" />
+            <TextField name="externalCode" label="取引先コード（任意）" width={200} autoComplete="off" spellCheck={false}
+              defaultValue={account.externalCode ?? ''} hint="64 文字まで。空にすると消えます。" />
+          </ActionForm>
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -160,12 +173,13 @@ function NewCustomerPanel() {
 function historyDetail(event: PartnerHistoryEvent): string {
   const after = event.after ?? {};
   const parts: string[] = [];
-  for (const [key, label] of [['postalCode', '郵便番号'], ['address', '住所'], ['phone', '電話'], ['contactEmail', '連絡先メール']] as const) {
+  for (const [key, label] of [['postalCode', '郵便番号'], ['address', '住所'], ['phone', '電話'], ['contactEmail', '連絡先メール'], ['name', '名前'], ['externalCode', '取引先コード'], ['isActive', '使用状態']] as const) {
     if (!Object.hasOwn(after, key)) continue;
     const before = event.before && Object.hasOwn(event.before, key) ? event.before[key] : null;
     const next = after[key];
     if (event.action === 'PARTNER_ACCOUNT_CREATED') { if (typeof next === 'string' && next) parts.push(`${label}: ${next}`); continue; }
-    parts.push(`${label}: ${typeof before === 'string' && before ? before : '（なし）'} → ${typeof next === 'string' && next ? next : '（なし）'}`);
+    const shown = (value: unknown) => typeof value === 'string' && value ? value : key === 'isActive' ? (value === true ? '使用中' : '停止中') : '（なし）';
+    parts.push(`${label}: ${shown(before)} → ${shown(next)}`);
   }
   return parts.join(' ／ ');
 }

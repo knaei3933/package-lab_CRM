@@ -320,6 +320,76 @@ describe('permissions: only the representative creates, edits or reads the custo
   });
 });
 
+describe('rename and external code', () => {
+  it('renames a customer and changes/clears its code; the old values stay only in before_state and issued records are not rewritten', async () => {
+    const created = await createCustomer({ externalCode: `OLD-${tag()}` });
+    const oldName = created.name;
+    const oldCode = created.externalCode;
+    const newName = `合成P7改名${tag()}`;
+    const newCode = `NEW-${tag()}`;
+    const answer = await patch('admin', `/api/partner-accounts/${created.id}/identity`, { name: `  ${newName}  `, externalCode: ` ${newCode} ` });
+    expect(answer.status, answer.text).toBe(200);
+    expect(answer.body).toMatchObject({ id: created.id, name: newName, externalCode: newCode, role: 'end_customer', isActive: true, changed: true, changedFields: ['name', 'externalCode'] });
+    expect(await dbAccount(created.id)).toMatchObject({ name: newName, external_code: newCode });
+    const audit = (await auditRows(created.id)).filter((entry) => entry.action === 'PARTNER_IDENTITY_UPDATED');
+    expect(audit).toHaveLength(1);
+    expect(audit[0]).toMatchObject({ before_state: { name: oldName, externalCode: oldCode }, after_state: { name: newName, externalCode: newCode }, project_id: null, actor_user_id: ids.admin });
+
+    const cleared = await patch('admin', `/api/partner-accounts/${created.id}/identity`, { name: newName, externalCode: null });
+    expect(cleared.status).toBe(200);
+    expect(cleared.body).toMatchObject({ externalCode: null, changedFields: ['externalCode'] });
+    expect(await dbAccount(created.id)).toMatchObject({ external_code: null });
+    expect(await db.select({ id: accounts.id }).from(accounts).where(eq(accounts.name, oldName))).toHaveLength(0);
+  });
+
+  it('refuses invalid values with 422 and duplicate name/code with 409; a no-change save writes no audit row', async () => {
+    const created = await createCustomer({ externalCode: `SAME-${tag()}` });
+    const before = (await auditRows(created.id)).filter((entry) => entry.action === 'PARTNER_IDENTITY_UPDATED').length;
+    const same = await patch('admin', `/api/partner-accounts/${created.id}/identity`, { name: created.name, externalCode: created.externalCode });
+    expect(same.body).toMatchObject({ changed: false, changedFields: [] });
+    expect((await auditRows(created.id)).filter((entry) => entry.action === 'PARTNER_IDENTITY_UPDATED')).toHaveLength(before);
+
+    const sameName = await patch('admin', `/api/partner-accounts/${created.id}/identity`, { name: '合成P7顧客（案件あり）', externalCode: null });
+    expect(sameName.status).toBe(409);
+    expect(sameName.body).toMatchObject({ code: 'PARTNER_ACCOUNT_DUPLICATE', field: 'name' });
+    const sameCode = await patch('admin', `/api/partner-accounts/${created.id}/identity`, { name: `別名${tag()}`, externalCode: 'P7-CUST' });
+    expect(sameCode.status).toBe(409);
+    expect(sameCode.body).toMatchObject({ code: 'PARTNER_ACCOUNT_DUPLICATE', field: 'externalCode' });
+    for (const body of [{}, { name: '', externalCode: null }, { name: 'あ'.repeat(201), externalCode: null }, { name: 'x', externalCode: 0 }, { name: 'x', externalCode: 'c'.repeat(65) }]) {
+      const refused = await patch('admin', `/api/partner-accounts/${created.id}/identity`, body);
+      expect(refused.status, JSON.stringify(body)).toBe(422);
+      expect(refused.body.code).toBe('PARTNER_ACCOUNT_INVALID');
+    }
+    expect((await auditRows(created.id)).filter((entry) => entry.action === 'PARTNER_IDENTITY_UPDATED')).toHaveLength(before);
+  });
+
+  it('serializes concurrent renames with a row lock and preserves the applied order in audit before → after', async () => {
+    const created = await createCustomer();
+    const wanted = Array.from({ length: 6 }, (_, index) => ({ name: `合成P7連続改名${index}-${tag()}`, externalCode: `CHAIN-${index}-${tag()}` }));
+    const answers = await Promise.all(wanted.map((identity) => patch('admin', `/api/partner-accounts/${created.id}/identity`, identity)));
+    expect(answers.map((answer) => answer.status)).toEqual(Array(6).fill(200));
+    const final = await dbAccount(created.id);
+    expect(wanted.some((identity) => identity.name === final.name)).toBe(true);
+    const { rows } = await pool.query("select before_state->>'name' as before, after_state->>'name' as after from audit_events where entity_id = $1 and action = 'PARTNER_IDENTITY_UPDATED' order by occurred_at, id", [created.id]);
+    expect(rows).toHaveLength(6);
+    expect(rows[0].before).toBe(created.name);
+    for (let index = 1; index < rows.length; index += 1) expect(rows[index].before, `row ${index}`).toBe(rows[index - 1].after);
+    expect(wanted.some((identity) => identity.name === rows.at(-1).after)).toBe(true);
+  });
+
+  it('two simultaneous customers renamed to one duplicate target produce exactly one success and one 409', async () => {
+    const first = await createCustomer();
+    const second = await createCustomer();
+    const targetName = `合成P7競合同名${tag()}`;
+    const answers = await Promise.all([
+      patch('admin', `/api/partner-accounts/${first.id}/identity`, { name: targetName, externalCode: null }, `identity-race-a-${tag()}`),
+      patch('admin', `/api/partner-accounts/${second.id}/identity`, { name: targetName, externalCode: null }, `identity-race-b-${tag()}`)
+    ]);
+    expect(answers.map((answer) => answer.status).sort()).toEqual([200, 409]);
+    expect((await db.select({ id: accounts.id }).from(accounts).where(eq(accounts.name, targetName))).length).toBe(1);
+  });
+});
+
 describe('reading: GET /api/partner-accounts and /history (representative)', () => {
   it('the list carries postalCode / address / phone and the new customer appears; history lists created / profile / contact rows newest first with the actor', async () => {
     const created = await createCustomer(CANARY);
