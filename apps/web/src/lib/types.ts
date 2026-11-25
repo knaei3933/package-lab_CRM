@@ -14,6 +14,8 @@ export interface ActionState {
   link?: { href: string; label: string } | null | undefined;
   /** P0 R06: the id of the record this success wrote, so its row is highlighted after the refresh. */
   changedId?: string | null | undefined;
+  /** P7 users: a generated password, shown once next to the submit that created it. */
+  oneTimePassword?: string | null | undefined;
   /**
    * P0 review H1: the API answered this refusal itself (a 4xx it decided), so
    * the submit is over and the next one is a new request with a new

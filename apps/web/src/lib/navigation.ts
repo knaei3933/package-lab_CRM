@@ -53,6 +53,8 @@ export const MAKERS_PATH = '/makers';
 export const PARTNERS_PATH = '/partners';
 /** p7/proj: the representative registers a project (POST /api/projects). */
 export const PROJECT_CREATE_PATH = '/projects/new';
+/** P7 users: representative-only account lifecycle. */
+export const USERS_PATH = '/users';
 /** P2 P-2: the evidence metadata list of a project (GET …/evidence-metadata). */
 export const EVIDENCE_PATH = '/evidence';
 
@@ -102,7 +104,8 @@ export const NAV_GROUPS: readonly NavGroup[] = [
     items: [
       { href: PROJECT_CREATE_PATH, label: '案件の登録', ko: '안건 등록', roles: ['admin'] },
       { href: MAKERS_PATH, label: 'メーカーの宛先', ko: '제조사 수신처', roles: ['admin'] },
-      { href: PARTNERS_PATH, label: '取引先の連絡先', ko: '거래처 연락처', roles: ['admin'] }
+      { href: PARTNERS_PATH, label: '取引先の連絡先', ko: '거래처 연락처', roles: ['admin'] },
+      { href: USERS_PATH, label: '利用者の管理', ko: '사용자 관리', roles: ['admin'] }
     ]
   },
   {
@@ -221,6 +224,12 @@ export const SCREEN_GUIDES: Readonly<Record<string, ScreenGuide>> = {
     step: null,
     phase: '設定',
     doHere: '新しい案件のコードと名前を決め、顧客・セブン化学・メーカーを選んで登録します。登録すると案件の画面が開き、続けて担当者を割り当てます（代表者のみ）。',
+    next: null
+  },
+  [USERS_PATH]: {
+    step: null,
+    phase: '設定',
+    doHere: '利用者を追加し、停止・再開・パスワードの出しなおし・役割の変更をします。はじめのパスワードは一度だけ表示します（代表者のみ）。',
     next: null
   },
   [EVIDENCE_PATH]: {

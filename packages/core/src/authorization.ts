@@ -60,7 +60,9 @@ export type Operation =
   // P5 R5: the registered contact address of a customer / セブン化学 account (representative only).
   | 'partner_contact:manage'
   // P7: create a customer and edit its postal code / address / telephone (representative only).
-  | 'partner_account:manage';
+  | 'partner_account:manage'
+  // P7 users: add, suspend, resume, reset a password and change a non-admin role (representative only).
+  | 'user_account:manage';
 
 export interface AuthenticatedActor {
   id: string;
@@ -115,8 +117,18 @@ const P2_ADMIN_ONLY_OPERATIONS: readonly Operation[] = [
   // themselves (N4(b)), so setting it is the representative's decision.
   'partner_contact:manage',
   // P7: customer master (create, address, telephone) is company information — the representative's.
-  'partner_account:manage'
+  'partner_account:manage',
+  // P7 users: account lifecycle changes decide who can sign in and what a
+  // signed-in person may do, so they stay with the representative.
+  'user_account:manage'
 ];
+
+/**
+ * P7 users deliberately has no path that creates or changes an admin. A lost
+ * representative recovery is a separate, audited operational procedure, not a
+ * form an admin session can use by mistake.
+ */
+export const MANAGEABLE_USER_ROLES: readonly UserRole[] = ['staff', 'viewer', 'auditor'];
 
 /**
  * P2 policy P-2: what the auditor may read, on an assigned project only. The

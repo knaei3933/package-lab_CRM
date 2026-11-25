@@ -118,7 +118,8 @@ describe('sidebar menu by role (A)', () => {
     // reached from 発注の一覧 and the order screen, every record is made on the order screen.
     // P5 R5: 取引先の連絡先 (admin only) joins 設定 after メーカーの宛先.
     // p7/proj: 案件の登録 (admin only) heads 設定.
-    expect(navHrefsForRole('admin')).toEqual(['/home', '/dashboard', '/orders', '/evidence', '/projects/new', '/makers', '/partners', '/guide', '/status']);
+    // p7/users: 利用者の管理 (admin only) follows 取引先の連絡先.
+    expect(navHrefsForRole('admin')).toEqual(['/home', '/dashboard', '/orders', '/evidence', '/projects/new', '/makers', '/partners', '/users', '/guide', '/status']);
     expect(navHrefsForRole('staff')).toEqual(['/home', '/dashboard', '/orders', '/evidence', '/guide', '/status']);
     expect(navGroupsForRole('admin').map((group) => group.key)).toEqual(['home', 'lists', 'master', 'help']);
   });

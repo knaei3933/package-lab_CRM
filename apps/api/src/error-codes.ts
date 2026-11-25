@@ -329,6 +329,14 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
   PARTNER_ACCOUNT_DUPLICATE: '同じ名前の顧客、または同じ取引先コードがすでに登録されています。一覧で確認してください',
   // ---- P7 partner lifecycle: a customer with work still open cannot be stopped
   PARTNER_HAS_OPEN_PROJECTS: '終わっていない案件があるため、この顧客を使用停止にできません',
+  // ---- P7 users: representative-only account lifecycle
+  USER_NOT_FOUND: '利用者が見つかりません',
+  USER_LOGIN_NAME_EXISTS: 'このログイン名はすでに使われています。別のログイン名を入力してください',
+  USER_ONE_TIME_KEY_FORBIDDEN: 'はじめのパスワードは一度だけ表示します。画面からもう一度新しい操作として送ってください',
+  USER_ADMIN_TARGET_FORBIDDEN: '代表者の停止・役割変更はこの画面では行えません',
+  USER_SELF_DEACTIVATION_FORBIDDEN: '自分自身は停止できません',
+  USER_INACTIVE: '停止中の利用者は、再開してからパスワードを出しなおせます',
+  USER_ROLE_UNCHANGED: '選んだ役割は、いまの役割と同じです',
   // ---- P5 R1: a rejected approval evidence (representative queue, stuck)
   APPROVAL_EVIDENCE_REJECTED: '却下された承認証跡があります。別の承認書類で承認を記録し直してください',
   // ---- P5 round 3 (p5-int review2 H-R2-1): not a code a request is refused with — the reason a held evidence waits
