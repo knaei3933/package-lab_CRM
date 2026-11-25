@@ -51,6 +51,8 @@ const READERS: readonly NavRole[] = ['admin', 'staff', 'viewer', 'auditor'];
 export const MAKERS_PATH = '/makers';
 /** P5 R5: the registered contact address of the customers / セブン化学 (the sender check reads it). */
 export const PARTNERS_PATH = '/partners';
+/** p7/proj: the representative registers a project (POST /api/projects). */
+export const PROJECT_CREATE_PATH = '/projects/new';
 /** P2 P-2: the evidence metadata list of a project (GET …/evidence-metadata). */
 export const EVIDENCE_PATH = '/evidence';
 
@@ -98,6 +100,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
     step: null,
     title: '設定',
     items: [
+      { href: PROJECT_CREATE_PATH, label: '案件の登録', ko: '안건 등록', roles: ['admin'] },
       { href: MAKERS_PATH, label: 'メーカーの宛先', ko: '제조사 수신처', roles: ['admin'] },
       { href: PARTNERS_PATH, label: '取引先の連絡先', ko: '거래처 연락처', roles: ['admin'] }
     ]
@@ -212,6 +215,12 @@ export const SCREEN_GUIDES: Readonly<Record<string, ScreenGuide>> = {
     step: null,
     phase: '設定',
     doHere: '顧客とセブン化学の連絡先メールアドレスを登録します。承認メールの差出人のドメインをこれと照合し、違うメールは代表の確認に回ります（代表者のみ）。',
+    next: null
+  },
+  [PROJECT_CREATE_PATH]: {
+    step: null,
+    phase: '設定',
+    doHere: '新しい案件のコードと名前を決め、顧客・セブン化学・メーカーを選んで登録します。登録すると案件の画面が開き、続けて担当者を割り当てます（代表者のみ）。',
     next: null
   },
   [EVIDENCE_PATH]: {

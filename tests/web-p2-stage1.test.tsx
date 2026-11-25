@@ -317,11 +317,14 @@ describe('§8-1 viewer and auditor cannot register a project', () => {
     expect(noneMessage('admin').next).not.toContain(READ_ONLY_PROJECT_NOTE);
   });
 
-  it('the web has no project-create call (no POST /api/projects) to show to any role', () => {
+  it('the only project-create call of the web is the representative\'s 案件の登録 action (p7/proj), which refuses every other role before the API', () => {
     const dir = path.join(root, 'apps/web/src');
     const files = readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter((name) => /\.(ts|tsx)$/.test(name) && !name.includes('.omc'));
     const posts = files.filter((name) => /callApi[^(]*\(\s*['"`]\/api\/projects['"`]\s*,\s*\{[^}]*method:\s*['"]POST/.test(readFileSync(path.join(dir, name), 'utf8')));
-    expect(posts).toEqual([]);
+    expect(posts).toEqual(['app/projects/new/actions.ts']);
+    const action = readFileSync(path.join(dir, 'app/projects/new/actions.ts'), 'utf8');
+    expect(action.indexOf("user.role !== 'admin'")).toBeGreaterThan(-1);
+    expect(action.indexOf("user.role !== 'admin'")).toBeLessThan(action.indexOf("callApi('/api/projects'"));
     expect(permissions.canRoleOperate('viewer', 'project:create')).toBe(false);
   });
 });

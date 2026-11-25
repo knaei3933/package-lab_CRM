@@ -32,7 +32,7 @@ export function noneMessage(role: string): { text: string; next: string } {
   return role === 'admin'
     ? {
         text: 'この環境には、開ける案件がまだ1件もありません（作成前か、すべて削除済みです）。',
-        next: '案件の登録は管理者の手順（初期データ登録）で行います。登録したら、この画面を再読み込みしてください。'
+        next: '「案件の登録」から最初の案件を登録してください。登録すると、その案件の画面が開きます。'
       }
     : {
         text: 'あなたが担当する案件が、まだ割り当てられていません。',
@@ -69,6 +69,7 @@ export function ProjectChooser({
             </li>
           ))}
         </ul>
+        {role === 'admin' ? <p><a className="dash-next-link p7-open-create" href="/projects/new">新しい案件を登録する</a></p> : null}
       </section>
     );
   }
@@ -81,6 +82,7 @@ export function ProjectChooser({
       <p className="project-chooser-lead">{message.text}</p>
       <p className="project-chooser-next"><strong>次にやること:</strong> {message.next}</p>
       {selection.kind === 'none' && requester && requester.role !== 'admin' ? <AssignmentRequest requester={requester} /> : null}
+      {selection.kind === 'none' && role === 'admin' ? <p><a className="dash-next-link p7-open-create" href="/projects/new">案件を登録する</a></p> : null}
       <p><a className="dash-next-link" href="/dashboard">再読み込み</a></p>
       {message.detail ? <p className="project-chooser-detail">理由（システムの応答）: {message.detail}</p> : null}
     </section>

@@ -1,0 +1,24 @@
+/*
+ * p7/proj. Loaded last, unlayered, like p6-web.css. Existing tokens only (no new colours).
+ * /projects/new: every control and link a finger may press is 44px or more, at 390px too.
+ */
+.p7-proj input,
+.p7-proj select {
+  /* the shared field style sets min-height inline (40px on a mouse); only !important beats it */
+  min-height: 44px !important;
+  font-size: 16px !important;
+}
+.p7-proj .p7-proj-link,
+.p7-proj-created .p7-proj-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  margin-left: var(--space-2, 8px);
+}
+.p7-proj .form-row { align-items: flex-start; }
+.p7-proj-created { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2, 8px); }
+.p7-open-create {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+}
