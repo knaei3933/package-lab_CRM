@@ -54,6 +54,45 @@ export function isRecentProjectCreatedBy(
   return age >= 0 && age <= PROJECT_CREATED_NOTICE_WINDOW_MS;
 }
 
+/** The project id from a successful create answer (the audit lookup needs it before the code is decoded). */
+export function createdProjectIdOf(data: unknown): string | null {
+  if (typeof data !== 'object' || data === null) return null;
+  const id = (data as { id?: unknown }).id;
+  return typeof id === 'string' && id.length > 0 ? id : null;
+}
+
+type CreatedAuditEvent = {
+  id?: unknown;
+  action?: unknown;
+  entityType?: unknown;
+  entityId?: unknown;
+  actor?: { id?: unknown } | null;
+};
+
+/**
+ * The audit event is the creation capability: the URL alone is never trusted.
+ * The server matches its id, action, project, actor, creator and short age.
+ */
+export function isRecentCreatedEvent(
+  project: unknown,
+  events: unknown,
+  userId: string | undefined,
+  token: string | undefined,
+  now: Date = new Date()
+): boolean {
+  if (!isRecentProjectCreatedBy(project, userId, now) || typeof token !== 'string' || token.length === 0) return false;
+  if (typeof project !== 'object' || project === null || !Array.isArray(events)) return false;
+  const projectId = (project as { id?: unknown }).id;
+  return events.some((event) => {
+    const source = (typeof event === 'object' && event !== null ? event : {}) as CreatedAuditEvent;
+    return source.id === token
+      && source.action === 'PROJECT_CREATED'
+      && source.entityType === 'project'
+      && source.entityId === projectId
+      && source.actor?.id === userId;
+  });
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function text(formData: FormData, key: string): string {

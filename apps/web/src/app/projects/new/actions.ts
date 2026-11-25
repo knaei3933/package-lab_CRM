@@ -4,7 +4,7 @@ import { redirect } from 'next/navigation';
 import { revalidatePath } from 'next/cache';
 import { callApi, loadSessionUser } from '../../../lib/api';
 import { refusalState } from '../../../lib/action-result';
-import { PROJECT_CODE_DUPLICATE_MESSAGE, PROJECT_CREATE_ONLY_NOTICE, checkProjectInput, createdProjectCodeOf } from '../../../lib/project-create';
+import { PROJECT_CODE_DUPLICATE_MESSAGE, PROJECT_CREATE_ONLY_NOTICE, checkProjectInput, createdProjectCodeOf, createdProjectIdOf } from '../../../lib/project-create';
 import { idempotencyKeyOf } from '../../../lib/project-context';
 import { projectPath } from '../../../lib/project-route';
 import type { ActionState } from '../../../lib/types';
@@ -46,8 +46,14 @@ export async function createProjectAction(_prev: ActionState | null, formData: F
     }
     return refused;
   }
+  const projectId = createdProjectIdOf(result.data);
   const code = createdProjectCodeOf(result.data);
   revalidatePath('/', 'layout');
-  if (!code) return { ok: true, message: '案件を登録しました。ダッシュボードから開いてください。' };
-  redirect(`${projectPath(code)}?created=1`);
+  if (!projectId || !code) return { ok: true, message: '案件を登録しました。ダッシュボードから開いてください。' };
+  const audit = await callApi<{ events?: unknown }>(`/api/projects/${encodeURIComponent(projectId)}/audit-history?action=PROJECT_CREATED&entityId=${encodeURIComponent(projectId)}&order=desc&limit=1`);
+  const event = Array.isArray(audit.data?.events)
+    ? audit.data.events.find((item) => (item as { action?: unknown }).action === 'PROJECT_CREATED')
+    : null;
+  const createdEvent = typeof (event as { id?: unknown } | null)?.id === 'string' ? (event as { id: string }).id : null;
+  redirect(`${projectPath(code)}?created=1${createdEvent ? `&createdEvent=${encodeURIComponent(createdEvent)}` : ''}`);
 }

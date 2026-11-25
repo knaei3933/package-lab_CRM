@@ -184,7 +184,7 @@ describe('the registration (real API)', () => {
     const code = `P7-${tag()}`;
     const before = await projectCount();
     const result = await run(createProjectAction(null, form(input(code, { name: '  合成の新案件  ' }))));
-    expect(result.redirect).toBe(`/p/${code}?created=1`);
+    expect(result.redirect).toMatch(new RegExp(`^/p/${code}\\?created=1&createdEvent=[0-9a-f-]+$`));
     expect(await projectCount()).toBe(before + 1);
     const [row] = await db.select().from(projects).where(eq(projects.code, code));
     expect(row).toMatchObject({
@@ -354,7 +354,7 @@ describe('the registration (real API)', () => {
     const data = form(input(code));
     const first = await run(createProjectAction(null, data));
     const second = await run(createProjectAction(null, data));
-    expect(first.redirect).toBe(`/p/${code}?created=1`);
+    expect(first.redirect).toMatch(new RegExp(`^/p/${code}\\?created=1&createdEvent=[0-9a-f-]+$`));
     // the repeat is answered with the first result (idempotent replay) or as a duplicate — never a second row
     expect(second.redirect !== null || second.state?.code === 'DUPLICATE').toBe(true);
     expect((await db.select().from(projects).where(eq(projects.code, code)))).toHaveLength(1);
@@ -364,21 +364,23 @@ describe('the registration (real API)', () => {
     signIn('admin');
     const code = `P7案件-${tag()}`;
     const result = await run(createProjectAction(null, form(input(code))));
-    expect(result.redirect).toBe(`/p/${encodeURIComponent(code)}?created=1`);
+    expect(result.redirect).toMatch(new RegExp(`^/p/${encodeURIComponent(code)}\\?created=1&createdEvent=[0-9a-f-]+$`));
   });
 });
 
 describe('the new project\'s overview (real API)', () => {
   /** The fragment the page returns: its first child is the notice (or null), the second the overview. */
-  async function overviewOf(code: string, created: string | undefined) {
-    const element = await ProjectPage({ params: Promise.resolve({ project: code }), searchParams: Promise.resolve(created === undefined ? {} : { created }) }) as any;
+  async function overviewOf(code: string, created: string | undefined, createdEvent?: string) {
+    const search = created === undefined ? {} : { created, ...(createdEvent ? { createdEvent } : {}) };
+    const element = await ProjectPage({ params: Promise.resolve({ project: code }), searchParams: Promise.resolve(search) }) as any;
     return element.props.children as any[];
   }
   it('admin right after the registration (?created=1): the next-step notice comes before the overview; without the flag, none', async () => {
     signIn('admin');
     const code = `P7-${tag()}`;
-    expect((await run(createProjectAction(null, form(input(code))))).redirect).toBe(`/p/${code}?created=1`);
-    const [notice, screen] = await overviewOf(code, '1');
+    const redirect = (await run(createProjectAction(null, form(input(code))))).redirect;
+    expect(redirect).toMatch(new RegExp(`^/p/${code}\\?created=1&createdEvent=[0-9a-f-]+$`));
+    const [notice, screen] = await overviewOf(code, '1', new URL(redirect!, 'http://x').searchParams.get('createdEvent') ?? undefined);
     expect(notice.type).toBe(ProjectCreatedNotice);
     expect(notice.props.code).toBe(code);
     expect(screen).toBeTruthy();
