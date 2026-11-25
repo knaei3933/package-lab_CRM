@@ -5,7 +5,7 @@ import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
-import { expectedProjectMiddleware } from './project-context.js';
+import { expectedProjectMiddleware, ProjectArchivedError, withProjectWriteGuard } from './project-context.js';
 import { orderFactsViewForRole, parseCalendarDate, registerP2Routes } from './p2-routes.js';
 import { registerP4Routes } from './p4-routes.js';
 import { registerP5Routes } from './p5-routes.js';
@@ -209,8 +209,6 @@ export interface AppOptions {
   healthDbTimeoutMs?: number;
   /** P2 R05: the idempotency store (the idempotency_keys table by default). */
   idempotencyStore?: IdempotencyBackend;
-  /** Production pool used only by the archived-project write guard's raw FOR SHARE transaction. */
-  dbPool?: { connect(): Promise<{ query(settings: { text: string; values?: unknown[] }): Promise<{ rows: Array<Record<string, unknown>> }>; release(): void }> };
 }
 
 interface AuthContext {
@@ -871,7 +869,7 @@ export function liveApprovedPaperOf(filmSupplyOrderIds: string[]) {
 }
 
 export function createApp({
-  db,
+  db: sourceDb,
   secureCookies = false,
   allowedOrigins = [],
   trustedProxyCidrs = ['127.0.0.1/32', '::1/128'],
@@ -879,9 +877,12 @@ export function createApp({
   port = 3081,
   loginTimeoutMs = 15_000,
   healthDbTimeoutMs = 2_000,
-  idempotencyStore = new DbIdempotencyStore(db),
-  dbPool
+  idempotencyStore
 }: AppOptions) {
+  // Every route transaction rechecks the target project under one advisory
+  // lock; this wrapper is the production write guard and needs no extra pool.
+  const db = withProjectWriteGuard(sourceDb) as AppDatabase;
+  const idempotencyBackend = idempotencyStore ?? new DbIdempotencyStore(db);
   const app = new Hono<AuthContext>();
 
   // P0 R09: the outermost layer guarantees every refusal (status >= 400) is a
@@ -993,11 +994,11 @@ export function createApp({
     // P4 N8: the scope is (user, role) — an answer given under another role
     // (for example the representative's, with amounts) is never replayed.
     const scopedKey = roleScopedIdempotencyKey(String(sessionUser.role), key);
-    let lookup = await idempotencyStore.begin(sessionUser.id, scopedKey, fingerprint);
+    let lookup = await idempotencyBackend.begin(sessionUser.id, scopedKey, fingerprint);
     for (let waits = 0; lookup.kind === 'wait' && waits < 3; waits += 1) {
       const first = await lookup.pending;
       if (first) return replay(first);
-      lookup = await idempotencyStore.begin(sessionUser.id, scopedKey, fingerprint);
+      lookup = await idempotencyBackend.begin(sessionUser.id, scopedKey, fingerprint);
     }
     if (lookup.kind === 'mismatch') {
       return context.json({
@@ -1049,6 +1050,9 @@ export function createApp({
   // Any row-lock deadlock is a retryable concurrency conflict, not a server
   // fault. PostgreSQL rolls the transaction back before this handler runs.
   app.onError(async (error, context) => {
+    if (error instanceof ProjectArchivedError) {
+      return context.json({ error: ERROR_MESSAGES_JA.PROJECT_ARCHIVED!, code: 'PROJECT_ARCHIVED' }, 409);
+    }
     if (isPostgresDeadlockError(error)) {
       return context.json({
         error: '発注状態の処理でロック競合が発生しました',
@@ -1104,7 +1108,7 @@ export function createApp({
       const user = await getSessionUser(request, db);
       return user !== null && canPerform(toActor(user), 'project:read', 'F1', projectId).allowed;
     }
-  }, dbPool));
+  }));
   app.get('/api/health', async (context) => {
     if (healthProbe && Date.now() - healthProbe.at < 5_000) {
       return context.json({ status: 'ok', app: 'api', port, db: healthProbe.state });
@@ -1447,16 +1451,21 @@ export function createApp({
     if (!isProjectRouteCode(code)) {
       return context.json({ error: '経路パラメータ（projectCode）が正しくありません', code: 'INVALID_PATH_PARAMETER' }, 400);
     }
-    const [project] = await db.select({ id: projects.id, code: projects.code, name: projects.name, status: projects.status })
-      .from(projects).where(eq(projects.code, code)).limit(1);
-    if (!project || !project.id) return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
-    const decision = canPerform(toActor(user), 'project:read', 'F1', project.id);
+    // Resolve first, then repeat the by-id permission order: an absent code and a
+    // code the caller cannot open both answer 403 for non-admin. Deleted rows are
+    // visible only to a caller whose project:read would otherwise succeed, and
+    // they then take the same 404 branch as GET /:projectId.
+    const [project] = await db.select({
+      id: projects.id, code: projects.code, name: projects.name, status: projects.status, deletedAt: projects.deletedAt
+    }).from(projects).where(eq(projects.code, code)).limit(1);
+    const projectId = project?.id ?? uuidv7();
+    const decision = canPerform(toActor(user), 'project:read', 'F1', projectId);
     if (!decision.allowed) return context.json({ error: '権限がありません', code: 'FORBIDDEN' }, 403);
-    const [current] = await db.select({ id: projects.id, code: projects.code, name: projects.name, status: projects.status })
-      .from(projects).where(eq(projects.id, project.id)).limit(1);
-    if (!current || current.status === undefined) return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
+    if (!project || project.deletedAt) return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
     context.header('Cache-Control', 'private, no-store');
-    return context.json(current);
+    return context.json({
+      id: project.id, code: project.code, name: project.name, status: project.status
+    });
   });
 
   app.get('/api/projects/:projectId', async (context) => {
@@ -1559,6 +1568,24 @@ export function createApp({
       if (!current || current.deletedAt) return null;
       const archived = current.status === 'ARCHIVED';
       if (archived === !wanted) return { changed: false as const, project: current };
+      if (wanted) {
+        // Resume has the same account-lifecycle rule as creation. Lock in the same
+        // ID order, so a concurrent customer stop either wins first (resume is
+        // refused) or loses (it then refuses because the project is not archived).
+        const accountIds = [current.endCustomerAccountId, current.sevenAccountId, current.makerAccountId].sort();
+        const accountRows = await tx.select()
+          .from(accounts)
+          .where(inArray(accounts.id, accountIds))
+          .orderBy(asc(accounts.id))
+          .for('update');
+        const roleById = new Map(accountRows.map((row) => [row.id, row.role] as const));
+        const activeAccounts = accountRows.length === 3
+          && accountRows.every((row) => row.isActive && !row.deletedAt)
+          && roleById.get(current.endCustomerAccountId) === 'end_customer'
+          && roleById.get(current.sevenAccountId) === 'seven'
+          && roleById.get(current.makerAccountId) === 'maker';
+        if (!activeAccounts) return { refusal: 'PROJECT_ACCOUNT_INVALID' as const, project: current };
+      }
       // The current application creates only DRAFT work; there is no previous-active
       // column, so resume intentionally returns to the same non-archived state.
       const status = (wanted ? 'DRAFT' : 'ARCHIVED') as 'DRAFT' | 'ARCHIVED';
@@ -1579,6 +1606,7 @@ export function createApp({
       return { changed: true as const, project: { ...current, status, updatedAt } };
     });
     if (!outcome) return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
+    if ('refusal' in outcome) return context.json({ error: ERROR_MESSAGES_JA[outcome.refusal]!, code: outcome.refusal }, 422);
     context.header('Cache-Control', 'private, no-store');
     return context.json({
       id: outcome.project.id, code: outcome.project.code, name: outcome.project.name,

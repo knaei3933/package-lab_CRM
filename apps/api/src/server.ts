@@ -21,7 +21,6 @@ if (!schema.ok) {
 }
 const app = createApp({
   db,
-  dbPool: pool,
   secureCookies: env.isProduction,
   allowedOrigins: env.allowedOrigins,
   trustedProxyCidrs: env.trustedProxyCidrs,

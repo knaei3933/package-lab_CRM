@@ -2,6 +2,7 @@ import Link from 'next/link';
 import { NewOrderForm } from '../components/NewOrderForm';
 import { startFilmOrderAction } from '../app/step-actions';
 import { loadSessionUser } from '../lib/api';
+import { ProjectArchivedBanner } from '../components/ProjectLifecycle';
 import { PAYMENT_TERMS_LABELS } from '../lib/maker-po-data';
 import { canRoleOperate } from '../lib/permissions';
 import { loadWorkspace, sevenPurchaseOrderChoiceLabel } from '../lib/project-data';
@@ -14,6 +15,7 @@ export async function NewOrderScreen({ projectId, projectCode }: ProjectScreenPr
   const [user, workspace] = await Promise.all([loadSessionUser(), loadWorkspace(projectId)]);
   if (!user) return null;
   const canCreate = canRoleOperate(user.role, 'film_order:create');
+  const archived = workspace.project?.status === 'ARCHIVED';
   // A registered PO can take a new order; one not yet checked is checked here first
   // (also the way back after a submit stopped at 照合 — the PO is not created twice).
   const existing = workspace.sevenPurchaseOrders
@@ -35,8 +37,9 @@ export async function NewOrderScreen({ projectId, projectCode }: ProjectScreenPr
       </nav>
       <h1 id="new-order-title" className="p1-title">新しいフィルム発注</h1>
       <p className="p1-lead">セブン化学発注書の受付から発注内容まで、この1画面で記録します。記録すると発注の画面が開きます。</p>
+      {archived ? <ProjectArchivedBanner /> : null}
       {workspace.error ? <p className="p1-banner p1-banner--error" role="alert">{workspace.error}</p> : null}
-      {canCreate ? (
+      {canCreate && !archived ? (
         <NewOrderForm
           action={startFilmOrderAction}
           projectCode={projectCode}

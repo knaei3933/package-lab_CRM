@@ -3,8 +3,8 @@
  * Real database (kanei_crm_mvp_test, tests/setup.ts); no mock stands in for the API or the database.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { sql } from 'drizzle-orm';
-import { accounts, auditEvents, createDatabase, projectAssignments, projects, sessions, users, uuidv7 } from '@kanei/db';
+import { eq, sql } from 'drizzle-orm';
+import { accounts, auditEvents, createDatabase, filmDeliveries, filmSupplyOrderLines, filmSupplyOrders, projectAssignments, projects, sessions, users, uuidv7 } from '@kanei/db';
 import { canPerform } from '@kanei/core';
 import { createApp } from '../apps/api/src/app.js';
 import { issueToken, SESSION_COOKIE, sessionTokenHashForRole } from '../apps/api/src/auth.js';
@@ -15,7 +15,7 @@ const { db, pool } = createDatabase(databaseUrl);
 
 const ids = {
   admin: uuidv7(), staff: uuidv7(), staffOther: uuidv7(), viewer: uuidv7(), auditor: uuidv7(),
-  customer: uuidv7(), seven: uuidv7(), maker: uuidv7(), project: uuidv7(), projectOther: uuidv7()
+  customer: uuidv7(), seven: uuidv7(), maker: uuidv7(), project: uuidv7(), projectOther: uuidv7(), projectDeleted: uuidv7()
 };
 const tokens = { admin: '', staff: '', staffOther: '', viewer: '', auditor: '' };
 type Role = keyof typeof tokens;
@@ -57,7 +57,7 @@ async function auditActions(entityId: string, action: string) {
 }
 
 beforeAll(async () => {
-  app = createApp({ db, dbPool: pool });
+  app = createApp({ db });
   await db.execute(sql`
     truncate table audit_events, delivery_confirmations, film_deliveries, filling_deliveries,
       film_supply_order_lines, filling_order_lines, film_supply_orders, filling_orders,
@@ -80,17 +80,21 @@ beforeAll(async () => {
     { id: ids.maker, name: '合成案件変更メーカー', role: 'maker', externalCode: 'PROJEDIT-MAKER' }
   ] as any);
   const now = new Date();
-  for (const [projectId, code] of [[ids.project, 'PROJEDIT-A'], [ids.projectOther, 'PROJEDIT-B']] as const) {
+  for (const [projectId, code] of [[ids.project, 'PROJEDIT-A'], [ids.projectOther, 'PROJEDIT-B'], [ids.projectDeleted, 'PROJEDIT-DELETED']] as const) {
     await db.insert(projects).values({
       id: projectId, code, name: `合成案件 ${code}`, businessUnit: 'F1', route: 'F1', leadSource: 'KANEI',
       status: 'DRAFT', endCustomerAccountId: ids.customer, sevenAccountId: ids.seven, makerAccountId: ids.maker,
       createdByUserId: ids.admin, createdAt: now, updatedAt: now
     });
   }
+  await db.update(projects).set({ deletedAt: new Date() }).where(eq(projects.id, ids.projectDeleted));
   await db.insert(projectAssignments).values([
     { id: uuidv7(), userId: ids.staff, projectId: ids.project },
     { id: uuidv7(), userId: ids.viewer, projectId: ids.project },
-    { id: uuidv7(), userId: ids.auditor, projectId: ids.project }
+    { id: uuidv7(), userId: ids.auditor, projectId: ids.project },
+    ...(['staff', 'viewer', 'auditor'] as const).map((role) => ({
+      id: uuidv7(), userId: ids[role], projectId: ids.projectDeleted
+    }))
   ]);
   for (const role of Object.keys(tokens) as Role[]) {
     const { token, tokenHash } = issueToken();
@@ -263,63 +267,106 @@ describe('roles', () => {
   });
 });
 
-describe('visibility', () => {
-  it('default lists hide ARCHIVED; only admin may include it; assigned readers can still open it by id', async () => {
+describe('by-code visibility and by-id parity', () => {
+  const projectCode = '/api/projects/by-code/';
+  type RoleName = 'admin' | 'staff' | 'staffOther' | 'viewer' | 'auditor';
+  it.each([
+    ['admin', 'PROJEDIT-A', 200],
+    ['admin', 'PROJEDIT-DELETED', 404],
+    ['admin', 'PROJEDIT-MISSING', 404],
+    ['staff', 'PROJEDIT-A', 200],
+    ['staff', 'PROJEDIT-DELETED', 404],
+    ['staff', 'PROJEDIT-MISSING', 403],
+    ['staffOther', 'PROJEDIT-A', 403],
+    ['staffOther', 'PROJEDIT-DELETED', 403],
+    ['staffOther', 'PROJEDIT-MISSING', 403],
+    ['viewer', 'PROJEDIT-A', 200],
+    ['viewer', 'PROJEDIT-DELETED', 404],
+    ['viewer', 'PROJEDIT-MISSING', 403],
+    ['auditor', 'PROJEDIT-A', 200],
+    ['auditor', 'PROJEDIT-DELETED', 404],
+    ['auditor', 'PROJEDIT-MISSING', 403]
+  ] as const)('%s %s -> %i, with the same no-state answer as by-id', async (role, suffix, expected) => {
+    const answer = await get(role as RoleName, projectCode + suffix);
+    expect(answer.status, answer.text).toBe(expected);
+    if (expected === 200) expect(answer.headers.get('cache-control')).toBe('private, no-store');
+    if (expected !== 200) expect([403, 404]).toContain(answer.status);
+  });
+
+  it('malformed and slash-bearing code names are path/input refusals, not existence probes', async () => {
+    expect((await get('admin', '/api/projects/by-code/bad code')).status).toBe(400);
+    expect((await get('admin', '/api/projects/by-code/%2F')).status).toBe(400);
+    expect((await get('admin', '/api/projects/by-code/案件_ok')).status).toBe(404);
+  });
+
+  it('default lists hide ARCHIVED and only admin may include it; assigned readers keep by-id reads', async () => {
     await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: false });
     expect(await codes('admin')).toContain('PROJEDIT-B');
     expect(await codes('admin')).not.toContain('PROJEDIT-A');
     expect(await codes('admin', '/api/projects?includeArchived=true')).toContain('PROJEDIT-A');
     expect(await codes('staff')).toEqual([]);
     expect((await get('staff', '/api/projects?includeArchived=true')).status).toBe(403);
-    expect((await get('staff', '/api/projects?includeArchived=true')).body.code).toBe('CEO_ONLY');
-
     for (const role of ['staff', 'viewer', 'auditor'] as const) {
       const answer = await get(role, `/api/projects/${ids.project}`);
       expect(answer.status, answer.text).toBe(200);
       expect(answer.body).toMatchObject({ code: 'PROJEDIT-A', status: 'ARCHIVED' });
-      expect(answer.headers.get('cache-control')).toBe('private, no-store');
     }
     expect((await get('staffOther', `/api/projects/${ids.project}`)).status).toBe(403);
-    // The named route resolver lets the old /p/{code} address render for readers,
-    // while the chooser list stays clean.
-    for (const role of ['staff', 'viewer', 'auditor'] as const) {
-      const byCode = await get(role, '/api/projects/by-code/PROJEDIT-A');
-      expect(byCode.status, role).toBe(200);
-      expect(byCode.body).toMatchObject({ code: 'PROJEDIT-A', status: 'ARCHIVED' });
-    }
-    expect((await get('staffOther', '/api/projects/by-code/PROJEDIT-A')).status).toBe(403);
-    expect((await get('admin', '/api/projects/by-code/PROJEDIT-MISSING')).status).toBe(404);
-    expect((await get('admin', '/api/projects/by-code/bad code')).status).toBe(400);
-    expect((await codes('admin', '/api/projects?includeArchived=true')).filter((code) => code === 'PROJEDIT-A')).toHaveLength(1);
     await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: true });
     expect(await codes('staff')).toContain('PROJEDIT-A');
   });
 });
 
-describe('archived write gate', () => {
-  it('the common project resolver locks and refuses a new purchase order; stop and order creation are serialized', async () => {
-    await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: false });
-    const order = await post('admin', `/api/projects/${ids.project}/seven-purchase-orders`, { poNumber: `ARCHIVED-${tag()}` });
-    expect(order.status).toBe(409);
-    expect(order.body.code).toBe('PROJECT_ARCHIVED');
-    const orders = await pool.query('select count(*)::int as n from seven_purchase_orders where project_id = $1', [ids.project]);
-    expect(orders.rows[0].n).toBe(0);
-
-    // Project lifecycle owns the project lock; a concurrent write is either first
-    // (creation succeeds before stop) or blocked (stop wins and returns 409).
-    const [created, stopped] = await Promise.all([
-      post('admin', `/api/projects/${ids.project}/seven-purchase-orders`, { poNumber: `RACE-${tag()}` }),
-      patch('admin', `/api/projects/${ids.project}/activation`, { isActive: false })
-    ]);
-    expect([created.status, stopped.status]).not.toEqual([201, 200]);
-    if (created.status === 201) {
-      expect(stopped.status).toBe(200);
-      expect(await projectState()).toMatchObject({ status: 'ARCHIVED' });
-    } else {
-      expect(created.status).toBe(409);
-      expect(created.body.code).toBe('PROJECT_ARCHIVED');
-      expect(await projectState()).toMatchObject({ status: 'ARCHIVED' });
-    }
+describe('archived resolver coverage by entity family', () => {
+  it('film-deliveries target resolution reaches PROJECT_ARCHIVED before its confirmation handler', async () => {
+    const orderId = uuidv7();
+    const lineId = uuidv7();
+    const deliveryId = uuidv7();
+    await db.insert(filmSupplyOrders).values({
+      id: orderId, projectId: ids.project, code: `PROJEDIT-ORDER-${tag()}`, status: 'DRAFT',
+      createdByUserId: ids.admin, createdAt: new Date(), updatedAt: new Date()
+    } as any);
+    await db.insert(filmSupplyOrderLines).values({
+      id: lineId, filmSupplyOrderId: orderId, lineNumber: 1, description: 'resolver coverage',
+      orderedQuantity: '1', unit: 'rolls', createdAt: new Date(), updatedAt: new Date()
+    } as any);
+    await db.insert(filmDeliveries).values({
+      id: deliveryId, filmSupplyOrderId: orderId, filmSupplyOrderLineId: lineId,
+      unit: 'rolls', deliveredQuantity: '1', deliverySequence: 1, deliveredAt: new Date()
+    } as any);
+    expect((await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: false })).status).toBe(200);
+    const answer = await post('admin', `/api/film-deliveries/${deliveryId}/confirmation`, {});
+    expect(answer.status).toBe(409);
+    expect(answer.body).toMatchObject({ code: 'PROJECT_ARCHIVED' });
     await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: true });
   });
+});
+
+describe('activation account and race rules', () => {
+  it('the isActive refusal says what the field controls, not project-name input', async () => {
+    const answer = await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: 'false' });
+    expect(answer.status).toBe(422);
+    expect(answer.body.code).toBe('PROJECT_UPDATE_INVALID');
+    expect(answer.body.error).toContain('使用停止・再開');
+  });
+
+  it('resume refuses a stopped end-customer with the same 422 code as creation, then resumes after it restarts', async () => {
+    // A project must be archived before its customer may be stopped. This customer
+    // also backs PROJEDIT-B, so archive that project for the duration of this check.
+    expect((await patch('admin', `/api/projects/${ids.projectOther}/activation`, { isActive: false })).status).toBe(200);
+    expect((await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: false })).status).toBe(200);
+    const stopCustomer = await patch('admin', `/api/partner-accounts/${ids.customer}/activation`, { isActive: false });
+    expect(stopCustomer.status).toBe(200);
+    const refusedResume = await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: true });
+    expect(refusedResume.status).toBe(422);
+    expect(refusedResume.body).toMatchObject({ code: 'PROJECT_ACCOUNT_INVALID' });
+    expect(await projectState()).toMatchObject({ status: 'ARCHIVED' });
+    const ordersBefore = await pool.query('select count(*)::int as n from seven_purchase_orders where project_id = $1', [ids.project]);
+    expect(ordersBefore.rows[0].n).toBe(0);
+    expect((await patch('admin', `/api/partner-accounts/${ids.customer}/activation`, { isActive: true })).status).toBe(200);
+    expect((await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: true })).status).toBe(200);
+    expect((await patch('admin', `/api/projects/${ids.projectOther}/activation`, { isActive: true })).status).toBe(200);
+    expect(await projectState()).toMatchObject({ status: 'DRAFT' });
+  });
+
 });

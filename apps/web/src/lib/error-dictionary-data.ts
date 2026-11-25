@@ -1048,8 +1048,8 @@ export const ERROR_DICTIONARY: Readonly<Record<string, ErrorDictionaryEntry>> = 
     ko: '안건을 찾을 수 없습니다. 화면 위 「案件」에서 다시 선택하세요.'
   },
   PROJECT_UPDATE_INVALID: {
-    ja: '案件名を入力してください。',
-    ko: '안건 이름을 입력하세요.'
+    ja: '案件名か、使用停止・再開の指定が正しくありません。入力し直してください。',
+    ko: '안건 이름이나 사용 정지·재개 지정이 올바르지 않습니다. 다시 입력하세요.'
   },
   RECEIPT_ASSUMPTION_ACKNOWLEDGMENT_REQUIRED: {
     ja: '証跡なしで受領を確認する操作です。「証跡がないことを了解した」にチェックしてから記録してください。',

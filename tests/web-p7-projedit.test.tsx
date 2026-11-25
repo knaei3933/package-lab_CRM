@@ -162,6 +162,23 @@ describe('project master server actions (real API)', () => {
   });
 });
 
+describe('project lifecycle display authority', () => {
+  it('exposes the lifecycle panel only to admin, independent of rendered data', async () => {
+    const { canSeeProjectLifecycle } = await import('../apps/web/src/components/ProjectLifecycle.js');
+    expect(canSeeProjectLifecycle('admin')).toBe(true);
+    expect(canSeeProjectLifecycle('staff')).toBe(false);
+    expect(canSeeProjectLifecycle('viewer')).toBe(false);
+    expect(canSeeProjectLifecycle('auditor')).toBe(false);
+    expect(canSeeProjectLifecycle(null)).toBe(false);
+  });
+
+  it('isActive input wording names stop/resume rather than the project name', async () => {
+    const { ERROR_DICTIONARY } = await import('../apps/web/src/lib/error-dictionary-data.js');
+    expect(ERROR_DICTIONARY.PROJECT_UPDATE_INVALID?.ja).toContain('使用停止・再開');
+    expect(ERROR_DICTIONARY.PROJECT_UPDATE_INVALID?.ko).toContain('사용 정지');
+  });
+});
+
 describe('project lifecycle markup and chooser', () => {
   const summary = { id: ids.project, code: 'PE-WEB', name: `${CANARY}案件`, status: 'ARCHIVED' };
   it('admin overview panel shows both forms while active; archived state says stopped and offers restart', async () => {

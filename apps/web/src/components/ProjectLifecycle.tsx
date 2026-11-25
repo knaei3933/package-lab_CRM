@@ -3,6 +3,11 @@ import { Bilingual } from './Bilingual';
 import { TextField } from './fields';
 import { renameProjectAction, updateProjectActivationAction } from '../app/project-actions';
 
+/** One decision point for the lifecycle panel; the API repeats the authority. */
+export function canSeeProjectLifecycle(role: string | null | undefined): boolean {
+  return role === 'admin';
+}
+
 /**
  * p7/projedit: representative-only project master controls, using the same
  * form shell and stop-dialog pattern as /partners. The API repeats every rule;

@@ -5,7 +5,7 @@ import { Heading } from '@astryxdesign/core/Heading';
 import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
 import { AstryxIsland } from '../components/AstryxIsland';
-import { ProjectArchivedBanner, ProjectLifecyclePanel } from '../components/ProjectLifecycle';
+import { ProjectArchivedBanner, ProjectLifecyclePanel, canSeeProjectLifecycle } from '../components/ProjectLifecycle';
 import { ProjectAssignmentsPanel } from '../components/ProjectAssignmentsPanel';
 import { ProjectUnavailable } from '../components/ProjectUnavailable';
 import { RepresentativeQueuePanel } from '../components/RepresentativeQueue';
@@ -61,10 +61,11 @@ export async function ProjectOverviewScreen({ projectId, projectCode, projectSta
   if (workspace.projectRefused) return <ProjectUnavailable title="案件" reason={workspace.error} returnTo="/dashboard" />;
 
   // p6/rc (a): the viewer reads codes and stages (H10) but is refused the order screen — no link points there.
-  const orderLinks = !orderScreenRefused(user.role);
   const view = buildDashboard({ role: user.role, workspace, boards, activity: data.activity, now: new Date(), projectCode });
   const projectName = workspace.project ? `${workspace.project.code}（${workspace.project.name}）` : null;
   const archived = projectStatus === 'ARCHIVED';
+  const orderLinks = !orderScreenRefused(user.role) && !archived;
+  const lifecycleVisible = canSeeProjectLifecycle(user.role);
 
   return (
     <AstryxIsland>
@@ -75,7 +76,7 @@ export async function ProjectOverviewScreen({ projectId, projectCode, projectSta
           {workspace.error ? <Banner status="error" title={workspace.error} /> : null}
         </VStack>
 
-        {user.role === 'admin' && projectStatus ? (
+        {lifecycleVisible && projectStatus ? (
           <ProjectLifecyclePanel projectId={projectId} code={projectCode} name={workspace.project?.name ?? projectCode} status={projectStatus} orderCount={workspace.filmOrders.length} />
         ) : null}
 
@@ -89,7 +90,7 @@ export async function ProjectOverviewScreen({ projectId, projectCode, projectSta
           {role !== 'viewer' || isAuditorRole(user.role) ? (
             <p className="p1-order-links"><Link className="p4w3-target" href={projectPath(projectCode, 'evidence')}>証跡の一覧</Link></p>
           ) : null}
-          <ProjectOrderList workspace={workspace} projectCode={projectCode} loadFailed={Boolean(workspace.error)} role={user.role} />
+          <ProjectOrderList workspace={workspace} projectCode={projectCode} loadFailed={Boolean(workspace.error)} role={user.role} allowLinks={!archived} />
         </section>
 
         <DashboardFlow view={view} projectCode={projectCode} orderLinks={orderLinks} />
@@ -146,9 +147,9 @@ export async function ProjectOverviewScreen({ projectId, projectCode, projectSta
           </VStack>
         </Card>
 
-        {assignments ? <ProjectAssignmentsPanel view={assignments.view} directory={assignments.directory} notice={assignments.notice} /> : null}
+        {!archived && assignments ? <ProjectAssignmentsPanel view={assignments.view} directory={assignments.directory} notice={assignments.notice} /> : null}
 
-        {queue ? (
+        {!archived && queue ? (
           <Card>
             <VStack gap={3}>
               <Heading level={2}>代表者の対応待ち（ほかの案件）</Heading>

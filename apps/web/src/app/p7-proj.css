@@ -51,3 +51,11 @@
   .project-choice-list { grid-template-columns: minmax(0, 1fr); }
   .p7-proj .form-row { display: grid; grid-template-columns: minmax(0, 1fr); }
 }
+
+.p7-proj .dash-next-link,
+.project-choice-list .dash-next-link {
+  min-height: 44px;
+}
+.p7-proj .p1-orders .p1-button {
+  min-height: 44px;
+}

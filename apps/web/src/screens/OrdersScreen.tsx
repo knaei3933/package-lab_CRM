@@ -14,6 +14,7 @@ import { EmptyNote } from '../components/EmptyNote';
 import { OrderCreateForm } from '../components/OrderCreateForm';
 import { RepresentativeQueuePanel } from '../components/RepresentativeQueue';
 import { failedRepresentativeQueue, loadRepresentativeQueue } from '../lib/representative-queue';
+import { ProjectArchivedBanner } from '../components/ProjectLifecycle';
 import { ProjectProgress } from '../components/ProjectProgress';
 import { ProjectUnavailable } from '../components/ProjectUnavailable';
 import type { ProjectScreenProps } from './screen-props';
@@ -68,7 +69,8 @@ export async function OrdersScreen({ projectId, projectCode }: ProjectScreenProp
   const stateLabel = labelLookup(workspace.labels, 'filmSupplyOrderStates');
   const readinessLabel = labelLookup(workspace.labels, 'commissionReadinessStates');
   // UI batch B (④): the 操作 column only when the role has a form to show in it.
-  const showOrderOperations = canRoleOperate(role, 'film_order:transition');
+  const archived = workspace.project?.status === 'ARCHIVED';
+  const showOrderOperations = !archived && canRoleOperate(role, 'film_order:transition');
   const poLabelById = new Map(workspace.sevenPurchaseOrders.map((po) => [po.id, po.poNumber]));
   const poChoices = workspace.sevenPurchaseOrders.map((po) => ({
     value: po.id,
@@ -87,7 +89,8 @@ export async function OrdersScreen({ projectId, projectCode }: ProjectScreenProp
     <VStack as="section" gap={5}>
       <header>
         <Heading level={1}>発注の一覧</Heading>
-        <ProjectProgress workspace={workspace} role={role} currentPath="/orders" projectCode={projectCode} />
+        {archived ? <ProjectArchivedBanner /> : null}
+        <ProjectProgress workspace={workspace} role={role} currentPath="/orders" projectCode={projectCode} allowLinks={!archived} />
         <ViewerPageNotice role={role} />
         {workspace.project ? (
           <Text as="p" type="supporting">
@@ -117,6 +120,7 @@ export async function OrdersScreen({ projectId, projectCode }: ProjectScreenProp
         loadFailed={loadFailed}
         filmOrders={workspace.filmOrders}
         projectCode={projectCode}
+        archived={archived}
       />
 
       <Card>
@@ -199,11 +203,12 @@ export async function OrdersScreen({ projectId, projectCode }: ProjectScreenProp
       <Card>
         <VStack gap={3}>
         <Heading level={2}>新しいフィルム発注</Heading>
+        {!archived ? (
         <RoleGate role={role} operation="film_order:create" label="フィルム発注の作成">
-          {/* P4 §0: the wizard registers the セブン化学発注書, its 照合 and the order in one submit. */}
           <p><Link className="p1-button p1-button--primary" href={newOrderPath(projectCode)}>新しいフィルム発注を登録する</Link></p>
           <Text as="p" type="supporting">セブン化学発注書の受付・照合と、発注内容（明細・支払条件）を1つの画面で登録します。登録済みの発注書に追加することもできます。</Text>
         </RoleGate>
+        ) : null}
         </VStack>
       </Card>
 
@@ -251,12 +256,14 @@ export async function OrdersScreen({ projectId, projectCode }: ProjectScreenProp
         )}
         <Divider />
         {/* P4 §0 exception: a filling order has no order screen of its own yet, so its creation stays here. */}
+        {!archived ? (
         <RoleGate role={role} operation="filling_order:create" label="充填発注の作成">
           <details className="collapsed-card">
             <summary>充填発注を作成する</summary>
             <OrderCreateForm action={createFillingOrderAction} orderKind="filling" unitChoices={unitChoices('filling')} />
           </details>
         </RoleGate>
+        ) : null}
         </VStack>
       </Card>
     </VStack>
@@ -348,7 +355,8 @@ function SevenPurchaseOrderSection({
   role,
   loadFailed,
   filmOrders,
-  projectCode
+  projectCode,
+  archived
 }: {
   filmOrders: readonly FilmSupplyOrderView[];
   projectCode: string;
@@ -357,9 +365,10 @@ function SevenPurchaseOrderSection({
   verificationLabel: Record<string, string>;
   role: string | null;
   loadFailed: boolean;
+  archived: boolean;
 }) {
   // UI batch B (④): the 操作 column only for a role with a form to put in it.
-  const showOperations = canRoleOperate(role, 'seven_po:register') || canRoleOperate(role, 'seven_po:verify');
+  const showOperations = !archived && (canRoleOperate(role, 'seven_po:register') || canRoleOperate(role, 'seven_po:verify'));
   const canCreate = canRoleOperate(role, 'seven_po:create');
   return (
     <Card>
@@ -419,9 +428,11 @@ function SevenPurchaseOrderSection({
       )}
 
       <Divider />
+      {!archived ? (
       <RoleGate role={role} operation="seven_po:create" label="発注書の登録">
         <p><Link href={newOrderPath(projectCode)}>セブン化学発注書を登録する（新しいフィルム発注の画面）</Link></p>
       </RoleGate>
+      ) : null}
       {poChoices.length === 0 ? null : (
         <Text as="p" type="supporting">登録済み: {poChoices.length}件</Text>
       )}

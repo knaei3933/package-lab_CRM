@@ -145,18 +145,20 @@ export function ProjectProgress({
   workspace,
   role,
   currentPath,
-  projectCode
+  projectCode,
+  allowLinks = true
 }: {
   workspace: Workspace;
   role: string | null | undefined;
   currentPath: ScreenPath | null;
   /** P1 R20: the URL's project — screen links stay inside /p/{code}/…, order codes open the order. */
   projectCode?: string | null | undefined;
+  allowLinks?: boolean | undefined;
 }) {
   // Without the project (an unreadable or refused selection) there is no
   // progress to claim; the screen shows the API's error instead.
   if (!workspace.project) return null;
-  const orderLinks = !orderScreenRefused(role);
+  const orderLinks = allowLinks && !orderScreenRefused(role);
   const stateLabel = labelLookup(workspace.labels, 'filmSupplyOrderStates');
   const { active, completed, hidden } = groupOrdersForProgress(workspace.filmOrders);
 
