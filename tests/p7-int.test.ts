@@ -355,6 +355,11 @@ describe('rename and external code', () => {
     const sameCode = await patch('admin', `/api/partner-accounts/${created.id}/identity`, { name: `別名${tag()}`, externalCode: 'P7-CUST' });
     expect(sameCode.status).toBe(409);
     expect(sameCode.body).toMatchObject({ code: 'PARTNER_ACCOUNT_DUPLICATE', field: 'externalCode' });
+    for (const name of ['x\u200By', 'x\u202Ey', 'x\u0000y']) {
+      const refused = await patch('admin', `/api/partner-accounts/${created.id}/identity`, { name, externalCode: null });
+      expect(refused.status, JSON.stringify({ name })).toBe(422);
+      expect(refused.body).toMatchObject({ code: 'PARTNER_ACCOUNT_INVALID', field: 'name' });
+    }
     for (const body of [{}, { name: '', externalCode: null }, { name: 'あ'.repeat(201), externalCode: null }, { name: 'x', externalCode: 0 }, { name: 'x', externalCode: 'c'.repeat(65) }]) {
       const refused = await patch('admin', `/api/partner-accounts/${created.id}/identity`, body);
       expect(refused.status, JSON.stringify(body)).toBe(422);
@@ -391,6 +396,59 @@ describe('rename and external code', () => {
 });
 
 describe('stop and restart a customer', () => {
+  it('the same stop or restart state returns changed=false and adds no activation audit row', async () => {
+    const customer = await createCustomer();
+    const first = await patch('admin', `/api/partner-accounts/${customer.id}/activation`, { isActive: false });
+    expect(first.status, first.text).toBe(200);
+    expect(first.body).toMatchObject({ isActive: false, changed: true });
+    const afterStop = (await auditRows(customer.id)).filter((entry) => entry.action === 'PARTNER_ACTIVATION_UPDATED');
+    expect(afterStop).toHaveLength(1);
+
+    const sameStop = await patch('admin', `/api/partner-accounts/${customer.id}/activation`, { isActive: false });
+    expect(sameStop.status, sameStop.text).toBe(200);
+    expect(sameStop.body).toMatchObject({ isActive: false, changed: false });
+    expect((await auditRows(customer.id)).filter((entry) => entry.action === 'PARTNER_ACTIVATION_UPDATED')).toHaveLength(1);
+
+    const restart = await patch('admin', `/api/partner-accounts/${customer.id}/activation`, { isActive: true });
+    expect(restart.status, restart.text).toBe(200);
+    expect(restart.body).toMatchObject({ isActive: true, changed: true });
+    const afterRestart = (await auditRows(customer.id)).filter((entry) => entry.action === 'PARTNER_ACTIVATION_UPDATED');
+    expect(afterRestart).toHaveLength(2);
+    expect(afterRestart[1]).toMatchObject({ before_state: { isActive: false }, after_state: { isActive: true } });
+
+    const sameRestart = await patch('admin', `/api/partner-accounts/${customer.id}/activation`, { isActive: true });
+    expect(sameRestart.status, sameRestart.text).toBe(200);
+    expect(sameRestart.body).toMatchObject({ isActive: true, changed: false });
+    expect((await auditRows(customer.id)).filter((entry) => entry.action === 'PARTNER_ACTIVATION_UPDATED')).toHaveLength(2);
+  });
+
+  it('a soft-deleted unfinished project is not open work, so the customer can stop', async () => {
+    const customer = await createCustomer();
+    const projectId = uuidv7();
+    await db.insert(projects).values({
+      id: projectId, code: `P7-DELETED-${tag()}`, name: '合成P7削済進行中', businessUnit: 'F1', route: 'F1', leadSource: 'KANEI', status: 'ACTIVE',
+      endCustomerAccountId: customer.id, sevenAccountId: ids.seven, makerAccountId: ids.maker, createdByUserId: ids.admin,
+      createdAt: new Date(), updatedAt: new Date(), deletedAt: new Date()
+    } as any);
+    const answer = await patch('admin', `/api/partner-accounts/${customer.id}/activation`, { isActive: false });
+    expect(answer.status, answer.text).toBe(200);
+    expect(answer.body).toMatchObject({ isActive: false, changed: true });
+    expect((await dbAccount(customer.id)).is_active).toBe(false);
+    expect((await auditRows(customer.id)).filter((entry) => entry.action === 'PARTNER_ACTIVATION_UPDATED')).toHaveLength(1);
+  });
+
+  it('the selectable list reports only non-archived projects as open project count', async () => {
+    const customer = await createCustomer();
+    await db.insert(projects).values({
+      id: uuidv7(), code: `P7-COUNT-${tag()}`, name: '合成P7完了件数', businessUnit: 'F1', route: 'F1', leadSource: 'KANEI', status: 'ARCHIVED',
+      endCustomerAccountId: customer.id, sevenAccountId: ids.seven, makerAccountId: ids.maker, createdByUserId: ids.admin,
+      createdAt: new Date(), updatedAt: new Date()
+    } as any);
+    const row = (await get('admin', '/api/partner-accounts')).body.accounts.find((entry: any) => entry.id === customer.id);
+    expect(row).toMatchObject({ isActive: true, openProjectCount: 0 });
+    expect(row.projectCodes).toHaveLength(1);
+  });
+
   it('refuses stopping a customer that has DRAFT / ACTIVE work, allows it after ARCHIVED, hides it from the selectable default list, and restarts it', async () => {
     const stopped = await patch('admin', `/api/partner-accounts/${ids.customer}/activation`, { isActive: false });
     expect(stopped.status).toBe(409);

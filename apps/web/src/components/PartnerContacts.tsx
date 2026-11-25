@@ -35,7 +35,7 @@ export function PartnerContactsNotice() {
   );
 }
 
-export function PartnerContactsScreen({ read, history }: { read: PartnerAccountsRead; history?: PartnerHistoryRead }) {
+export function PartnerContactsScreen({ read, history, showKorean = false }: { read: PartnerAccountsRead; history?: PartnerHistoryRead; showKorean?: boolean }) {
   if (read.kind === 'forbidden') return <PartnerContactsNotice />;
   return (
     <section className="p1-home p2-makers" aria-labelledby="partners-title">
@@ -48,14 +48,14 @@ export function PartnerContactsScreen({ read, history }: { read: PartnerAccounts
       ) : read.accounts.length === 0 ? (
         <p className="p1-muted">顧客・セブン化学の取引先がまだありません。</p>
       ) : (
-        read.accounts.map((account) => <PartnerPanel key={account.id} account={account} />)
+        read.accounts.map((account) => <PartnerPanel key={account.id} account={account} showKorean={showKorean} />)
       )}
       {read.kind === 'ok' && history ? <PartnerHistory history={history} /> : null}
     </section>
   );
 }
 
-function PartnerPanel({ account }: { account: PartnerAccountView }) {
+function PartnerPanel({ account, showKorean }: { account: PartnerAccountView; showKorean?: boolean }) {
   const headingId = `partner-${account.id}`;
   return (
     <section className="p1-panel p2-maker" aria-labelledby={headingId} data-partner-role={account.role}>
@@ -149,9 +149,11 @@ function PartnerPanel({ account }: { account: PartnerAccountView }) {
           <div className="p2-maker-add" data-partner-activation={account.isActive ? 'active' : 'inactive'}>
             {account.isActive ? (
               <ActionForm action={updatePartnerActivationAction} submitLabel="使用停止にする" submitContext={account.name} tone="danger"
+                submitLabelKo={showKorean ? '사용을 정지합니다' : undefined}
                 confirm={{
                   title: 'この顧客の使用を止めますか？',
-                  body: `${account.name} を新しい案件の顧客には選べなくします。既存の案件・履歴・書類は消しません。終わっていない案件があるときは、APIが停止をことわります。`
+                  body: `${account.name} を新しい案件の顧客には選べなくします。既存の案件・履歴・書類は消しません。開いている案件がある顧客は、使用停止にできません。`,
+                  ...(showKorean ? { confirmLabel: '사용을 정지합니다' } : {})
                 }}
                 hintKo="사용 정지 중 고객은 새 안건에 선택되지 않습니다.">
                 <input type="hidden" readOnly name="accountId" value={account.id} />
@@ -159,6 +161,7 @@ function PartnerPanel({ account }: { account: PartnerAccountView }) {
               </ActionForm>
             ) : (
               <ActionForm action={updatePartnerActivationAction} submitLabel="使用を再開する" submitContext={account.name} quiet
+                submitLabelKo={showKorean ? '사용을 다시 시작합니다' : undefined}
                 hintKo="다시 사용하면 새 안건에 선택할 수 있게 됩니다.">
                 <input type="hidden" readOnly name="accountId" value={account.id} />
                 <input type="hidden" readOnly name="activation" value="restart" />

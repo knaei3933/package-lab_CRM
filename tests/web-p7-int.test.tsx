@@ -36,6 +36,7 @@ vi.mock('next/navigation', () => ({
 }));
 
 const { RenderedContextProvider } = await import('../apps/web/src/components/RenderedContext.js');
+const { PartnerContactsScreen } = await import('../apps/web/src/components/PartnerContacts.js');
 const { IDEMPOTENCY_FIELD, RENDERED_PROJECT_FIELD } = await import('../apps/web/src/lib/project-context.js');
 const partners = await import('../apps/web/src/components/PartnerContacts.js');
 const partnerLib = await import('../apps/web/src/lib/partner-contacts.js');
@@ -72,7 +73,7 @@ const account = (over: Record<string, unknown> = {}) => ({
 beforeEach(() => {
   callApi.mockReset();
   revalidatePath.mockReset();
-  session.user = { id: 'u-admin', role: 'admin' };
+  session.user = { id: 'u-admin', role: 'admin', displayLanguage: 'ja' };
 });
 
 describe('P7 /partners screen', () => {
@@ -105,7 +106,7 @@ describe('P7 /partners screen', () => {
       '顧客を登録する', '連絡先を登録する', '住所・電話を保存する', '名前・コードを保存する', '使用停止にする',
       '連絡先を登録する', '住所・電話を保存する', '名前・コードを保存する', '使用停止にする'
     ]);
-    expect(HANGUL.test(html)).toBe(false);
+    expect(HANGUL.test(visibleText(html))).toBe(false);
   });
 
   it('a non-representative gets the notice and neither list nor history is asked for (no address can reach the markup)', async () => {
@@ -128,6 +129,30 @@ describe('P7 /partners screen', () => {
     expect(html).toContain('使用を再開する');
     expect(partnerLib.partnerAccountOf(account({ isActive: false, openProjectCount: 1 }))).toMatchObject({ isActive: false, openProjectCount: 1 });
     expect(html).not.toContain('name="address" data-partner-lifecycle');
+  });
+
+  it('the stop dialog uses operator wording; Korean mode localizes its buttons with the existing form props', async () => {
+    const read = { kind: 'ok', accounts: [account()] } as const;
+    const jaHtml = render(<PartnerContactsScreen read={read} />);
+    expect(jaHtml).toContain('開いている案件がある顧客は、使用停止にできません。');
+    expect(jaHtml).not.toContain('APIが停止をことわります');
+    expect(jaHtml).toContain('使用停止にする');
+    expect(HANGUL.test(jaHtml)).toBe(false);
+
+    const koHtml = render(
+      <RenderedContextProvider value={{ projectId: 'project-a', showKorean: true, lang: 'ko' }}>
+        <PartnerContactsScreen read={read} showKorean />
+      </RenderedContextProvider>
+    );
+    expect(koHtml).toContain('사용을 정지합니다');
+    expect(koHtml).toContain('開いている案件がある顧客は、使用停止にできません。');
+    expect(koHtml).not.toContain('APIが停止をことわります');
+    const koStoppedHtml = render(
+      <RenderedContextProvider value={{ projectId: 'project-a', showKorean: true, lang: 'ko' }}>
+        <PartnerContactsScreen read={{ kind: 'ok', accounts: [account({ isActive: false })] } as const} showKorean />
+      </RenderedContextProvider>
+    );
+    expect(koStoppedHtml).toContain('사용을 다시 시작합니다');
   });
 
   it('a 403 from the list is the same notice (the API stays the gate); a failed history load shows a line, not an error page', async () => {
