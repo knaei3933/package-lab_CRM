@@ -25,6 +25,7 @@ export const PROJECT_CREATE_ONLY_NOTICE = 'この画面は代表者だけが使�
 export const PROJECT_CODE_INVALID_MESSAGE = `案件コードは、英数字・日本語・「.」「_」「-」だけの${PROJECT_CODE_MAX}文字以内で入力してください（空白や「/」は使えません）。`;
 export const PROJECT_NAME_INVALID_MESSAGE = `案件名は${PROJECT_NAME_MAX}文字以内で入力してください。`;
 export const PROJECT_CODE_DUPLICATE_MESSAGE = 'この案件コードはすでに使われています。別のコードにするか、登録済みの案件を開いてください。';
+export const PROJECT_CREATED_NOTICE_WINDOW_MS = 60_000;
 
 export interface ProjectInput {
   code: string;
@@ -32,6 +33,25 @@ export interface ProjectInput {
   endCustomerAccountId: string;
   sevenAccountId: string;
   makerAccountId: string;
+}
+
+/**
+ * M-1: 「登録しました」 is a fact about the registration just performed, not a
+ * fact claimed by the URL. The page asks the API for the project, then accepts
+ * only the same creator within this short server-checked window. No secret or
+ * environment value is added; `createdByUserId` and `createdAt` already exist.
+ */
+export function isRecentProjectCreatedBy(
+  project: unknown,
+  userId: string | undefined,
+  now: Date = new Date()
+): boolean {
+  if (typeof project !== 'object' || project === null || userId === undefined) return false;
+  const source = project as { createdByUserId?: unknown; createdAt?: unknown };
+  const createdAt = typeof source.createdAt === 'string' ? Date.parse(source.createdAt) : Number.NaN;
+  if (source.createdByUserId !== userId || !Number.isFinite(createdAt)) return false;
+  const age = now.getTime() - createdAt;
+  return age >= 0 && age <= PROJECT_CREATED_NOTICE_WINDOW_MS;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

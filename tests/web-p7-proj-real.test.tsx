@@ -378,6 +378,15 @@ describe('the new project\'s overview (real API)', () => {
     expect((await overviewOf(code, undefined))[0]).toBeFalsy();
     expect((await overviewOf(code, '2'))[0]).toBeFalsy();
   });
+  it('an existing project does not show the notice after time has passed, even with ?created=1', async () => {
+    signIn('admin');
+    const code = `P7-${tag()}`;
+    await run(createProjectAction(null, form(input(code))));
+    const [row] = await db.select({ id: projects.id }).from(projects).where(eq(projects.code, code));
+    const oldCreatedAt = new Date(Date.now() - 61_000);
+    await db.update(projects).set({ createdAt: oldCreatedAt, updatedAt: oldCreatedAt }).where(eq(projects.id, row!.id));
+    expect((await overviewOf(code, '1'))[0]).toBeFalsy();
+  });
   it('a role that is not the representative never gets the notice, even with the flag', async () => {
     signIn('admin');
     const code = `P7-${tag()}`;
