@@ -36,7 +36,7 @@ async function representativeQueueFor(openProjectId: string | null, includeArchi
  * stuck, the other role's list, and the latest recorded work. Every item opens
  * the screen (and order) where it is done; every record is still made there.
  */
-export default async function DashboardPage({ searchParams }: { searchParams?: Promise<{ archived?: string | string[] }> }) {
+export default async function DashboardPage({ searchParams = Promise.resolve({}) }: { searchParams?: Promise<{ archived?: string | string[] }> } = {}) {
   // P0 R04/R08: only a visitor who never logged in goes to the login screen; an
   // expired session or an API outage is the layout's notice (never a silent logout, H9).
   const session = await loadSession();
