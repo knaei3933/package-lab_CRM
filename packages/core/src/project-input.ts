@@ -33,6 +33,10 @@ export function validateProjectCreateText(value: unknown): ProjectCreateTextVali
   if (typeof code !== 'string' || code.length === 0) return { ok: false, code: 'PROJECT_FIELDS_REQUIRED' };
   if (!isProjectRouteCode(code)) return { ok: false, code: 'PROJECT_CODE_INVALID' };
   if (typeof rawName !== 'string' || rawName.length === 0) return { ok: false, code: 'PROJECT_FIELDS_REQUIRED' };
+  // Reject Unicode control and format characters in the raw value before any
+  // normalization: NUL cannot be stored, and invisible line/layout controls can
+  // change how an operator reads the project name.
+  if (/[\p{Cc}\p{Cf}]/u.test(rawName)) return { ok: false, code: 'PROJECT_NAME_INVALID' };
   const name = rawName.trim();
   if (name.length === 0) return { ok: false, code: 'PROJECT_FIELDS_REQUIRED' };
   if (name.length > PROJECT_NAME_MAX) return { ok: false, code: 'PROJECT_NAME_INVALID' };

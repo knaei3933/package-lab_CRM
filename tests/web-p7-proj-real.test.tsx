@@ -338,6 +338,9 @@ describe('the registration (real API)', () => {
     expect(await post('valid-h1-api-2', '名'.repeat(201))).toMatchObject({ status: 422, body: { code: 'PROJECT_NAME_INVALID' } });
     expect(await post('', 'valid name')).toMatchObject({ status: 422, body: { code: 'PROJECT_FIELDS_REQUIRED' } });
     expect(await post('valid-h1-api-3', '   ')).toMatchObject({ status: 422, body: { code: 'PROJECT_FIELDS_REQUIRED' } });
+    expect(await post('valid-name-ctrl', 'a\u0000b')).toMatchObject({ status: 422, body: { code: 'PROJECT_NAME_INVALID' } });
+    expect(await post('valid-name-nl', 'a\nb')).toMatchObject({ status: 422, body: { code: 'PROJECT_NAME_INVALID' } });
+    expect(await post('valid-name-tab', 'a\tb')).toMatchObject({ status: 422, body: { code: 'PROJECT_NAME_INVALID' } });
     expect(await projectCount()).toBe(before + 2);
   });
 

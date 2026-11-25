@@ -33,4 +33,27 @@ describe('the shared project create text rules', () => {
     expect(validateProjectCreateText({ code: 'valid', name: '   ' })).toEqual({ ok: false, code: 'PROJECT_FIELDS_REQUIRED' });
     expect(validateProjectCreateText({ code: 'valid', name: '名'.repeat(201) })).toEqual({ ok: false, code: 'PROJECT_NAME_INVALID' });
   });
+
+  it.each([
+    ['NUL', 'a\u0000b'],
+    ['a newline', 'a\nb'],
+    ['a tab', 'a\tb'],
+    ['a zero-width space', 'a\u200bb'],
+    ['a right-to-left override', 'a\u202eb'],
+    ['a byte-order mark', '\uFEFFvalid']
+  ])('refuses a name containing %s', (_label, name) => {
+    expect(validateProjectCreateText({ code: 'valid', name })).toEqual({ ok: false, code: 'PROJECT_NAME_INVALID' });
+  });
+
+  it('still accepts ordinary scripts, fullwidth punctuation, and an interior ASCII space in names', () => {
+    const name = '案件명 プロジェクト／英字１２３（全角記号）';
+    expect(validateProjectCreateText({ code: 'valid', name })).toEqual({
+      ok: true,
+      input: { code: 'valid', name }
+    });
+    expect(validateProjectCreateText({ code: 'valid', name: 'a b' })).toEqual({
+      ok: true,
+      input: { code: 'valid', name: 'a b' }
+    });
+  });
 });
