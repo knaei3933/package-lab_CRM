@@ -77,7 +77,14 @@ export async function ProjectOverviewScreen({ projectId, projectCode, projectSta
         </VStack>
 
         {lifecycleVisible && projectStatus ? (
-          <ProjectLifecyclePanel projectId={projectId} code={projectCode} name={workspace.project?.name ?? projectCode} status={projectStatus} orderCount={workspace.filmOrders.length} />
+          <ProjectLifecyclePanel
+            projectId={projectId}
+            code={projectCode}
+            name={workspace.project?.name ?? projectCode}
+            status={projectStatus}
+            orderCount={workspace.filmOrders.length
+              + workspace.sevenPurchaseOrders.filter((po) => !workspace.filmOrders.some((order) => order.sevenPurchaseOrderId === po.id)).length}
+          />
         ) : null}
 
         <section aria-labelledby="project-orders-title" className="p1-panel p1-orders">
@@ -93,7 +100,7 @@ export async function ProjectOverviewScreen({ projectId, projectCode, projectSta
           <ProjectOrderList workspace={workspace} projectCode={projectCode} loadFailed={Boolean(workspace.error)} role={user.role} allowLinks={!archived} />
         </section>
 
-        <DashboardFlow view={view} projectCode={projectCode} orderLinks={orderLinks} />
+        <DashboardFlow view={view} projectCode={projectCode} orderLinks={orderLinks} forceNoLinks={archived} />
 
         <div className="dash-columns">
           <Card>
@@ -101,7 +108,7 @@ export async function ProjectOverviewScreen({ projectId, projectCode, projectSta
               <Heading level={2}>{TODO_TITLE}</Heading>
               <Text as="p" type="supporting">{TODO_SCOPE[role]}</Text>
               {role === 'viewer' ? null : (
-                <DashboardItemList orderLinks={orderLinks}
+                <DashboardItemList orderLinks={orderLinks} forceNoLinks={archived}
                   projectCode={projectCode}
                   items={view.todo}
                   label={TODO_TITLE}
@@ -118,7 +125,7 @@ export async function ProjectOverviewScreen({ projectId, projectCode, projectSta
             <VStack gap={3}>
               <Heading level={2}>止まっている発注</Heading>
               <Text as="p" type="supporting">保留・変更確認・取消確認中のもの、明細やセブン化学発注書の紐付けがないもの、支払条件が「未定」のものや送信確認で進めないもの。</Text>
-              <DashboardItemList orderLinks={orderLinks}
+              <DashboardItemList orderLinks={orderLinks} forceNoLinks={archived}
                 projectCode={projectCode}
                 items={view.blocked}
                 label="止まっている発注"
@@ -135,7 +142,7 @@ export async function ProjectOverviewScreen({ projectId, projectCode, projectSta
             {view.stalledNote ? (
               <p className="dash-empty">{view.stalledNote}</p>
             ) : (
-              <DashboardItemList orderLinks={orderLinks} projectCode={projectCode} items={view.stalled} label={STALLED_TITLE} empty={`${STALE_AFTER_DAYS}日以上更新が止まっている発注はありません。`} />
+              <DashboardItemList orderLinks={orderLinks} forceNoLinks={archived} projectCode={projectCode} items={view.stalled} label={STALLED_TITLE} empty={`${STALE_AFTER_DAYS}日以上更新が止まっている発注はありません。`} />
             )}
           </VStack>
         </Card>
@@ -143,7 +150,7 @@ export async function ProjectOverviewScreen({ projectId, projectCode, projectSta
         <Card>
           <VStack gap={3}>
             <Heading level={2}>{OTHERS_TITLE[role]}</Heading>
-            <DashboardItemList orderLinks={orderLinks} projectCode={projectCode} items={view.others} label={OTHERS_TITLE[role]} empty="ほかの人の作業待ちはありません。" />
+            <DashboardItemList orderLinks={orderLinks} forceNoLinks={archived} projectCode={projectCode} items={view.others} label={OTHERS_TITLE[role]} empty="ほかの人の作業待ちはありません。" />
           </VStack>
         </Card>
 
@@ -161,7 +168,7 @@ export async function ProjectOverviewScreen({ projectId, projectCode, projectSta
         <Card>
           <VStack gap={3}>
             <Heading level={2}>最近の記録</Heading>
-            <DashboardActivity view={view} projectCode={projectCode} orderLinks={orderLinks} />
+            <DashboardActivity view={view} projectCode={projectCode} orderLinks={orderLinks} forceNoLinks={archived} />
           </VStack>
         </Card>
       </VStack>
