@@ -77,7 +77,6 @@ import {
   toQuantityString,
   transitionFilmSupplyOrder,
   transitionMakerPurchaseOrder,
-  validateProjectCreateText,
   validateApprovalDecision,
   validateApprovalEvidenceSource,
   validateApprovalOrganization,
@@ -120,6 +119,7 @@ import {
   type AutoAdvanceStep,
   type UserRole
 } from '@kanei/core';
+import { validateProjectCreateText } from '@kanei/core/project-input';
 import {
   accounts,
   artworkApprovalEvents,

@@ -1,7 +1,7 @@
 import { loadMakerAccounts } from './maker-master';
 import { loadPartnerAccounts } from './partner-contacts';
 import { isRouteCode } from './project-route';
-import { PROJECT_CODE_MAX, PROJECT_NAME_MAX, validateProjectCreateText } from '@kanei/core';
+import { PROJECT_CODE_MAX, PROJECT_NAME_MAX, validateProjectCreateText } from '@kanei/core/project-input';
 import type { Choice } from './types';
 
 /**

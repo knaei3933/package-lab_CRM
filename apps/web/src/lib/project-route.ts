@@ -28,7 +28,7 @@ export type ProjectScreen = (typeof PROJECT_SCREENS)[number];
 export const LEGACY_SCREEN_PATHS = PROJECT_SCREENS.map((screen) => `/${screen}`);
 
 // The route-code shape is shared with POST /api/projects (packages/core).
-import { isProjectRouteCode as isRouteCode, PROJECT_CODE_MAX } from '@kanei/core';
+import { isProjectRouteCode as isRouteCode, PROJECT_CODE_MAX } from '@kanei/core/project-input';
 
 export { isRouteCode, PROJECT_CODE_MAX };
 
