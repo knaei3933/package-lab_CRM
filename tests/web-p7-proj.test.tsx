@@ -126,5 +126,7 @@ describe('ProjectCreateScreen', () => {
     expect(out).toContain('PRJ-9');
     expect(out).toContain('href="#project-assignments-title"');
     expect(out).toContain('data-project-created="PRJ-9"');
+    expect(out).toContain('id="project-created-status"');
+    expect(out).toContain('tabindex="-1"');
   });
 });

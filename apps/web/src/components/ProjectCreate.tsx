@@ -1,6 +1,7 @@
 import Link from 'next/link';
 import { ActionForm } from './ActionForm';
 import { Bilingual } from './Bilingual';
+import { FocusOnMount } from './FocusOnMount';
 import { SelectField, TextField } from './fields';
 import { createProjectAction } from '../app/projects/new/actions';
 import {
@@ -104,9 +105,13 @@ function ProjectCreatePanel({ read }: { read: Extract<ProjectAccountChoicesRead,
 /** The line shown on the new project's overview right after the registration (?created=1): what to do next. */
 export function ProjectCreatedNotice({ code }: { code: string }) {
   return (
-    <p className="p1-banner p1-banner--ok p7-proj-created" role="status" data-project-created={code}>
-      案件「<span translate="no">{code}</span>」を登録しました。次に、下の「割り当て」で、この案件を開ける担当者を選んでください。
-      <a className="p7-proj-link" href="#project-assignments-title">割り当てへ移動</a>
-    </p>
+    <>
+      <p id="project-created-status" tabIndex={-1} className="p1-banner p1-banner--ok p7-proj-created" role="status" data-project-created={code}>
+        案件「<span translate="no">{code}</span>」を登録しました。次に、下の「割り当て」で、この案件を開ける担当者を選んでください。
+        <a className="p7-proj-link" href="#project-assignments-title">割り当てへ移動</a>
+      </p>
+      {/* the form that answered is gone: the sentence takes the focus (p5 R9) */}
+      <FocusOnMount targetId="project-created-status" signal={code} />
+    </>
   );
 }

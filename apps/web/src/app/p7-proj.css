@@ -4,8 +4,9 @@
  */
 .p7-proj input,
 .p7-proj select {
-  min-height: 44px;
-  font-size: 16px;
+  /* the shared field style sets min-height inline (40px on a mouse); only !important beats it */
+  min-height: 44px !important;
+  font-size: 16px !important;
 }
 .p7-proj .p7-proj-link,
 .p7-proj-created .p7-proj-link {
