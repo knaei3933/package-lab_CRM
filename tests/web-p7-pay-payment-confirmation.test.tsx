@@ -25,6 +25,7 @@ vi.mock('next/navigation', () => ({
 
 const actions = await import('../apps/web/src/app/order-terms-actions.js');
 const { PaymentConfirmationSection } = await import('../apps/web/src/components/OrderTermsSection.js');
+const { orderRecordText } = await import('../apps/web/src/lib/order-records.js');
 const { RenderedContextProvider } = await import('../apps/web/src/components/RenderedContext.js');
 const { IDEMPOTENCY_FIELD, RENDERED_PROJECT_FIELD } = await import('../apps/web/src/lib/project-context.js');
 
@@ -117,6 +118,19 @@ describe('payment confirmation markup', () => {
 });
 
 describe('payment confirmation actions', () => {
+  it('audit records name the confirmation and revocation, not a generic 記録', () => {
+    expect(orderRecordText({
+      action: 'FILM_SUPPLY_ORDER_PAYMENT_CONFIRMED',
+      entityType: 'film_supply_order',
+      afterState: { paymentConfirmedAt: '2026-11-25T03:00:00.000Z' }
+    }, (key) => key)).toBe('入金確認を記録');
+    expect(orderRecordText({
+      action: 'FILM_SUPPLY_ORDER_PAYMENT_CONFIRMATION_REVOKED',
+      entityType: 'film_supply_order',
+      afterState: { paymentConfirmedAt: null }
+    }, (key) => key)).toBe('入金確認を取り消し');
+  });
+
   it('confirm sends POST with the rendered project and submit key, and reports a changed or unchanged result', async () => {
     callApi.mockResolvedValue(ok({ orderId: ORDER.id, changed: true }));
     const changed = await actions.confirmFilmPaymentAction(null, form());
