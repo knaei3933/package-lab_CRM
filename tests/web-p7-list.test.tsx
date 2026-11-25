@@ -58,6 +58,10 @@ function listRow(id: string, code: string, createdAt: string) {
   };
 }
 
+function linkedListRow(id: string, code: string, createdAt: string, sevenPurchaseOrderId: string | null) {
+  return { ...listRow(id, code, createdAt), sevenPurchaseOrderId };
+}
+
 function orderView(id: string, code: string, createdAt: string) {
   return {
     id, code, status: 'DRAFT', sevenPurchaseOrderId: null, lineCount: 0, lines: [],
@@ -122,6 +126,28 @@ describe('P7 project order list', () => {
     expect(html).not.toContain('href="/p/PRJ/approvals"');
   });
 
+  it('renders a table-only linked order as linked for an operator role', async () => {
+    const sevenPurchaseOrderId = '01a21130-0000-7000-8000-000000000004';
+    session.user = { id: 'user-staff', role: 'staff', displayName: '合成担当' };
+    const linked = { ...orderView(NEW_ID, 'FSO-LINKED', '2026-11-02T00:00:00Z'), sevenPurchaseOrderId };
+    loadWorkspaceMock.mockResolvedValue({
+      error: null,
+      project: { id: PROJECT_ID, code: 'PRJ', name: '合成案件', route: 'F1', status: 'ACTIVE' },
+      labels: { filmSupplyOrderStates: [], makerPurchaseOrderStatuses: [], commissionReadinessStates: [], fillingDeliveryConfirmationStates: [], approvalOrganizations: [] },
+      filmOrders: [linked],
+      filmOrderPage: [linked],
+      filmOrderPagination: { hasMore: false, nextCursor: null },
+      filmOrderPageError: null,
+      fillingOrders: [], sevenPurchaseOrders: [{ id: sevenPurchaseOrderId, poNumber: 'ACC-PO-LNK' }],
+      documents: [], revisions: [], approvalEvents: [], deliveries: [], readiness: null,
+      documentVersionsWithheld: false, revisionsWithheld: 0, makerPaperCleanup: {}
+    });
+    const html = await renderScreen(null);
+    expect(html).toContain('ACC-PO-LNK');
+    expect(html).not.toContain('紐付けなし');
+    expect(html).not.toContain('作り直し');
+  });
+
   it('builds workspace membership from the order table even when audit replay omits the newest row', async () => {
     session.user = { id: 'user-viewer', role: 'viewer', displayName: '合成閲覧者' };
     const createdAt = '2026-11-01T00:00:01.000Z';
@@ -177,5 +203,43 @@ describe('P7 project order list', () => {
     expect(workspace.filmOrders.map((order) => order.id)).toEqual([NEW_ID, OLD_ID]);
     expect(workspace.filmOrderPage.map((order) => order.id)).toEqual([NEW_ID]);
     expect(workspace.filmOrders[1]).toMatchObject({ code: 'FSO-OLD', status: 'DRAFT', statusHidden: false, detailsHidden: true });
+  });
+
+  it('falls back to the complete legacy answer when only the page read fails', async () => {
+    session.user = { id: 'user-viewer', role: 'viewer', displayName: '合成閲覧者' };
+    const createdAt = '2026-11-01T00:00:01.000Z';
+    callApi.mockImplementation(async (path: string) => {
+      const result = { ok: true, status: 200, error: null, errorKo: null, code: null, failure: null };
+      if (path === `/api/projects/${PROJECT_ID}`) {
+        return { ...result, data: { id: PROJECT_ID, code: 'PRJ', name: '合成案件', route: 'F1', status: 'ACTIVE' } };
+      }
+      if (path === '/api/status-labels') {
+        return {
+          ...result,
+          data: {
+            filmSupplyOrderStates: [], makerPurchaseOrderStatuses: [], commissionReadinessStates: [],
+            fillingDeliveryConfirmationStates: [], approvalOrganizations: []
+          }
+        };
+      }
+      if (path === `/api/projects/${PROJECT_ID}/film-supply-orders?limit=50&order=desc`) {
+        return { ...result, ok: false, status: 503, data: null, error: 'システムに接続できません', failure: 'unreachable' };
+      }
+      if (path === `/api/projects/${PROJECT_ID}/film-supply-orders`) {
+        return {
+          ...result,
+          data: { orders: [listRow(NEW_ID, 'FSO-NEW', createdAt), listRow(OLD_ID, 'FSO-OLD', createdAt)], count: 2, pagination: { hasMore: false, nextCursor: null } }
+        };
+      }
+      const url = new URL(path, 'http://x');
+      if (url.pathname === `/api/projects/${PROJECT_ID}/audit-history`) return { ...result, data: { events: [] } };
+      return { ...result, data: {} };
+    });
+
+    const workspace = await actualProjectData.loadWorkspace(PROJECT_ID);
+    expect(workspace.error).toBeNull();
+    expect(workspace.filmOrders.map((order) => order.id)).toEqual([NEW_ID, OLD_ID]);
+    expect(workspace.filmOrderPage.map((order) => order.id)).toEqual([NEW_ID, OLD_ID]);
+    expect(workspace.filmOrderPage).toBe(workspace.filmOrders);
   });
 });

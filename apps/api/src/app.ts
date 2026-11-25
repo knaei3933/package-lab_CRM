@@ -218,9 +218,13 @@ interface AuthContext {
 /** Opaque keyset cursor for the project's film-order table read. */
 interface FilmOrderCursor {
   projectId: string;
-  createdAt: Date;
+  /** Exact database timestamp text; Date would lose database microseconds. */
+  createdAt: string;
   id: string;
 }
+
+/** Accept the timestamp shapes PostgreSQL emits and common ISO-8601 input. */
+const FILM_ORDER_CURSOR_TIMESTAMP = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}(?::?\d{2})?)$/;
 
 /**
  * The cursor is opaque to clients and self-scoped to one project. Table order
@@ -239,9 +243,10 @@ function decodeFilmOrderCursor(value: string): FilmOrderCursor | null {
     if (typeof cursor.projectId !== 'string' || !isUuid(cursor.projectId)) return null;
     if (typeof cursor.id !== 'string' || !isUuid(cursor.id)) return null;
     if (typeof cursor.createdAt !== 'string') return null;
-    const createdAt = new Date(cursor.createdAt);
-    if (Number.isNaN(createdAt.getTime())) return null;
-    return { projectId: cursor.projectId, createdAt, id: cursor.id };
+    if (!FILM_ORDER_CURSOR_TIMESTAMP.test(cursor.createdAt)) return null;
+    const parsedAt = new Date(cursor.createdAt);
+    if (Number.isNaN(parsedAt.getTime())) return null;
+    return { projectId: cursor.projectId, createdAt: cursor.createdAt, id: cursor.id };
   } catch {
     return null;
   }
@@ -2068,18 +2073,32 @@ export function createApp({
       return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
     }
     const onlyAttention = context.req.query('attention') === 'true';
-    const newestFirst = context.req.query('order') === 'desc';
+    const rawOrder = context.req.query('order');
+    const newestFirst = rawOrder === undefined ? false : rawOrder === 'desc';
+    if (rawOrder !== undefined && rawOrder !== 'desc' && rawOrder !== 'asc') {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
     let pageLimit: number | null = null;
     const rawLimit = context.req.query('limit');
     if (rawLimit !== undefined) {
+      // Decimal integer syntax only: Number() admits exponent, hexadecimal,
+      // sign-prefixed and whitespace-prefixed spellings with different meaning.
+      if (!/^[1-9][0-9]*$/.test(rawLimit)) {
+        return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+      }
       const requestedLimit = Number(rawLimit);
-      if (!Number.isInteger(requestedLimit) || requestedLimit < 1 || requestedLimit > 100) {
+      if (requestedLimit > 100) {
         return context.json({
           error: ERROR_MESSAGES_JA.VALIDATION_FAILED,
           code: 'VALIDATION_FAILED'
         }, 422);
       }
       pageLimit = requestedLimit;
+    }
+    // Filtering after slicing can answer hasMore:true with a dead cursor.
+    // The legacy all-rows attention read stays; paging it is refused instead.
+    if (pageLimit !== null && onlyAttention) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
     }
     // The legacy default answer is ordered by code. Keyset continuation is the
     // newer newest-first contract, so its cursor never mixes two sort keys.
@@ -2101,6 +2120,9 @@ export function createApp({
       id: filmSupplyOrders.id,
       code: filmSupplyOrders.code,
       status: filmSupplyOrders.status,
+      // The detail answer carries this identifier for staff, admin and auditor.
+      // It is omitted below for viewer to keep the role's answer shape.
+      sevenPurchaseOrderId: filmSupplyOrders.sevenPurchaseOrderId,
       paymentTerms: filmSupplyOrders.paymentTerms,
       // P2 R30: delivery dates are work facts (not amounts) — every reader of the list sees them.
       requestedDeliveryDate: filmSupplyOrders.requestedDeliveryDate,
@@ -2121,13 +2143,21 @@ export function createApp({
         // the legacy ascending read uses rows above it.
         cursor && newestFirst
           ? or(
-              lt(filmSupplyOrders.createdAt, cursor.createdAt),
-              and(eq(filmSupplyOrders.createdAt, cursor.createdAt), lt(filmSupplyOrders.id, cursor.id))
+              // Comparing the exact timestamp text as timestamptz preserves
+              // microseconds; a Date parameter would round to milliseconds.
+              sql`${filmSupplyOrders.createdAt} < ${cursor.createdAt}::timestamptz`,
+              and(
+                sql`${filmSupplyOrders.createdAt} = ${cursor.createdAt}::timestamptz`,
+                lt(filmSupplyOrders.id, cursor.id)
+              )
             )
           : cursor
             ? or(
-                gt(filmSupplyOrders.createdAt, cursor.createdAt),
-                and(eq(filmSupplyOrders.createdAt, cursor.createdAt), gt(filmSupplyOrders.id, cursor.id))
+                sql`${filmSupplyOrders.createdAt} > ${cursor.createdAt}::timestamptz`,
+                and(
+                  sql`${filmSupplyOrders.createdAt} = ${cursor.createdAt}::timestamptz`,
+                  gt(filmSupplyOrders.id, cursor.id)
+                )
               )
             : undefined
       ))
@@ -2148,8 +2178,12 @@ export function createApp({
       // P4 server2: the same rule the representative queue's `blocked` applies.
       const attention = paymentTermsAttention({ orderStatus: String(row.status), paymentTerms: row.paymentTerms });
       const { cursorCreatedAt, ...order } = row;
+      const responseOrder = user.role === 'viewer'
+        // Viewer detail answers omit the seven-PO identifier; list follows.
+        ? Object.fromEntries(Object.entries(order).filter(([key]) => key !== 'sevenPurchaseOrderId'))
+        : order;
       return {
-        ...order,
+        ...responseOrder,
         paymentTerms,
         paymentTermsLabel: PAYMENT_TERMS_LABELS_JA[paymentTerms],
         paymentTermsEditable: evaluatePaymentTermsChange({

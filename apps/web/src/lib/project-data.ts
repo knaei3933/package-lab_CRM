@@ -145,6 +145,7 @@ export interface FilmOrderListRow {
   id: string;
   code?: string;
   status?: string;
+  sevenPurchaseOrderId?: string | null;
   lineCount?: number;
   requestedDeliveryDate?: string | null;
   plannedDeliveryDate?: string | null;
@@ -208,7 +209,7 @@ function filmOrderViewFromListRow(row: FilmOrderListRow, role: string | null): F
     id: row.id,
     code: row.code ?? '（コード未記録）',
     status,
-    sevenPurchaseOrderId: null,
+    sevenPurchaseOrderId: row.sevenPurchaseOrderId ?? null,
     lineCount: typeof row.lineCount === 'number' && Number.isFinite(row.lineCount) ? row.lineCount : 0,
     lines: [],
     detailsHidden: role === 'viewer',
