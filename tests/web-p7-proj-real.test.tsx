@@ -359,6 +359,13 @@ describe('the registration (real API)', () => {
     expect(second.redirect !== null || second.state?.code === 'DUPLICATE').toBe(true);
     expect((await db.select().from(projects).where(eq(projects.code, code)))).toHaveLength(1);
   });
+
+  it('a Japanese code in the action redirect is percent-encoded exactly once', async () => {
+    signIn('admin');
+    const code = `P7案件-${tag()}`;
+    const result = await run(createProjectAction(null, form(input(code))));
+    expect(result.redirect).toBe(`/p/${encodeURIComponent(code)}?created=1`);
+  });
 });
 
 describe('the new project\'s overview (real API)', () => {
