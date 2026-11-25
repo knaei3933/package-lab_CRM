@@ -244,13 +244,14 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
     }
     const profile = parseProfile(body, wanted);
     if (!profile.ok) return profileInvalid(context, profile.field, profile.message);
-    const now = new Date();
     const outcome = await db.transaction(async (tx) => {
       const [locked] = await tx.select({
         id: accounts.id, name: accounts.name, role: sql<string>`${accounts.role}::text`,
         postalCode: accounts.postalCode, address: accounts.address, phone: accounts.phone, deletedAt: accounts.deletedAt
       }).from(accounts).where(eq(accounts.id, accountId)).limit(1).for('update');
       if (!locked || locked.deletedAt || !(PARTNER_ACCOUNT_ROLES as readonly string[]).includes(locked.role)) return null;
+      // Taken after the row lock, so the audit order (occurred_at) is the order the changes were applied in.
+      const now = new Date();
       const changedFields = wanted.filter((field) => (locked[field] ?? null) !== (profile.values[field] ?? null));
       const view = { id: locked.id, name: locked.name, role: locked.role, ...Object.fromEntries(PROFILE_FIELDS.map((field) => [field, changedFields.includes(field) ? profile.values[field] ?? null : locked[field]])) } as {
         id: string; name: string; role: string; postalCode: string | null; address: string | null; phone: string | null;

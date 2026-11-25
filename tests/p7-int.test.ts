@@ -269,6 +269,20 @@ describe('PATCH /api/partner-accounts/:id/profile', () => {
   });
 });
 
+describe('concurrent edits of one field keep a gapless before → after chain in the audit log', () => {
+  it('six simultaneous phone changes: every audit row\'s before is the previous row\'s after, and the account ends on the last one', async () => {
+    const created = await createCustomer({ phone: '03-0000-0000' });
+    const numbers = ['03-1000-0001', '03-1000-0002', '03-1000-0003', '03-1000-0004', '03-1000-0005', '03-1000-0006'];
+    const answers = await Promise.all(numbers.map((phone) => patch('admin', `/api/partner-accounts/${created.id}/profile`, { phone })));
+    expect(answers.map((answer) => answer.status)).toEqual(numbers.map(() => 200));
+    const { rows } = await pool.query("select before_state->>'phone' as before, after_state->>'phone' as after from audit_events where entity_id = $1 and action = 'PARTNER_PROFILE_UPDATED' order by occurred_at, id", [created.id]);
+    expect(rows).toHaveLength(6);
+    expect(rows[0].before).toBe('03-0000-0000');
+    for (let index = 1; index < rows.length; index += 1) expect(rows[index].before, `row ${index}`).toBe(rows[index - 1].after);
+    expect((await dbAccount(created.id)).phone).toBe(rows.at(-1).after);
+  });
+});
+
 describe('permissions: only the representative creates, edits or reads the customer master', () => {
   it('canPerform: partner_account:manage is admin only', () => {
     for (const role of ['admin', 'staff', 'viewer', 'auditor'] as const) {
@@ -322,9 +336,10 @@ describe('reading: GET /api/partner-accounts and /history (representative)', () 
     expect((await get('admin', '/api/partner-accounts/history?limit=abc')).status).toBe(200);
   });
 
-  it('history never lists a maker account\'s events', async () => {
+  it('history never lists a maker account\'s events, even one carrying a partner action written around the API', async () => {
     const maker = await post('admin', '/api/maker-accounts', { name: `合成P7メーカー${tag()}` });
     expect(maker.status).toBe(201);
+    await pool.query("insert into audit_events (id, project_id, actor_user_id, action, entity_type, entity_id, after_state, occurred_at) values ($1, null, $2, 'PARTNER_PROFILE_UPDATED', 'account', $3, '{}'::jsonb, now())", [uuidv7(), ids.admin, maker.body.id]);
     const history = await get('admin', '/api/partner-accounts/history?limit=100');
     expect(history.body.events.some((event: any) => event.accountId === maker.body.id)).toBe(false);
   });
