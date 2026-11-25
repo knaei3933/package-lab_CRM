@@ -315,8 +315,10 @@ async function createChainOrderAt(projectIdValue: string, tag: string, targetSta
     expect(transition.status).toBe(200);
     if (to === targetStatus) break;
   }
-  // Y2: FILM_DELIVERED now requires a delivery row. Tests below construct the
-  // legacy zero-row state deliberately, so pass the gate, then remove the fixture row.
+  // Y2: FILM_DELIVERED now requires a delivery row, so this helper records a
+  // normal 5,000-sheet row before the transition. film_deliveries is append-only;
+  // helper callers therefore receive a delivered order with one row, not a legacy
+  // zero-row fixture.
   if (targetStatus === 'FILM_DELIVERED') {
     const delivery = await postJson(`/api/film-supply-orders/${order.id}/deliveries`, {
       filmSupplyOrderLineId: order.lines[0]!.id,
