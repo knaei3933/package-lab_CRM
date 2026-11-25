@@ -344,6 +344,80 @@ describe('the registration (real API)', () => {
     expect(await projectCount()).toBe(before + 2);
   });
 
+  it('the API refuses every lone surrogate in a name without storing a project or audit row', async () => {
+    signIn('admin');
+    const beforeProjects = await projectCount();
+    const beforeAudits = (await db.select({ id: auditEvents.id }).from(auditEvents)).length;
+    const post = async (name: string) => {
+      const response = await app.request('/api/projects', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: `${SESSION_COOKIE}=${tokens.admin}` },
+        body: JSON.stringify({ route: 'F1', code: `P7-SUR-${tag()}`, name, endCustomerAccountId: acc.customer, sevenAccountId: acc.seven, makerAccountId: acc.maker })
+      });
+      return { status: response.status, body: (await response.json()) as { code?: string } };
+    };
+    for (const surrogate of ['\ud800', '\udc00']) {
+      for (const name of [`${surrogate}案件`, `案件${surrogate}ab`, `案件ab${surrogate}`]) {
+        expect(await post(name)).toMatchObject({ status: 422, body: { code: 'PROJECT_NAME_INVALID' } });
+      }
+    }
+    for (const name of ['案件😀', '案件𠮷', '案件\ud83d\ude00ab']) {
+      expect(await post(name)).toMatchObject({ status: 201 });
+    }
+    expect(await projectCount()).toBe(beforeProjects + 3);
+    expect((await db.select({ id: auditEvents.id }).from(auditEvents)).length).toBe(beforeAudits + 3);
+  });
+
+  it('the API trims removable line and format padding and stores the trimmed name', async () => {
+    signIn('admin');
+    const pads = ['\t', '\n', '\r', '\r\n', '\v', '\f', '\uFEFF'];
+    const cases: Array<{ pad: string; where: 'lead' | 'trail' | 'both'; name: string }> = [];
+    for (const pad of pads) {
+      for (const where of ['lead', 'trail', 'both'] as const) {
+        cases.push({ pad, where, name: `${where !== 'trail' ? pad : ''}案件名${where !== 'lead' ? pad : ''}` });
+      }
+    }
+    for (const [index, item] of cases.entries()) {
+      const code = `P7-TRIM-${tag()}-${index}`;
+      const response = await app.request('/api/projects', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: `${SESSION_COOKIE}=${tokens.admin}` },
+        body: JSON.stringify({ route: 'F1', code, name: item.name, endCustomerAccountId: acc.customer, sevenAccountId: acc.seven, makerAccountId: acc.maker })
+      });
+      expect(response.status, `${item.pad} ${item.where}`).toBe(201);
+      const [row] = await db.select({ name: projects.name }).from(projects).where(eq(projects.code, code));
+      expect(row?.name).toBe('案件名');
+    }
+  });
+
+  it('the API validates account-id shape before the database and keeps unknown valid ids refused the same way', async () => {
+    signIn('admin');
+    const beforeProjects = await projectCount();
+    const beforeAudits = (await db.select({ id: auditEvents.id }).from(auditEvents)).length;
+    const post = (patch: Record<string, unknown>) => app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: `${SESSION_COOKIE}=${tokens.admin}` },
+      body: JSON.stringify({
+        route: 'F1', code: `P7-UUID-${tag()}`, name: 'UUID shape probe',
+        endCustomerAccountId: acc.customer, sevenAccountId: acc.seven, makerAccountId: acc.maker, ...patch
+      })
+    });
+    for (const field of ['endCustomerAccountId', 'sevenAccountId', 'makerAccountId'] as const) {
+      const badValues = [undefined, 'a\u0000b', 'a\nb', '\u0000', 'not-a-uuid', 42, true, null, [], {}];
+      for (const value of badValues) {
+        const response = await post({ [field]: value });
+        const body = (await response.json()) as { code?: string };
+        expect(response.status, `${field}: ${String(value)}`).toBe(422);
+        expect(body.code).toBe(typeof value === 'string' ? 'PROJECT_ACCOUNT_INVALID' : 'PROJECT_FIELDS_REQUIRED');
+      }
+      const response = await post({ [field]: uuidv7() });
+      expect(response.status).toBe(422);
+      expect(((await response.json()) as { code?: string }).code).toBe('PROJECT_ACCOUNT_INVALID');
+    }
+    expect(await projectCount()).toBe(beforeProjects);
+    expect((await db.select({ id: auditEvents.id }).from(auditEvents)).length).toBe(beforeAudits);
+  });
+
   it('a lost session: SESSION_EXPIRED with nothing sent', async () => {
     jar.session = null;
     const result = await run(createProjectAction(null, form(input(`P7-${tag()}`))));
