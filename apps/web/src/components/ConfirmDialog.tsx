@@ -38,6 +38,15 @@ export function ConfirmDialog({ open, title, body, bodyKo, summary, confirmLabel
   const bodyId = useId();
   const context = useRenderedContext();
   const showKorean = context?.showKorean === true || context?.lang === 'ko';
+  const bodyChildren = bodyKo && showKorean
+    ? <>{body}<span className="p1-ko" lang="ko">{bodyKo}</span></>
+    : body;
+  const cancelLabelChildren = cancelLabelKo && showKorean
+    ? <>キャンセル<span className="p1-ko" lang="ko">{cancelLabelKo}</span></>
+    : 'キャンセル';
+  const confirmLabelChildren = confirmLabelKo && showKorean
+    ? <>{confirmLabel}<span className="p1-ko" lang="ko">{confirmLabelKo}</span></>
+    : confirmLabel;
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -62,10 +71,7 @@ export function ConfirmDialog({ open, title, body, bodyKo, summary, confirmLabel
     >
       <div className="confirm-dialog-body">
         <h2 id={titleId}>{title}</h2>
-        <p id={bodyId} className="confirm-dialog-text">
-          {body}
-          {bodyKo && showKorean ? <span className="p1-ko" lang="ko">{bodyKo}</span> : null}
-        </p>
+        <p id={bodyId} className="confirm-dialog-text">{bodyChildren}</p>
         {summary.length > 0 ? (
           <dl className="confirm-dialog-summary">
             {summary.map((item, index) => (
@@ -77,13 +83,9 @@ export function ConfirmDialog({ open, title, body, bodyKo, summary, confirmLabel
           </dl>
         ) : null}
         <div className="confirm-dialog-actions">
-          <button ref={cancelRef} type="button" className="ui-button--subtle" onClick={onCancel}>
-            キャンセル
-            {cancelLabelKo && showKorean ? <span className="p1-ko" lang="ko">{cancelLabelKo}</span> : null}
-          </button>
+          <button ref={cancelRef} type="button" className="ui-button--subtle" onClick={onCancel}>{cancelLabelChildren}</button>
           <button type="button" className={tone === 'danger' ? 'ui-button--danger' : 'ui-button'} onClick={onConfirm}>
-            {confirmLabel}
-            {confirmLabelKo && showKorean ? <span className="p1-ko" lang="ko">{confirmLabelKo}</span> : null}
+            {confirmLabelChildren}
           </button>
         </div>
       </div>
