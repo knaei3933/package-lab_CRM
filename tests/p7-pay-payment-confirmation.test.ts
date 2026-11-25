@@ -5,6 +5,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { eq, sql } from 'drizzle-orm';
+import { Pool } from 'pg';
 import { accounts, projectAssignments, projects, sessions, users, uuidv7 } from '@kanei/db';
 import { createApp } from '../apps/api/src/app.js';
 import { issueToken, SESSION_COOKIE, sessionTokenHashForRole } from '../apps/api/src/auth.js';
@@ -273,6 +274,31 @@ describe('visibility stays inside the current payment-gate read and the recordin
     expect(await auditRows(order.id)).toEqual([]);
   });
 
+  it('A03: an undetermined payment term does not turn payment confirmation into a gate', async () => {
+    const order = await makeOrder();
+    await pool.query('update film_supply_orders set payment_terms = $1 where id = $2', ['undetermined', order.id]);
+    const answer = await send('admin', 'POST', `/api/film-supply-orders/${order.id}/payment-confirmation`, {});
+    expect(answer.status, answer.text).toBe(201);
+    expect(answer.body.changed).toBe(true);
+    const gate = await send('admin', 'GET', `/api/film-supply-orders/${order.id}/payment-gate`);
+    expect(gate.status).toBe(200);
+    expect(gate.body.paymentTerms).toBe('undetermined');
+    expect(gate.body.gate).toMatchObject({ satisfied: false, code: 'PAYMENT_GATE_UNSATISFIED' });
+    const row = await orderRow(order.id);
+    expect(row.status).toBe('DRAFT');
+    expect(row.payment_confirmed_at).not.toBeNull();
+  });
+
+  it('A09: the normal terminal state still accepts a recording-only confirmation', async () => {
+    const order = await makeOrder('FILM_RECEIPT_ASSUMED_NO_ISSUE');
+    const answer = await send('admin', 'POST', `/api/film-supply-orders/${order.id}/payment-confirmation`, {});
+    expect(answer.status, answer.text).toBe(201);
+    expect(answer.body).toMatchObject({ orderStatus: 'FILM_RECEIPT_ASSUMED_NO_ISSUE', changed: true });
+    const row = await orderRow(order.id);
+    expect(row.status).toBe('FILM_RECEIPT_ASSUMED_NO_ISSUE');
+    expect(row.payment_confirmed_at).not.toBeNull();
+  });
+
   it('an order with no confirmation can still complete the existing FILM_DELIVERED closure', async () => {
     const order = await makeOrder('FILM_DELIVERED');
     const answer = await send('staff', 'POST', `/api/film-supply-orders/${order.id}/receipt-assumption`, {
@@ -346,5 +372,89 @@ describe('row locks serialize confirmation with repeats, revocation and order tr
       [order.id]
     );
     expect(stateAudit[0].count).toBe(1);
+  });
+});
+
+describe('payment confirmation does not disturb existing order bookkeeping', () => {
+  it('M-1/A12: record and revoke preserve representative-queue order and updated_at', async () => {
+    const base = Date.now() - 3 * 60 * 60 * 1000;
+    const orders = [] as Array<{ id: string; code: string; updatedAt: Date }>;
+    for (let index = 0; index < 3; index += 1) {
+      const order = await makeOrder('MAKER_PO_READY');
+      const updatedAt = new Date(base + index * 60 * 60 * 1000);
+      await pool.query('update film_supply_orders set updated_at = $1 where id = $2', [updatedAt, order.id]);
+      orders.push({ ...order, updatedAt });
+    }
+    const queueKeys = async () => {
+      const answer = await send('admin', 'GET', '/api/representative-queue');
+      expect(answer.status, answer.text).toBe(200);
+      return ((answer.body.items as Array<{ key: string; waitingSince: string }>) ?? [])
+        .filter((item) => item.key.startsWith('maker_po_creation:'))
+        .map((item) => ({ key: item.key, waitingSince: new Date(item.waitingSince).getTime() }));
+    };
+    const before = await queueKeys();
+    expect(before.map((item) => item.key)).toEqual(orders.map((order) => `maker_po_creation:${order.id}`));
+    expect(before.map((item) => item.waitingSince)).toEqual(orders.map((order) => order.updatedAt.getTime()));
+
+    const confirmed = await send('admin', 'POST', `/api/film-supply-orders/${orders[0]!.id}/payment-confirmation`, {});
+    expect(confirmed.status, confirmed.text).toBe(201);
+    const afterConfirm = await orderRow(orders[0]!.id);
+    expect(afterConfirm.updated_at.getTime()).toBe(orders[0]!.updatedAt.getTime());
+
+    const revoked = await send('admin', 'DELETE', `/api/film-supply-orders/${orders[0]!.id}/payment-confirmation`);
+    expect(revoked.status, revoked.text).toBe(200);
+    const afterRevoke = await orderRow(orders[0]!.id);
+    expect(afterRevoke.updated_at.getTime()).toBe(orders[0]!.updatedAt.getTime());
+    expect(await queueKeys()).toEqual(before);
+  });
+
+  it('A04: POST waits on the row and refuses a cancellation committed while it waited', async () => {
+    const order = await makeOrder();
+    const blocker = new Pool({ connectionString: databaseUrl });
+    const client = await blocker.connect();
+    try {
+      await client.query('begin');
+      await client.query('select id from film_supply_orders where id = $1 for update', [order.id]);
+      const answerPromise = send('admin', 'POST', `/api/film-supply-orders/${order.id}/payment-confirmation`, {});
+      let answered = false;
+      answerPromise.then(() => { answered = true; }, () => { answered = true; });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      // The request has reached the transaction's row wait. Committing a status
+      // change now separates a locked read (fresh CANCELLED -> 422) from an
+      // unlocked stale read (old DRAFT -> a forbidden 201).
+      expect(answered).toBe(false);
+      await client.query("update film_supply_orders set status = 'CANCELLED' where id = $1", [order.id]);
+      await client.query('commit');
+      const answer = await answerPromise;
+      expect(answer.status, answer.text).toBe(422);
+      expect(answer.body.code).toBe('PAYMENT_CONFIRMATION_ORDER_CANCELLED');
+      const row = await orderRow(order.id);
+      expect(row.status).toBe('CANCELLED');
+      expect(row.payment_confirmed_at).toBeNull();
+    } finally {
+      client.release();
+      await blocker.end();
+    }
+  });
+
+  it('A08: viewer audit answers never leak paymentConfirmedAt from before/after states', async () => {
+    const order = await makeOrder();
+    const confirmed = await send('admin', 'POST', `/api/film-supply-orders/${order.id}/payment-confirmation`, {});
+    expect(confirmed.status, confirmed.text).toBe(201);
+    const historyUrl = `/api/projects/${ids.project}/audit-history?entityType=film_supply_order&entityId=${order.id}&limit=100`;
+    const admin = await send('admin', 'GET', historyUrl);
+    const viewer = await send('viewer', 'GET', historyUrl);
+    expect(admin.status, admin.text).toBe(200);
+    expect(viewer.status, viewer.text).toBe(200);
+    type HistoryEvent = { action: string; beforeState?: any; afterState?: any };
+    const adminEvent = ((admin.body.events ?? []) as HistoryEvent[])
+      .find((event) => event.action === 'FILM_SUPPLY_ORDER_PAYMENT_CONFIRMED');
+    const viewerEvent = ((viewer.body.events ?? []) as HistoryEvent[])
+      .find((event) => event.action === 'FILM_SUPPLY_ORDER_PAYMENT_CONFIRMED');
+    expect(adminEvent).toBeDefined();
+    expect(viewerEvent).toBeDefined();
+    expect(adminEvent?.afterState?.paymentConfirmedAt).toBe(confirmed.body.paymentConfirmedAt);
+    expect(Object.hasOwn(viewerEvent?.afterState ?? {}, 'paymentConfirmedAt')).toBe(false);
+    expect(Object.hasOwn(viewerEvent?.beforeState ?? {}, 'paymentConfirmedAt')).toBe(false);
   });
 });

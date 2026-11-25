@@ -10980,8 +10980,9 @@ export function createApp({
       const before = locked.paymentConfirmedAt ?? null;
       if (before) return { kind: 'unchanged' as const, paymentConfirmedAt: before, orderStatus: locked.status };
       await tx.update(filmSupplyOrders).set({
-        paymentConfirmedAt: now,
-        updatedAt: now
+        // This fact must not advance the order's queue/bookkeeping timestamp;
+        // representative ordering and the approval-card delivery stamp read it.
+        paymentConfirmedAt: now
       }).where(eq(filmSupplyOrders.id, orderId));
       await recordAuditEvent(tx, {
         projectId: locked.projectId,
@@ -11042,7 +11043,7 @@ export function createApp({
       if (!before) return { kind: 'missing' as const };
       await tx.update(filmSupplyOrders).set({
         paymentConfirmedAt: null,
-        updatedAt: now
+        // Revocation is audit-visible but is not an order fact change.
       }).where(eq(filmSupplyOrders.id, orderId));
       await recordAuditEvent(tx, {
         projectId: locked.projectId,
@@ -11113,10 +11114,9 @@ export function createApp({
             reason: paymentGate.message
           },
       /**
-       * 入金確認（檢証）is a separate manual step that no code path records
-       * today. Recording paymentTerms='prepaid' is a *term*, never a
-       * confirmation; this field stays null until a future explicit
-       * confirmation action writes it.
+       * 入金確認（檢証）is the separate manual step recorded by the
+       * payment-confirmation routes above. Recording paymentTerms='prepaid'
+       * is a *term*, never a confirmation.
        */
       paymentConfirmedAt: order.paymentConfirmedAt ?? null
     });
