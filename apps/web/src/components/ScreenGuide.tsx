@@ -11,10 +11,10 @@ import { parseProjectPath, scopeHref, unscopedPath } from '../lib/project-route'
  * next. Static guide copy (lib/navigation.ts SCREEN_GUIDES); the live next step
  * of each order stays in the screen's own 「次にやること」.
  */
-export function ScreenGuideLine() {
+export function ScreenGuideLine({ role }: { role?: string | null | undefined }) {
   const pathname = usePathname();
   // P1 R20: the guide of the list a /p/{code}/… address stands for; the order screen has none.
-  const guide = screenGuideFor(unscopedPath(pathname));
+  const guide = screenGuideFor(unscopedPath(pathname), role);
   const projectCode = parseProjectPath(pathname)?.projectCode ?? null;
   if (!guide) return null;
   return (

@@ -119,7 +119,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
           <div className={user ? 'app-body app-body--signed-in' : 'app-body'}>
             {user ? <SideNav groups={navGroupsForRole(user.role)} roleNote={navRoleNote(user.role)} korean={display.showKorean} role={navRole(user.role)} /> : null}
             <main id="main" tabIndex={-1} className="app-main">
-              {user ? <ScreenGuideLine /> : null}
+              {user ? <ScreenGuideLine role={user.role} /> : null}
               {gate === 'screen' ? (
                 <RenderedContextProvider
                   // P1 R20: outside /p/{code}/… no project is rendered ('' — a write is refused);
