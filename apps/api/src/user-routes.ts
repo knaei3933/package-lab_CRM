@@ -212,4 +212,47 @@ export function registerUserRoutes(app: Hono<any>, { db, recordAuditEvent }: Use
     }, 201);
   });
 
+  app.post('/api/users/:userId/deactivate', async (context) => {
+    const access = await requireAdmin(context, db);
+    if (!access.ok) return access.response;
+    const userId = context.req.param('userId');
+    if (!isUuid(userId)) return context.json(badId('userId'), 400);
+    const now = new Date();
+    const result = await db.transaction(async (tx) => {
+      const [target] = await tx.select().from(users).where(eq(users.id, userId)).limit(1).for('update');
+      if (!target || target.deletedAt !== null) return { kind: 'not_found' as const };
+      if (target.role === 'admin') return { kind: 'admin_forbidden' as const };
+      if (!target.isActive) return { kind: 'not_found' as const };
+      if (target.id === access.user.id) return { kind: 'self_forbidden' as const };
+      const assignmentCount = await countAssignments(tx, userId);
+      const before = publicUser(userView({ ...target, assignmentCount }));
+      const updated = { isActive: false, updatedAt: now };
+      await tx.update(users).set(updated).where(eq(users.id, userId));
+      await tx.update(sessions).set({ revokedAt: now })
+        .where(and(eq(sessions.userId, userId), sql`${sessions.revokedAt} is null`));
+      await recordAuditEvent(tx, {
+        projectId: null,
+        id: uuidv7(now),
+        actorUserId: access.user.id,
+        action: 'USER_DEACTIVATED',
+        entityType: 'user_account',
+        entityId: userId,
+        beforeState: before,
+        afterState: { ...before, isActive: false, updatedAt: now.toISOString() },
+        occurredAt: now,
+        requestMetadata: { operation: 'user_account:manage' }
+      });
+      return { kind: 'ok' as const, user: { ...before, isActive: false } };
+    });
+    if (result.kind === 'not_found') return context.json(notFound, 404);
+    if (result.kind === 'admin_forbidden') {
+      return context.json({ error: '代表者の停止・役割変更はこの画面では行えません', code: 'USER_ADMIN_TARGET_FORBIDDEN' }, 422);
+    }
+    if (result.kind === 'self_forbidden') {
+      return context.json({ error: '自分自身は停止できません', code: 'USER_SELF_DEACTIVATION_FORBIDDEN' }, 422);
+    }
+    context.header('Cache-Control', 'private, no-store');
+    return context.json({ user: result.user });
+  });
+
 }
