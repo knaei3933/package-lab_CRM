@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { sql } from 'drizzle-orm';
 import { createDatabase, users, uuidv7 } from '@kanei/db';
@@ -6,15 +7,15 @@ import { SESSION_COOKIE } from '../apps/api/src/auth.js';
 import { requiredMigrations } from '../apps/api/src/schema-preflight.js';
 import { hashPassword } from '../apps/api/src/password.js';
 import {
-  EXIT_REFUSED,
-  EXIT_USAGE,
   parseBootstrapAdminArgs,
   runBootstrapAdmin,
-  type BootstrapAdminIo
+  type BootstrapAdminHooks,
+  type BootstrapAdminIo,
+  type ParsedBootstrapArgs
 } from '../scripts/bootstrap-admin.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) {
+if (!/^postgresql:\/\/[^/@]+:[^/@]+@127\.0\.0\.1:5434\/kanei_crm_mvp_test$/.test(databaseUrl)) {
   throw new Error('bootstrap integration tests require kanei_crm_mvp_test');
 }
 const databaseName = 'kanei_crm_mvp_test';
@@ -22,19 +23,35 @@ const { db, pool } = createDatabase(databaseUrl);
 let app: ReturnType<typeof createApp>;
 let counter = 0;
 const loginName = () => `bootstrap-${Date.now().toString(36)}-${++counter}`;
+const wait = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-function io(): { sink: BootstrapAdminIo; stdout: string[]; stderr: string[] } {
+function io(stdoutIsTTY = true): { sink: BootstrapAdminIo; stdout: string[]; stderr: string[] } {
   const stdout: string[] = [];
   const stderr: string[] = [];
   return {
     sink: {
-      stdoutIsTTY: false,
+      stdoutIsTTY,
       stdout: (line) => stdout.push(line),
       stderr: (line) => stderr.push(line)
     },
     stdout,
     stderr
   };
+}
+
+function parsedArgs(input: {
+  databaseUrl?: string;
+  confirmDatabase?: string;
+  username?: string;
+  displayName?: string;
+}): ParsedBootstrapArgs {
+  const parsed = parseBootstrapAdminArgs([
+    '--confirm-database', input.confirmDatabase ?? databaseName,
+    '--login-name', input.username ?? loginName(),
+    '--display-name', input.displayName ?? '試験代表'
+  ], { DATABASE_URL: input.databaseUrl ?? databaseUrl });
+  if (!parsed.ok) throw new Error(parsed.message);
+  return parsed.args;
 }
 
 async function resetUsers() {
@@ -104,16 +121,42 @@ afterAll(async () => {
 });
 
 describe('bootstrap admin argument safety', () => {
-  it('requires an explicit DATABASE_URL and does not fall back to the demo target', () => {
-    const parsed = parseBootstrapAdminArgs(
-      ['--confirm-database', 'prod', '--login-name', 'ceo', '--display-name', '代表'],
-      {}
-    );
-    expect(parsed).toEqual({ ok: false, message: 'DATABASE_URL が指定されていません。既定のあて先には決して接しません' });
+  it('requires a complete query-free DATABASE_URL and rejects PG environment fallbacks', () => {
+    const valid = 'postgresql://user:pass@db.example:5434/target';
+    const values: Array<string> = [
+      'postgresql://user:pass@db.example/target',
+      'postgresql://user:pass@:5434/target',
+      'postgresql://:pass@db.example:5434/target',
+      'postgresql://user:pass@db.example:5434/',
+      'postgresql://user:pass@db.example:5434/target?host=other.example',
+      'postgresql://user:pass@db.example:5434/target?port=5439',
+      'postgresql://user:pass@db.example:5434/target?user=nobody',
+      'postgresql://user:pass@db.example:5434/target?database=other',
+      'postgresql://user:pass@db.example:5434/target?sslmode=require',
+      'postgresql://user:pass@db.example:5434/target?',
+      'postgresql://user:pass@db.example:5434/target#after',
+      ' postgresql://user:pass@db.example:5434/target',
+      'postgresql://user:pass@db.example:5434/target ',
+      'postgresql://user:pass@%2Fvar%2Frun:5434/target',
+      'postgresql://user:pass@db.example:5434/a/b',
+      'postgresql://user:pass@db.example:5434/%2F'
+    ];
+    for (const databaseUrl of values) {
+      const parsed = parseBootstrapAdminArgs([
+        '--confirm-database', 'target', '--login-name', 'ceo', '--display-name', '代表'
+      ], { DATABASE_URL: databaseUrl });
+      expect(parsed.ok, databaseUrl).toBe(false);
+    }
+    for (const name of ['PGHOST', 'PGPORT', 'PGUSER', 'PGDATABASE', 'PGPASSWORD', 'PGSERVICE']) {
+      const parsed = parseBootstrapAdminArgs([
+        '--confirm-database', 'target', '--login-name', 'ceo', '--display-name', '代表'
+      ], { DATABASE_URL: valid, [name]: 'operator-unwanted-value' });
+      expect(parsed.ok, name).toBe(false);
+    }
   });
 
   it('rejects unknown arguments and missing confirmation or shared input definitions', () => {
-    const env = { DATABASE_URL: 'postgresql://kanei@127.0.0.1:5434/kanei_crm_mvp_test' };
+    const env = { DATABASE_URL: databaseUrl };
     expect(parseBootstrapAdminArgs(['--unexpected'], env).ok).toBe(false);
     expect(parseBootstrapAdminArgs(['--login-name', 'ceo', '--display-name', '代表'], env).ok).toBe(false);
     expect(parseBootstrapAdminArgs(
@@ -130,32 +173,50 @@ describe('bootstrap admin argument safety', () => {
     ).ok).toBe(false);
   });
 
+  it('rejects a flag swallowed as a value, duplicate value arguments, and empty values', () => {
+    const env = { DATABASE_URL: databaseUrl };
+    const swallowed = ['--confirm-database', 'target', '--login-name', '--display-name', '代表'];
+    expect(parseBootstrapAdminArgs(swallowed, env).ok).toBe(false);
+    for (const name of ['--confirm-database', '--login-name', '--display-name']) {
+      const duplicated = ['--confirm-database', 'target', '--login-name', 'ceo', '--display-name', '代表'];
+      const index = duplicated.indexOf(name);
+      duplicated.splice(index, 0, name, name === '--confirm-database' ? 'other' : 'other-value');
+      expect(parseBootstrapAdminArgs(duplicated, env).ok).toBe(false);
+      const empty = ['--confirm-database', 'target', '--login-name', 'ceo', '--display-name', '代表'];
+      empty[empty.indexOf(name) + 1] = '';
+      expect(parseBootstrapAdminArgs(empty, env).ok).toBe(false);
+      const missing = ['--confirm-database', 'target', '--login-name', 'ceo', '--display-name', '代表'];
+      missing.splice(missing.indexOf(name), 1);
+      expect(parseBootstrapAdminArgs(missing, env).ok).toBe(false);
+    }
+  });
+
   it('refuses when the confirmed database differs before opening the database', async () => {
-    const outcome = await runBootstrapAdmin({
-      databaseUrl: 'postgresql://kanei@127.0.0.1:5434/not-this-database',
-      confirmDatabase: databaseName,
-      username: 'ceo',
-      displayName: '代表',
-      allowStdoutRedirect: true
-    }, io().sink);
+    const captured = io();
+    const outcome = await runBootstrapAdmin(
+      parsedArgs({ databaseUrl: 'postgresql://user:pass@127.0.0.1:5434/not-this-database' }),
+      captured.sink
+    );
     expect(outcome).toEqual({ kind: 'refused', message: 'DATABASE_URL の DB 名が --confirm-database と一致しません' });
+    expect(captured.stdout).toEqual([]);
+    expect((await adminRows()).rows).toHaveLength(0);
   });
 });
 
 describe('bootstrap admin real database behavior', () => {
-  it('refuses redirected stdout unless the operator explicitly allows it', async () => {
+  it('passes only the already-displayed connection fields to the database client', () => {
+    const source = readFileSync(new URL('../scripts/bootstrap-admin.ts', import.meta.url), 'utf8');
+    expect(source).toContain('createDatabase(args.connection)');
+    expect(source).not.toContain('connectionString:');
+  });
+
+  it('always refuses a non-TTY stdout before opening the database', async () => {
     await resetUsers();
-    const captured = io();
-    const outcome = await runBootstrapAdmin({
-      databaseUrl,
-      confirmDatabase: databaseName,
-      username: loginName(),
-      displayName: '端末外代表',
-      allowStdoutRedirect: false
-    }, captured.sink);
+    const captured = io(false);
+    const outcome = await runBootstrapAdmin(parsedArgs({ displayName: '端末外代表' }), captured.sink);
     expect(outcome).toEqual({
       kind: 'refused',
-      message: '標準出力が端末ではありません。はじめのパスワードを保存する場合は --allow-stdout-redirect を明示してください'
+      message: '標準出力が端末ではありません。DB には接せずに止まります'
     });
     expect(captured.stdout).toEqual([]);
     expect((await adminRows()).rows).toHaveLength(0);
@@ -166,14 +227,8 @@ describe('bootstrap admin real database behavior', () => {
     const staff = await insertUser('staff');
     const captured = io();
     const username = loginName();
-    const outcome = await runBootstrapAdmin({
-      databaseUrl,
-      confirmDatabase: databaseName,
-      username,
-      displayName: '初期代表',
-      allowStdoutRedirect: true
-    }, captured.sink);
-    expect(outcome.kind, JSON.stringify(captured.stderr)).toBe('created');
+    const outcome = await runBootstrapAdmin(parsedArgs({ username, displayName: '初期代表' }), captured.sink);
+    expect(outcome.kind, captured.stderr.join('\n')).toBe('created');
     if (outcome.kind !== 'created') return;
 
     expect(outcome.password).toMatch(/^[A-Za-z0-9_-]{24}$/);
@@ -204,7 +259,6 @@ describe('bootstrap admin real database behavior', () => {
     const serialized = JSON.stringify(events[0]);
     expect(serialized).not.toContain(outcome.password);
     const storedHash = await pool.query('select password_hash from users where id = $1', [admin.id]);
-    expect(storedHash.rows[0]).toHaveProperty('password_hash');
     expect(serialized).not.toContain((storedHash.rows[0] as { password_hash: string }).password_hash);
     expect(staff.id).not.toBe(admin.id);
 
@@ -212,6 +266,37 @@ describe('bootstrap admin real database behavior', () => {
     expect(loginAnswer.status).toBe(201);
     expect(loginAnswer.body).toMatchObject({ id: admin.id, role: 'admin', displayName: '初期代表' });
     expect(loginAnswer.setCookie).toContain(`${SESSION_COOKIE}=`);
+  });
+
+  it('rolls back when synchronous stdout output fails', async () => {
+    await resetUsers();
+    const captured = io();
+    captured.sink.stdout = () => {
+      throw new Error('stdout write failed');
+    };
+    const outcome = await runBootstrapAdmin(parsedArgs({ displayName: '出力失敗代表' }), captured.sink);
+    expect(outcome).toEqual({ kind: 'db-failure', message: '標準出力に書けなかったため作成を取り消しました' });
+    expect(captured.stdout).toEqual([]);
+    expect((await adminRows()).rows).toHaveLength(0);
+    expect(await auditRows()).toHaveLength(0);
+  });
+
+  it('reports a displayed value invalid and rolls back when commit does not complete', async () => {
+    await resetUsers();
+    const captured = io();
+    const hooks: BootstrapAdminHooks = {
+      beforeCommit: () => {
+        throw new Error('commit gate failed');
+      }
+    };
+    const outcome = await runBootstrapAdmin(parsedArgs({ displayName: '確定失敗代表' }), captured.sink, hooks);
+    expect(outcome).toEqual({
+      kind: 'db-failure',
+      message: 'いま表示された値は無効です。作成は取り消されたので、もう一度実行してください'
+    });
+    expect(captured.stdout).toHaveLength(1);
+    expect((await adminRows()).rows).toHaveLength(0);
+    expect(await auditRows()).toHaveLength(0);
   });
 
   it('refuses when any admin row exists, including suspended and soft-deleted admins', async () => {
@@ -225,13 +310,7 @@ describe('bootstrap admin real database behavior', () => {
       await insertUser('admin', state);
       const before = await adminRows();
       const captured = io();
-      const outcome = await runBootstrapAdmin({
-        databaseUrl,
-        confirmDatabase: databaseName,
-        username: loginName(),
-        displayName: '二重代表',
-        allowStdoutRedirect: true
-      }, captured.sink);
+      const outcome = await runBootstrapAdmin(parsedArgs({ displayName: '二重代表' }), captured.sink);
       expect(outcome).toEqual({ kind: 'refused', message: '代表アカウントが既にあるため何も書きません' });
       expect(captured.stdout).toEqual([]);
       const after = await adminRows();
@@ -244,36 +323,60 @@ describe('bootstrap admin real database behavior', () => {
   it('refuses a login name already used by staff without writing', async () => {
     const staff = await insertUser('staff');
     const captured = io();
-    const outcome = await runBootstrapAdmin({
-      databaseUrl,
-      confirmDatabase: databaseName,
+    const outcome = await runBootstrapAdmin(parsedArgs({
       username: staff.username.toUpperCase(),
-      displayName: '重複代表',
-      allowStdoutRedirect: true
-    }, captured.sink);
+      displayName: '重複代表'
+    }), captured.sink);
     expect(outcome).toEqual({ kind: 'refused', message: 'このログイン名は既に使われています' });
     expect(captured.stdout).toEqual([]);
     expect((await adminRows()).rows).toHaveLength(0);
     expect(await auditRows()).toHaveLength(0);
   });
 
-  it('serializes simultaneous bootstraps so exactly one admin lands', async () => {
-    const makeRun = (username: string) => runBootstrapAdmin({
-      databaseUrl,
-      confirmDatabase: databaseName,
-      username,
-      displayName: '並行代表',
-      allowStdoutRedirect: true
-    }, io().sink);
-    const results = await Promise.all([
-      makeRun(loginName()),
-      makeRun(loginName()),
-      makeRun(loginName())
+  it('makes a second bootstrap wait behind the transaction lock held after the admin check', async () => {
+    let releaseFirst: (() => void) | undefined = () => undefined;
+    const firstEntered = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let releaseSecondAttempt: (() => void) | undefined = () => undefined;
+    const secondAttempted = new Promise<void>((resolve) => { releaseSecondAttempt = resolve; });
+    const first = runBootstrapAdmin(parsedArgs({ username: loginName(), displayName: '1本め代表' }), io().sink, {
+      afterAdminCheck: async () => {
+        releaseFirst?.();
+        await new Promise<void>((resolve) => { releaseFirst = resolve; });
+      }
+    });
+    await firstEntered;
+
+    const second = runBootstrapAdmin(parsedArgs({ username: loginName(), displayName: '2本め代表' }), io().sink, {
+      beforeBootstrapLock: async () => {
+        releaseSecondAttempt?.();
+      }
+    });
+    await secondAttempted;
+
+    const secondStillWaiting = await Promise.race([
+      second.then(() => false, () => false),
+      wait(1_000).then(() => true)
     ]);
+    expect(secondStillWaiting).toBe(true);
+    releaseFirst?.();
+    const results = await Promise.all([first, second]);
     const created = results.filter((result) => result.kind === 'created');
     const refused = results.filter((result) => result.kind === 'refused');
     expect(created).toHaveLength(1);
-    expect(refused).toHaveLength(2);
+    expect(refused).toHaveLength(1);
+    expect(refused[0]).toMatchObject({ message: '代表アカウントが既にあるため何も書きません' });
+    expect((await adminRows()).rows).toHaveLength(1);
+    expect(await auditRows()).toHaveLength(1);
+  });
+
+  it('serializes ten simultaneous bootstraps so exactly one admin lands', async () => {
+    const results = await Promise.all(Array.from({ length: 10 }, async (_, index) => (
+      runBootstrapAdmin(parsedArgs({ username: loginName(), displayName: `並行代表${index + 1}` }), io().sink)
+    )));
+    const created = results.filter((result) => result.kind === 'created');
+    const refused = results.filter((result) => result.kind === 'refused');
+    expect(created).toHaveLength(1);
+    expect(refused).toHaveLength(9);
     expect(new Set(refused.map((result) => result.message))).toEqual(
       new Set(['代表アカウントが既にあるため何も書きません'])
     );

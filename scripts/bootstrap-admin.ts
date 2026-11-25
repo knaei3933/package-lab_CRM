@@ -1,7 +1,8 @@
+import { writeSync } from 'node:fs';
 import { generateInitialPassword, hashPassword } from '../apps/api/src/password.js';
 import { parseDisplayName, parseUsername } from '../apps/api/src/user-routes.js';
 import { checkSchemaPreflight } from '../apps/api/src/schema-preflight.js';
-import { createDatabase, users, uuidv7 } from '../packages/db/src/index.js';
+import { createDatabase, users, uuidv7, type DatabaseConnection } from '../packages/db/src/index.js';
 import { auditEvents } from '../packages/db/src/schema.js';
 import { eq, sql } from 'drizzle-orm';
 
@@ -19,22 +20,29 @@ export interface BootstrapAdminIo {
   stderr: (line: string) => void;
 }
 
+/** Test seams only. Production callers use the default no-op hooks. */
+export interface BootstrapAdminHooks {
+  beforeBootstrapLock?: () => Promise<void> | void;
+  afterAdminCheck?: () => Promise<void> | void;
+  beforeCommit?: () => Promise<void> | void;
+}
+
 export interface ParsedBootstrapArgs {
-  databaseUrl: string;
   confirmDatabase: string;
   username: string;
   displayName: string;
-  allowStdoutRedirect: boolean;
+  connection: DatabaseConnection;
 }
 
 type ParsedArgs =
   | { ok: true; args: ParsedBootstrapArgs }
   | { ok: false; message: string };
 
-interface DatabaseTarget {
+interface ParsedDatabaseTarget {
   host: string;
-  port: string;
+  port: number;
   database: string;
+  connection: DatabaseConnection;
 }
 
 type RunOutcome =
@@ -42,7 +50,24 @@ type RunOutcome =
   | { kind: 'refused'; message: string }
   | { kind: 'db-failure'; message: string };
 
-function parseDatabaseTarget(databaseUrl: string): { ok: true; target: DatabaseTarget } | { ok: false } {
+export function findBlockedPgEnvironment(env: Record<string, string | undefined>): string[] {
+  return Object.keys(env)
+    .filter((name) => name.startsWith('PG') && env[name] !== undefined)
+    .sort();
+}
+
+function decode(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
+function parseDatabaseTarget(databaseUrl: string): { ok: true; target: ParsedDatabaseTarget } | { ok: false } {
+  // URL normalizes insignificant whitespace, but an operator-visible URL must
+  // be exactly what was intended. A stray ? or # is rejected even when empty.
+  if (databaseUrl !== databaseUrl.trim() || /[?#]/.test(databaseUrl)) return { ok: false };
   let url: URL;
   try {
     url = new URL(databaseUrl);
@@ -50,104 +75,128 @@ function parseDatabaseTarget(databaseUrl: string): { ok: true; target: DatabaseT
     return { ok: false };
   }
   if (url.protocol !== 'postgresql:' && url.protocol !== 'postgres:') return { ok: false };
-  let database: string;
-  try {
-    database = decodeURIComponent(url.pathname.replace(/^\/?/, ''));
-  } catch {
-    return { ok: false };
-  }
-  if (!database || /[\u0000-\u001f\u007f]/.test(database)) return { ok: false };
+  if (!url.hostname || !url.port || !url.username || url.pathname.length <= 1) return { ok: false };
+
+  let host = decode(url.hostname);
+  const database = decode(url.pathname.slice(1));
+  const user = decode(url.username);
+  const password = decode(url.password);
+  if (host === null || database === null || user === null || password === null) return { ok: false };
+  // Unix-socket destinations are deliberately not supported. IPv6 was displayed
+  // by URL in brackets; connect with the address form instead.
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  if (!host || host.startsWith('/') || !database || database.includes('/')) return { ok: false };
+  if (/[\u0000-\u001f\u007f]/.test(database)) return { ok: false };
+
+  const port = Number(url.port);
+  if (!Number.isInteger(port) || port <= 0 || port > 65_535) return { ok: false };
   return {
     ok: true,
     target: {
-      host: url.hostname,
-      port: url.port || '5432',
-      database
+      host,
+      port,
+      database,
+      connection: { host, port, user, password, database }
     }
   };
-}
-
-function readFlag(arguments_: readonly string[], name: string): string | undefined {
-  const index = arguments_.indexOf(name);
-  if (index < 0) return undefined;
-  return arguments_[index + 1];
-}
-
-function hasFlag(arguments_: readonly string[], name: string): boolean {
-  return arguments_.includes(name);
 }
 
 export function parseBootstrapAdminArgs(
   arguments_: readonly string[],
   env: Record<string, string | undefined>,
 ): ParsedArgs {
-  const valueNames = ['--confirm-database', '--login-name', '--display-name'];
-  const allowed = new Set([...valueNames, '--allow-stdout-redirect']);
-  const unknown = arguments_.filter((argument, index) => {
-    if (valueNames.includes(argument)) {
-      arguments_.slice(index + 1, index + 2).forEach(() => undefined);
-      return false;
+  const blockedPgEnvironment = findBlockedPgEnvironment(env);
+  if (blockedPgEnvironment.length > 0) {
+    return {
+      ok: false,
+      message: `PG で始まる環境変数は使えません: ${blockedPgEnvironment.join(', ')}。DATABASE_URL だけを明示してください`
+    };
+  }
+
+  const valueNames = new Set(['--confirm-database', '--login-name', '--display-name']);
+  const seen = new Set<string>();
+  const values = new Map<string, string>();
+  for (let index = 0; index < arguments_.length; index += 1) {
+    const name = arguments_[index];
+    if (name === undefined || !valueNames.has(name)) {
+      return {
+        ok: false,
+        message: '使い方: npm run db:bootstrap-admin -- --confirm-database <DB名> --login-name <ログイン名> --display-name <表示名>'
+      };
     }
-    return !allowed.has(argument) && !valueNames.includes(arguments_[index - 1] ?? '');
-  });
-  if (unknown.length > 0) {
-    return { ok: false, message: '使い方: npm run db:bootstrap-admin -- --confirm-database <DB名> --login-name <ログイン名> --display-name <表示名> [--allow-stdout-redirect]' };
+    if (seen.has(name)) {
+      return { ok: false, message: `${name} は一度だけ指定してください` };
+    }
+    const value = arguments_[index + 1];
+    if (value === undefined || value === '' || value.startsWith('--')) {
+      return { ok: false, message: `${name} の値を 1 つ指定してください` };
+    }
+    seen.add(name);
+    values.set(name, value);
+    index += 1;
   }
 
   const databaseUrl = env.DATABASE_URL;
   if (!databaseUrl) {
     return { ok: false, message: 'DATABASE_URL が指定されていません。既定のあて先には決して接しません' };
   }
-  const confirmDatabase = readFlag(arguments_, '--confirm-database');
-  if (!confirmDatabase) {
+  const target = parseDatabaseTarget(databaseUrl);
+  if (!target.ok) {
+    return { ok: false, message: 'DATABASE_URL には query / fragment なしの host・port・user・database が全部必要です' };
+  }
+
+  const confirmDatabase = values.get('--confirm-database');
+  if (confirmDatabase === undefined) {
     return { ok: false, message: '--confirm-database <DB名> が必要です' };
   }
-  const username = parseUsername(readFlag(arguments_, '--login-name'));
+  const username = parseUsername(values.get('--login-name') as string | undefined);
   if (!username.ok) {
     return { ok: false, message: '--login-name はユーザー作成と同じ検査に一致する必要があります' };
   }
-  const displayName = parseDisplayName(readFlag(arguments_, '--display-name'));
+  const displayName = parseDisplayName(values.get('--display-name') as string | undefined);
   if (!displayName.ok) {
     return { ok: false, message: '--display-name はユーザー作成と同じ検査に一致する必要があります' };
-  }
-  const target = parseDatabaseTarget(databaseUrl);
-  if (!target.ok) {
-    return { ok: false, message: 'DATABASE_URL の形が正しくありません; 接続内容は出力していません' };
   }
   return {
     ok: true,
     args: {
-      databaseUrl,
       confirmDatabase,
       username: username.value,
       displayName: displayName.value,
-      allowStdoutRedirect: hasFlag(arguments_, '--allow-stdout-redirect')
+      connection: target.target.connection
     }
   };
 }
 
-function safeTargetLine(target: DatabaseTarget): string {
+function safeTargetLine(target: ParsedDatabaseTarget): string {
   return `あて先 host=${target.host} port=${target.port} database=${target.database} password=***`;
 }
 
 export async function runBootstrapAdmin(
   args: ParsedBootstrapArgs,
   io: BootstrapAdminIo,
+  hooks: BootstrapAdminHooks = {},
 ): Promise<RunOutcome> {
-  const target = parseDatabaseTarget(args.databaseUrl);
-  if (!target.ok) return { kind: 'refused', message: 'DATABASE_URL の形が正しくありません' };
-  if (target.target.database !== args.confirmDatabase) {
+  if (args.connection.database !== args.confirmDatabase) {
     return { kind: 'refused', message: 'DATABASE_URL の DB 名が --confirm-database と一致しません' };
   }
-  if (!io.stdoutIsTTY && !args.allowStdoutRedirect) {
+  if (!io.stdoutIsTTY) {
     return {
       kind: 'refused',
-      message: '標準出力が端末ではありません。はじめのパスワードを保存する場合は --allow-stdout-redirect を明示してください'
+      message: '標準出力が端末ではありません。DB には接せずに止まります'
     };
   }
 
-  io.stderr(safeTargetLine(target.target));
-  const { db, pool } = createDatabase(args.databaseUrl);
+  io.stderr(safeTargetLine({
+    host: args.connection.host,
+    port: args.connection.port,
+    database: args.connection.database,
+    connection: args.connection
+  }));
+  const { db, pool } = createDatabase(args.connection);
+  let passwordWriteWasAttempted = false;
+  let passwordWasWritten = false;
+  let transactionWasCommitted = false;
   try {
     const schema = await checkSchemaPreflight(db);
     if (!schema.ok) {
@@ -159,6 +208,7 @@ export async function runBootstrapAdmin(
     const passwordHash = await hashPassword(password);
     const userId = uuidv7(now);
     const result = await db.transaction(async (tx) => {
+      await hooks.beforeBootstrapLock?.();
       // Bootstrap runs are globally serialized. The count sees every admin role,
       // including suspended and soft-deleted rows, and is the only write gate.
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${BOOTSTRAP_LOCK}, 215471))`);
@@ -167,6 +217,7 @@ export async function runBootstrapAdmin(
         .where(eq(users.role, 'admin'))
         .limit(1);
       if (admin) return { kind: 'refused' as const, message: '代表アカウントが既にあるため何も書きません' };
+      await hooks.afterAdminCheck?.();
 
       const loginKey = args.username.toLowerCase();
       const [existing] = await tx.select({ id: users.id })
@@ -203,43 +254,77 @@ export async function runBootstrapAdmin(
         occurredAt: now,
         requestMetadata: { operation: 'bootstrap-admin' }
       });
+
+      // A TTY is mandatory. writeSync in main makes completion observable before
+      // the callback returns, so a failed display rolls this transaction back.
+      passwordWriteWasAttempted = true;
+      io.stdout(password);
+      passwordWasWritten = true;
+      await hooks.beforeCommit?.();
       return { kind: 'created' as const, userId };
     });
+    transactionWasCommitted = true;
     if (result.kind === 'refused') return { kind: 'refused', message: result.message };
-    await pool.end();
-    io.stdout(password);
     return { kind: 'created', password, userId: result.userId };
   } catch (error) {
     const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
       ? error.code
       : 'UNKNOWN';
+    if (passwordWasWritten && !transactionWasCommitted) {
+      return {
+        kind: 'db-failure',
+        message: 'いま表示された値は無効です。作成は取り消されたので、もう一度実行してください'
+      };
+    }
+    if (passwordWriteWasAttempted && !passwordWasWritten) {
+      return { kind: 'db-failure', message: '標準出力に書けなかったため作成を取り消しました' };
+    }
+    if (passwordWasWritten && transactionWasCommitted) {
+      return { kind: 'db-failure', message: `DB 操作は確定しましたが、あと処理に失敗しました (code=${code})` };
+    }
     return { kind: 'db-failure', message: `DB 操作に失敗しました (code=${code})` };
   } finally {
-    // A normal path already closed the pool; failure paths must not leave handles.
     await pool.end().catch(() => undefined);
   }
 }
 
-export async function main(arguments_: readonly string[]): Promise<number> {
+export async function mainWithIo(
+  arguments_: readonly string[],
+  io: BootstrapAdminIo,
+): Promise<number> {
   const parsed = parseBootstrapAdminArgs(arguments_, process.env);
   if (!parsed.ok) {
-    process.stderr.write(`${parsed.message}\n`);
+    io.stderr(parsed.message);
     return EXIT_USAGE;
   }
-  const outcome = await runBootstrapAdmin(parsed.args, {
-    stdoutIsTTY: Boolean(process.stdout.isTTY),
-    stdout: (line) => process.stdout.write(`${line}\n`),
-    stderr: (line) => process.stderr.write(`${line}\n`)
-  });
+  const outcome = await runBootstrapAdmin(parsed.args, io);
   if (outcome.kind === 'refused') {
-    process.stderr.write(`${outcome.message}\n`);
+    io.stderr(outcome.message);
     return EXIT_REFUSED;
   }
   if (outcome.kind === 'db-failure') {
-    process.stderr.write(`${outcome.message}\n`);
+    io.stderr(outcome.message);
     return EXIT_DB_FAILURE;
   }
   return EXIT_OK;
+}
+
+function writeAllStdout(line: string): void {
+  const encoded = Buffer.from(`${line}\n`, 'utf8');
+  let offset = 0;
+  while (offset < encoded.length) {
+    const written = writeSync(1, encoded, offset, encoded.length - offset);
+    if (written <= 0) throw new Error('stdout write did not progress');
+    offset += written;
+  }
+}
+
+export async function main(arguments_: readonly string[]): Promise<number> {
+  return mainWithIo(arguments_, {
+    stdoutIsTTY: Boolean(process.stdout.isTTY),
+    stdout: writeAllStdout,
+    stderr: (line) => process.stderr.write(`${line}\n`)
+  });
 }
 
 if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {

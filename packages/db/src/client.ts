@@ -106,6 +106,19 @@ export interface DatabaseOptions {
   max?: number;
 }
 
+/**
+ * The values an operator-facing command has already parsed and displayed.
+ * Passing these directly (never a connection string) keeps PG* environment
+ * fallbacks from changing the target shown to the operator.
+ */
+export interface DatabaseConnection {
+  host: string;
+  port: number;
+  user: string;
+  password: string;
+  database: string;
+}
+
 function positiveIntegerFromEnv(name: string): number | undefined {
   const raw = process.env[name];
   if (raw === undefined || raw.trim() === '') return undefined;
@@ -113,9 +126,10 @@ function positiveIntegerFromEnv(name: string): number | undefined {
   return Number.isInteger(value) && value > 0 ? value : undefined;
 }
 
-export function createDatabase(databaseUrl: string, options: DatabaseOptions = {}) {
+export function createDatabase(databaseUrl: string | DatabaseConnection, options: DatabaseOptions = {}) {
+  const connection = typeof databaseUrl === 'string' ? { connectionString: databaseUrl } : databaseUrl;
   const pool = new Pool({
-    connectionString: databaseUrl,
+    ...connection,
     max: options.max ?? 10,
     connectionTimeoutMillis: options.connectionTimeoutMillis
       ?? positiveIntegerFromEnv('DB_CONNECT_TIMEOUT_MS')
