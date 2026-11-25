@@ -93,6 +93,8 @@ Web はこの `code` で辞書を引いてください。表にないコード�
 | `PAYMENT_TERMS_CHANGED` | 409 | 承認画面を開いた後に支払条件が変更されました。最新の支払条件を確認してから、もう一度承認してください |  |
 | `PAYMENT_GATE_UNSATISFIED` | 422 | 支払条件が「未定」のため代表承認できません。フィルム発注の支払条件を「前払い」または「納品後払い」に変更してから承認してください | `paymentTerms`。「この画面で支払条件を選ぶ」ボタン（PATCH /api/film-supply-orders/:orderId/payment-terms）を置く |
 | `PAYMENT_TERMS_UNDETERMINED` | 200 (warnings / attention) | 支払条件が「未定」です。代表承認の前に「前払い」または「納品後払い」を選んでください | 拒否ではない。遷移応答の `warnings[]` と GET /api/projects/:projectId/film-supply-orders の `attention[]` に入る。P4 server2: GET /api/representative-queue の `blocked[].reason` にも同じ `{ code, message }`（作成直後から、`CANCELLED`・`FILM_RECEIPT_ASSUMED_NO_ISSUE` 以外のすべての状態。`attention` と同じ規則 `paymentTermsAttention`） |
+| `PAYMENT_CONFIRMATION_ORDER_CANCELLED` | 422 | 取消で終了した発注には、入金確認を新しく記録できません | POST /api/film-supply-orders/:orderId/payment-confirmation。既存記録の取り消しはこの拒否を受けない |
+| `PAYMENT_CONFIRMATION_NOT_RECORDED` | 422 | 入金確認の記録がないため、取り消せません | DELETE /api/film-supply-orders/:orderId/payment-confirmation。記録済みに同じ DELETE を繰り返した 2 回目に出る |
 
 ## seven purchase orders / pre-order references
 

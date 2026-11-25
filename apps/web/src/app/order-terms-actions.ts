@@ -29,7 +29,7 @@ function refresh(): void {
   revalidatePath('/', 'layout');
 }
 
-async function send(formData: FormData, method: 'PATCH' | 'PUT', path: string, body: unknown): Promise<ActionState> {
+async function send(formData: FormData, method: 'PATCH' | 'PUT' | 'POST' | 'DELETE', path: string, body?: unknown): Promise<ActionState> {
   const result = await callApi(path, { method, body, idempotencyKey: idempotencyKeyOf(formData), expectedProjectId: writeProjectOf(formData) });
   if (result.ok) {
     refresh();
@@ -37,6 +37,56 @@ async function send(formData: FormData, method: 'PATCH' | 'PUT', path: string, b
   }
   // DELIVERY_TERMS_LOCKED: the paper was approved meanwhile — the screen is read again and shows the lock.
   if (refreshesListOn(result.code) || result.code === TERMS_LOCKED) refresh();
+  return refusalState(result);
+}
+
+/** 入金確認: POST …/payment-confirmation records the representative's fact only. */
+export async function confirmFilmPaymentAction(_prev: ActionState | null, formData: FormData): Promise<ActionState> {
+  const switched = await refuseIfProjectSwitched(formData);
+  if (switched) return switched;
+  const user = await loadSessionUser();
+  if (user?.role !== 'admin') {
+    const text = webErrorText('FORBIDDEN');
+    return { ok: false, message: text.message, messageKo: text.messageKo, code: 'FORBIDDEN' };
+  }
+  const orderId = field(formData, 'orderId');
+  if (orderId.length === 0) return { ok: false, message: 'フィルム発注が選択されていません。' };
+  const result = await callApi(`/api/film-supply-orders/${encodeURIComponent(orderId)}/payment-confirmation`, {
+    method: 'POST',
+    body: {},
+    idempotencyKey: idempotencyKeyOf(formData),
+    expectedProjectId: writeProjectOf(formData)
+  });
+  if (result.ok) {
+    refresh();
+    const changed = typeof (result.data as { changed?: unknown } | null)?.changed === 'boolean'
+      ? (result.data as { changed: boolean }).changed
+      : true;
+    return { ok: true, message: changed ? '入金確認を記録しました。' : '変更がありません。', changedId: orderId };
+  }
+  return refusalState(result);
+}
+
+/** 入金確認の取り消し: DELETE …/payment-confirmation, append-only audit. */
+export async function revokeFilmPaymentAction(_prev: ActionState | null, formData: FormData): Promise<ActionState> {
+  const switched = await refuseIfProjectSwitched(formData);
+  if (switched) return switched;
+  const user = await loadSessionUser();
+  if (user?.role !== 'admin') {
+    const text = webErrorText('FORBIDDEN');
+    return { ok: false, message: text.message, messageKo: text.messageKo, code: 'FORBIDDEN' };
+  }
+  const orderId = field(formData, 'orderId');
+  if (orderId.length === 0) return { ok: false, message: 'フィルム発注が選択されていません。' };
+  const result = await callApi(`/api/film-supply-orders/${encodeURIComponent(orderId)}/payment-confirmation`, {
+    method: 'DELETE',
+    idempotencyKey: idempotencyKeyOf(formData),
+    expectedProjectId: writeProjectOf(formData)
+  });
+  if (result.ok) {
+    refresh();
+    return { ok: true, message: '入金確認の記録を取り消しました。', changedId: orderId };
+  }
   return refusalState(result);
 }
 

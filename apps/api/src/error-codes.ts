@@ -72,6 +72,8 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
   PAYMENT_TERMS_CHANGED: '承認画面を開いた後に支払条件が変更されました。最新の支払条件を確認してから、もう一度承認してください',
   PAYMENT_GATE_UNSATISFIED: '支払条件が「未定」のため代表承認できません。フィルム発注の支払条件を「前払い」または「納品後払い」に変更してから承認してください',
   PAYMENT_TERMS_UNDETERMINED: '支払条件が「未定」です。代表承認の前に「前払い」または「納品後払い」を選んでください',
+  PAYMENT_CONFIRMATION_ORDER_CANCELLED: '取消で終了した発注には、入金確認を新しく記録できません',
+  PAYMENT_CONFIRMATION_NOT_RECORDED: '入金確認の記録がないため、取り消せません',
 
   // ---- seven purchase orders / pre-order references
   PO_NUMBER_REQUIRED: '発注番号を入力してください',
