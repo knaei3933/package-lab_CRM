@@ -27,3 +27,27 @@
   align-items: center;
   min-height: 44px;
 }
+
+.p7-proj .form-actions button,
+.project-choice-list .form-actions button {
+  min-height: 44px;
+}
+.p7-proj .p1-section-title,
+.p7-proj .p1-muted {
+  overflow-wrap: anywhere;
+}
+.project-choice-list li {
+  display: grid;
+  align-content: start;
+  gap: var(--space-2, 8px);
+}
+.project-choice-list .p2-maker-tag--off {
+  align-self: start;
+  min-height: 32px;
+  display: inline-flex;
+  align-items: center;
+}
+@media (max-width: 420px) {
+  .project-choice-list { grid-template-columns: minmax(0, 1fr); }
+  .p7-proj .form-row { display: grid; grid-template-columns: minmax(0, 1fr); }
+}

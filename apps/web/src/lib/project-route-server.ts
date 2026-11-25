@@ -23,7 +23,10 @@ export async function resolveRouteProject(segment: string): Promise<RouteProject
   const session = await loadSession();
   if (session.kind !== 'user') return { kind: 'no-session', session };
   const code = decodeRouteCode(segment);
-  const list = await loadSelectableProjectList();
+  // A formerly open project must remain readable at its old address. Admin asks
+  // the list to include stopped rows; other roles keep their default list, and
+  // the API's per-project permission still decides the read.
+  const list = await loadSelectableProjectList(session.user.role === 'admin');
   if (list.error) return { kind: 'list-failed', error: list.error };
   const project = code ? list.projects.find((candidate) => candidate.code === code) : undefined;
   return project

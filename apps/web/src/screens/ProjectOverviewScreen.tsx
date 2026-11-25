@@ -5,6 +5,7 @@ import { Heading } from '@astryxdesign/core/Heading';
 import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
 import { AstryxIsland } from '../components/AstryxIsland';
+import { ProjectArchivedBanner, ProjectLifecyclePanel } from '../components/ProjectLifecycle';
 import { ProjectAssignmentsPanel } from '../components/ProjectAssignmentsPanel';
 import { ProjectUnavailable } from '../components/ProjectUnavailable';
 import { RepresentativeQueuePanel } from '../components/RepresentativeQueue';
@@ -46,7 +47,7 @@ async function assignmentsFor(projectId: string) {
  * order's own screen (R21), then what is waiting, what is stuck and the latest
  * records. Every item opens the order (or the list) inside this project.
  */
-export async function ProjectOverviewScreen({ projectId, projectCode }: ProjectScreenProps) {
+export async function ProjectOverviewScreen({ projectId, projectCode, projectStatus }: ProjectScreenProps & { projectStatus?: string | undefined }) {
   const user = await loadSessionUser();
   if (!user) return null;
   const role = normalizeRole(user.role);
@@ -63,19 +64,25 @@ export async function ProjectOverviewScreen({ projectId, projectCode }: ProjectS
   const orderLinks = !orderScreenRefused(user.role);
   const view = buildDashboard({ role: user.role, workspace, boards, activity: data.activity, now: new Date(), projectCode });
   const projectName = workspace.project ? `${workspace.project.code}（${workspace.project.name}）` : null;
+  const archived = projectStatus === 'ARCHIVED';
 
   return (
     <AstryxIsland>
       <VStack as="section" gap={5}>
         <VStack gap={2}>
           <Heading level={1}>{projectName ?? projectCode}</Heading>
+          {archived ? <ProjectArchivedBanner /> : null}
           {workspace.error ? <Banner status="error" title={workspace.error} /> : null}
         </VStack>
+
+        {user.role === 'admin' && projectStatus ? (
+          <ProjectLifecyclePanel projectId={projectId} code={projectCode} name={workspace.project?.name ?? projectCode} status={projectStatus} orderCount={workspace.filmOrders.length} />
+        ) : null}
 
         <section aria-labelledby="project-orders-title" className="p1-panel p1-orders">
           <div className="p1-orders-head">
             <h2 id="project-orders-title" className="p1-section-title">フィルム発注</h2>
-            {canRoleOperate(user.role, 'film_order:create') ? (
+            {!archived && canRoleOperate(user.role, 'film_order:create') ? (
               <Link className="p1-button p1-button--primary" href={newOrderPath(projectCode)}>新しいフィルム発注</Link>
             ) : null}
           </div>

@@ -645,8 +645,8 @@ export async function loadSelectableProjects(): Promise<ProjectSummary[]> {
  * and memoised per server request (React cache) so the layout's selector and
  * the queue share one GET /api/projects.
  */
-export const loadSelectableProjectList = cache(async (): Promise<{ projects: ProjectSummary[]; error: string | null }> => {
-  const result = await callApi<{ projects: ProjectSummary[] }>('/api/projects');
+export const loadSelectableProjectList = cache(async (includeArchived = false): Promise<{ projects: ProjectSummary[]; error: string | null }> => {
+  const result = await callApi<{ projects: ProjectSummary[] }>(includeArchived ? '/api/projects?includeArchived=true' : '/api/projects');
   if (!result.ok || !result.data) {
     return { projects: [], error: result.error ?? `案件の一覧を取得できませんでした（${result.status}）。` };
   }
