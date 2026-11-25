@@ -190,11 +190,18 @@ export const accounts = pgTable('accounts', {
   role: accountRole('role').notNull(),
   externalCode: text('external_code').unique(),
   contactEmail: text('contact_email'),
+  // P7: the customer's postal code, address and telephone (all optional; the representative reads and writes them).
+  postalCode: text('postal_code'),
+  address: text('address'),
+  phone: text('phone'),
   isActive: boolean('is_active').notNull().default(true),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   deletedAt: timestamp('deleted_at', { withTimezone: true })
 }, (table) => [
+  check('accounts_postal_code_shape', sql`${table.postalCode} is null or ${table.postalCode} ~ '^[0-9]{3}-[0-9]{4}$'`),
+  check('accounts_address_length', sql`${table.address} is null or char_length(${table.address}) between 1 and 300`),
+  check('accounts_phone_length', sql`${table.phone} is null or char_length(${table.phone}) between 6 and 20`),
   unique('accounts_active_role_name_unique').on(table.name, table.role),
   index('accounts_role_idx').on(table.role)
 ]);

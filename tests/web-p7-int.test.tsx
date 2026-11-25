@@ -1,0 +1,161 @@
+import type { ReactNode } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+/**
+ * P7: the web half of 顧客の作成と住所・郵便番号・電話 (/partners). The real components and server actions
+ * render with the API mocked at callApi (the API decides; tests/p7-int.test.ts pins the server on a real DB).
+ */
+const session = vi.hoisted(() => ({
+  user: null as { id: string; role: string; displayName?: string | null } | null,
+  projects: [] as Array<{ id: string; code: string; name: string; status: string }>
+}));
+const callApi = vi.hoisted(() => vi.fn());
+const revalidatePath = vi.hoisted(() => vi.fn());
+vi.mock('../apps/web/src/lib/api.js', () => ({
+  SESSION_COOKIE: 'kanei_mvp_session',
+  PROJECT_COOKIE: 'kanei_web_project',
+  apiBaseUrl: 'http://api.test',
+  apiTimeoutMs: () => 10_000,
+  readSessionToken: async () => 'token',
+  readSelectedProjectId: async () => null,
+  loadSessionUser: async () => session.user,
+  loadSession: async () => (session.user ? { kind: 'user', user: session.user } : { kind: 'anonymous' }),
+  callApi: (...args: unknown[]) => callApi(...args)
+}));
+vi.mock('next/cache', () => ({ revalidatePath }));
+vi.mock('next/headers', () => ({
+  cookies: async () => ({ get: () => undefined, set: () => undefined, delete: () => undefined }),
+  headers: async () => ({ get: () => null })
+}));
+vi.mock('next/navigation', () => ({
+  redirect: () => undefined,
+  usePathname: () => '/p/PRJ-1/o/FSO-1',
+  useRouter: () => ({ refresh: () => undefined, replace: () => undefined }),
+  useSearchParams: () => new URLSearchParams()
+}));
+
+const { RenderedContextProvider } = await import('../apps/web/src/components/RenderedContext.js');
+const { IDEMPOTENCY_FIELD, RENDERED_PROJECT_FIELD } = await import('../apps/web/src/lib/project-context.js');
+const partners = await import('../apps/web/src/components/PartnerContacts.js');
+const partnerLib = await import('../apps/web/src/lib/partner-contacts.js');
+const partnerActions = await import('../apps/web/src/app/partners/actions.js');
+const partnersPage = await import('../apps/web/src/app/partners/page.js');
+const auditHistory = await import('../apps/web/src/lib/audit-history.js');
+
+const HANGUL = /[ᄀ-ᇿ㄰-㆏가-힯]/;
+const KEY = '0f6c2c3e-9a51-4b8e-8d1c-2b7f1e6a9c02';
+const render = (node: ReactNode, showKorean = false) => renderToStaticMarkup(
+  <RenderedContextProvider value={{ projectId: 'project-a', showKorean }}>{node}</RenderedContextProvider>
+).replaceAll('<!-- -->', '');
+const visibleText = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+const submitLabels = (html: string) => [...html.matchAll(/<button type="submit"[^>]*>([\s\S]*?)<\/button>/g)]
+  .map((match) => match[1]!.replace(/<span class="visually-hidden">[\s\S]*?<\/span>/g, '').replace(/<[^>]+>/g, '').trim());
+const ok = (data: unknown = { id: 'row-1' }, status = 200) => ({ ok: true, status, data, error: null, errorKo: null, code: null, failure: null });
+const fail = (status: number, code: string, error = `dictionary text for ${code}`) => ({
+  ok: false, status, data: { code }, error, errorKo: null, code, failure: null
+});
+function form(entries: Record<string, string>, key: string | null = KEY): FormData {
+  const data = new FormData();
+  data.set(RENDERED_PROJECT_FIELD, 'project-a');
+  if (key) data.set(IDEMPOTENCY_FIELD, key);
+  for (const [name, value] of Object.entries(entries)) data.set(name, value);
+  return data;
+}
+
+const ID = '0f6c2c3e-9a51-4b8e-8d1c-2b7f1e6a9c10';
+const account = (over: Record<string, unknown> = {}) => ({
+  id: ID, name: '合成顧客', role: 'end_customer', externalCode: 'C-1', contactEmail: null, postalCode: '100-0005', address: '東京都千代田区丸の内1-2-3',
+  phone: '03-1234-5678', isActive: true, projectCodes: [], updatedAt: '2026-11-25T00:00:00Z', ...over
+});
+
+beforeEach(() => {
+  callApi.mockReset();
+  revalidatePath.mockReset();
+  session.user = { id: 'u-admin', role: 'admin' };
+});
+
+describe('P7 /partners screen', () => {
+  it('the representative gets an add form (name, code, postal code, address, phone) and per customer the profile, its edit form and the recent history; no Korean leaks into the ja-only render', async () => {
+    callApi.mockImplementation(async (url: string) => url.startsWith('/api/partner-accounts/history')
+      ? ok({ events: [{ id: 'e1', action: 'PARTNER_PROFILE_UPDATED', accountId: ID, accountName: '合成顧客', actorDisplayName: '合成代表', occurredAt: '2026-11-25T01:00:00Z',
+          beforeState: { phone: '03-0000-0000' }, afterState: { phone: '03-1234-5678' } },
+          { id: 'e0', action: 'PARTNER_ACCOUNT_CREATED', accountId: ID, accountName: '合成顧客', actorDisplayName: '合成代表', occurredAt: '2026-11-25T00:00:00Z', beforeState: null, afterState: { name: '合成顧客', postalCode: '100-0005' } }] })
+      : ok({ accounts: [account(), account({ id: '0f6c2c3e-9a51-4b8e-8d1c-2b7f1e6a9c11', name: '合成空', postalCode: null, address: null, phone: null })] }));
+    const html = render(await partnersPage.default());
+    const text = visibleText(html);
+    expect(text).toContain('顧客を追加する');
+    expect(text).toContain('〒100-0005 東京都千代田区丸の内1-2-3');
+    expect(text).toContain('電話: 03-1234-5678');
+    expect(text).toContain('住所・電話: 未登録');
+    expect(text).toContain('住所・電話などを変更');
+    expect(text).toContain('電話: 03-0000-0000 → 03-1234-5678');
+    expect(text).toContain('顧客を登録');
+    for (const name of ['name', 'externalCode', 'postalCode', 'address', 'phone']) expect(html, name).toContain(`name="${name}"`);
+    expect(html).toContain('value="100-0005"');
+    expect(submitLabels(html)).toEqual(['顧客を登録する', '連絡先を登録する', '住所・電話を保存する', '連絡先を登録する', '住所・電話を保存する']);
+    expect(HANGUL.test(html)).toBe(false);
+  });
+
+  it('a non-representative gets the notice and neither list nor history is asked for (no address can reach the markup)', async () => {
+    for (const role of ['staff', 'viewer', 'auditor']) {
+      session.user = { id: `u-${role}`, role };
+      const html = render(await partnersPage.default());
+      expect(visibleText(html), role).toContain('この画面は代表者だけが使います。');
+      expect(html).not.toContain('name="address"');
+    }
+    expect(callApi).not.toHaveBeenCalled();
+  });
+
+  it('a 403 from the list is the same notice (the API stays the gate); a failed history load shows a line, not an error page', async () => {
+    callApi.mockResolvedValue({ ok: false, status: 403, data: { code: 'CEO_ONLY' }, error: 'x', code: 'CEO_ONLY', failure: null });
+    expect(visibleText(render(await partnersPage.default()))).toContain('この画面は代表者だけが使います。');
+    callApi.mockImplementation(async (url: string) => (url.startsWith('/api/partner-accounts/history') ? fail(500, 'X') : ok({ accounts: [account()] })));
+    expect(visibleText(render(await partnersPage.default()))).toContain('履歴を読み込めませんでした。');
+  });
+
+  it('the account reader keeps the three fields and drops anything else typed wrong', () => {
+    expect(partnerLib.partnerAccountOf(account())).toMatchObject({ postalCode: '100-0005', address: '東京都千代田区丸の内1-2-3', phone: '03-1234-5678' });
+    expect(partnerLib.partnerAccountOf(account({ postalCode: 5, address: '', phone: null }))).toMatchObject({ postalCode: null, address: null, phone: null });
+  });
+});
+
+describe('P7 actions', () => {
+  it('create: refuses an empty / long name, a bad postal code and a bad phone before the API; a good form POSTs the normalised-by-API body with the form key and refreshes the list', async () => {
+    for (const entries of [{ name: '' }, { name: 'あ'.repeat(201) }, { name: 'X', postalCode: '123' }, { name: 'X', phone: 'abc' }, { name: 'X', address: 'a'.repeat(301) }, { name: 'X', externalCode: 'c'.repeat(65) }]) {
+      expect((await partnerActions.createPartnerAccountAction(null, form(entries))).ok, JSON.stringify(entries)).toBe(false);
+    }
+    expect(callApi).not.toHaveBeenCalled();
+    callApi.mockResolvedValue(ok({ id: ID, name: '新顧客' }, 201));
+    const result = await partnerActions.createPartnerAccountAction(null, form({ name: ' 新顧客 ', externalCode: '', postalCode: '１００−０００５', address: '東京都', phone: '03-1234-5678' }));
+    expect(result).toMatchObject({ ok: true, changedId: ID });
+    expect(callApi).toHaveBeenLastCalledWith('/api/partner-accounts', { method: 'POST', body: { name: '新顧客', externalCode: null, postalCode: '１００−０００５', address: '東京都', phone: '03-1234-5678' }, idempotencyKey: KEY });
+    expect(revalidatePath).toHaveBeenCalledWith('/partners');
+  });
+
+  it('create: the API\'s refusal (409 duplicate, 403) is shown, not swallowed', async () => {
+    callApi.mockResolvedValue(fail(409, 'PARTNER_ACCOUNT_DUPLICATE'));
+    const dup = await partnerActions.createPartnerAccountAction(null, form({ name: '同名' }));
+    expect(dup.ok).toBe(false);
+    callApi.mockResolvedValue(fail(403, 'CEO_ONLY'));
+    expect((await partnerActions.createPartnerAccountAction(null, form({ name: '同名' }))).ok).toBe(false);
+  });
+
+  it('edit: a blank field clears (null), a bad value or id is refused before the API, "no change" is said as such', async () => {
+    expect((await partnerActions.updatePartnerProfileAction(null, form({ accountId: 'x', phone: '03-1234-5678' }))).ok).toBe(false);
+    expect((await partnerActions.updatePartnerProfileAction(null, form({ accountId: ID, postalCode: '12' }))).ok).toBe(false);
+    expect(callApi).not.toHaveBeenCalled();
+    callApi.mockResolvedValue(ok({ id: ID, changed: true }));
+    const saved = await partnerActions.updatePartnerProfileAction(null, form({ accountId: ID, postalCode: '', address: '', phone: '03-1234-5678' }));
+    expect(saved.ok).toBe(true);
+    expect(callApi).toHaveBeenLastCalledWith(`/api/partner-accounts/${ID}/profile`, { method: 'PATCH', body: { postalCode: null, address: null, phone: '03-1234-5678' }, idempotencyKey: KEY });
+    callApi.mockResolvedValue(ok({ id: ID, changed: false }));
+    expect((await partnerActions.updatePartnerProfileAction(null, form({ accountId: ID, phone: '03-1234-5678' }))).message).toContain('変更はありません');
+  });
+});
+
+describe('P7 audit wording', () => {
+  it('the project history names the profile change for the representative', () => {
+    expect(auditHistory.AUDIT_ACTION_LABELS.PARTNER_PROFILE_UPDATED).toBe('取引先の住所・電話を変更');
+  });
+});

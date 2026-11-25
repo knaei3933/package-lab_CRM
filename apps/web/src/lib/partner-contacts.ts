@@ -15,6 +15,10 @@ export interface PartnerAccountView {
   role: 'end_customer' | 'seven';
   externalCode: string | null;
   contactEmail: string | null;
+  /** P7 (representative only): the customer's postal code, address and telephone. */
+  postalCode: string | null;
+  address: string | null;
+  phone: string | null;
   isActive: boolean;
   projectCodes: string[];
 }
@@ -31,6 +35,8 @@ export const PARTNER_ROLE_LABELS: Readonly<Record<PartnerAccountView['role'], st
   seven: 'セブン化学'
 };
 
+const str = (value: unknown): string | null => (typeof value === 'string' && value.length > 0 ? value : null);
+
 /** One answered account, or null when the shape is not the contract's (malformed rows are dropped). */
 export function partnerAccountOf(value: unknown): PartnerAccountView | null {
   if (typeof value !== 'object' || value === null) return null;
@@ -43,6 +49,9 @@ export function partnerAccountOf(value: unknown): PartnerAccountView | null {
     role: row.role,
     externalCode: typeof row.externalCode === 'string' && row.externalCode.length > 0 ? row.externalCode : null,
     contactEmail: typeof row.contactEmail === 'string' && row.contactEmail.length > 0 ? row.contactEmail : null,
+    postalCode: str(row.postalCode),
+    address: str(row.address),
+    phone: str(row.phone),
     isActive: row.isActive !== false,
     projectCodes: Array.isArray(row.projectCodes) ? row.projectCodes.filter((code): code is string => typeof code === 'string').slice(0, 20) : []
   };
@@ -68,4 +77,57 @@ export function isContactEmail(value: string): boolean {
 
 export function isPartnerAccountId(value: unknown): value is string {
   return typeof value === 'string' && UUID.test(value);
+}
+
+/** P7: the same shapes the API checks (the API decides; these only save a round trip). */
+export function normalizePostalCode(value: string): string | null {
+  const match = /^(\d{3})[-‐−ー]?(\d{4})$/.exec(value.normalize('NFKC').replace(/^〒\s*/, '').trim());
+  return match ? `${match[1]}-${match[2]}` : null;
+}
+
+export function isPhoneNumber(value: string): boolean {
+  const text = value.normalize('NFKC').replace(/[‐−ー–—]/g, '-').replace(/\s+/g, ' ').trim();
+  const digits = text.replace(/\D/g, '');
+  return /^\+?[0-9() -]+$/.test(text) && digits.length >= 6 && digits.length <= 15 && text.length >= 6 && text.length <= 20;
+}
+
+export interface PartnerHistoryEvent {
+  id: string;
+  action: string;
+  accountId: string;
+  accountName: string;
+  actorDisplayName: string | null;
+  occurredAt: string;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+}
+
+export type PartnerHistoryRead = { kind: 'ok'; events: PartnerHistoryEvent[] } | { kind: 'error' };
+
+export const PARTNER_HISTORY_LABELS: Readonly<Record<string, string>> = {
+  PARTNER_ACCOUNT_CREATED: '顧客を登録',
+  PARTNER_PROFILE_UPDATED: '住所・電話などを変更',
+  PARTNER_CONTACT_EMAIL_UPDATED: '連絡先メールを変更'
+};
+
+const obj = (value: unknown): Record<string, unknown> | null => (typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null);
+
+export async function loadPartnerHistory(): Promise<PartnerHistoryRead> {
+  try {
+    const result = await callApi<{ events?: unknown }>('/api/partner-accounts/history?limit=30');
+    if (!result.ok || !Array.isArray(result.data?.events)) return { kind: 'error' };
+    const events: PartnerHistoryEvent[] = [];
+    for (const raw of result.data.events) {
+      const row = obj(raw);
+      if (!row || typeof row.id !== 'string' || typeof row.action !== 'string' || typeof row.accountName !== 'string' || typeof row.occurredAt !== 'string') continue;
+      events.push({
+        id: row.id, action: row.action, accountId: String(row.accountId ?? ''), accountName: row.accountName,
+        actorDisplayName: typeof row.actorDisplayName === 'string' ? row.actorDisplayName : null,
+        occurredAt: row.occurredAt, before: obj(row.beforeState), after: obj(row.afterState)
+      });
+    }
+    return { kind: 'ok', events };
+  } catch {
+    return { kind: 'error' };
+  }
 }

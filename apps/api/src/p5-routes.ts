@@ -1,10 +1,13 @@
 import type { Hono } from 'hono';
 import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
-import { accounts, projects } from '@kanei/db/schema';
+import { accounts, auditEvents, projects, users } from '@kanei/db/schema';
+import { uuidv7 } from '@kanei/db';
 import { canPerform } from '@kanei/core';
+import { desc } from 'drizzle-orm';
 import { getSessionUser, toActor, type AppDatabase } from './auth.js';
 import type { AuditInput } from './p2-routes.js';
-import { normalizeRecipientEmail } from './p2-routes.js';
+import { normalizeRecipientEmail, postgresCode } from './p2-routes.js';
+import { PROFILE_FIELDS, PROFILE_PARSERS, type ProfileField } from './partner-profile.js';
 
 /**
  * P5 R5 (audit44b REMAINING §1, the premise of N4): 取引先の連絡先. The sender
@@ -15,7 +18,14 @@ import { normalizeRecipientEmail } from './p2-routes.js';
  * - GET   /api/partner-accounts                         the customers and セブン化学 accounts (admin only)
  * - PATCH /api/partner-accounts/:accountId/contact-email { contactEmail: string | null } → 200
  *
- * The existing column only — no migration. Admin only (`partner_contact:manage`:
+ * P7 (migration 0034: accounts.postal_code / address / phone, all nullable):
+ * - POST  /api/partner-accounts                         create a customer (role end_customer) → 201, PARTNER_ACCOUNT_CREATED
+ * - PATCH /api/partner-accounts/:accountId/profile      { postalCode?, address?, phone? } → 200, PARTNER_PROFILE_UPDATED
+ * - GET   /api/partner-accounts/history                 the recent audit rows of these accounts (admin only)
+ * All three are admin only (`partner_account:manage`): an address and a telephone number are company
+ * information the other roles never read (the GET answers and every audit view keep them back).
+ *
+ * P5: the contact-email column only — no migration. Admin only (`partner_contact:manage`:
  * the registered domain decides which approval mails count by themselves, so
  * setting it is the representative's decision). Every change is written with
  * its append-only audit row (PARTNER_CONTACT_EMAIL_UPDATED, before → after) in
@@ -27,6 +37,9 @@ export interface P5RouteDeps {
   db: AppDatabase;
   recordAuditEvent: (writer: Pick<AppDatabase, 'insert'>, input: AuditInput) => Promise<void>;
 }
+
+/** P7: customers are created here; the セブン化学 account stays a fixed master row. */
+const CREATABLE_ROLE = 'end_customer' as const;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const isUuid = (value: unknown): value is string => typeof value === 'string' && UUID_PATTERN.test(value);
@@ -42,10 +55,10 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
   const NO_STORE = { 'cache-control': 'private, no-store' } as const;
   const reply = (context: any, body: unknown, status: number) => context.json(body, status, NO_STORE);
 
-  async function authorize(context: any) {
+  async function authorize(context: any, operation: 'partner_contact:manage' | 'partner_account:manage' = 'partner_contact:manage') {
     const user = await getSessionUser(context.req.raw, db);
     if (!user) return { ok: false as const, response: reply(context, unauthorized, 401) };
-    if (!canPerform(toActor(user), 'partner_contact:manage', 'F1').allowed) {
+    if (!canPerform(toActor(user), operation, 'F1').allowed) {
       return { ok: false as const, response: reply(context, ceoOnly, 403) };
     }
     return { ok: true as const, user };
@@ -60,6 +73,9 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
       role: sql<string>`${accounts.role}::text`,
       externalCode: accounts.externalCode,
       contactEmail: accounts.contactEmail,
+      postalCode: accounts.postalCode,
+      address: accounts.address,
+      phone: accounts.phone,
       isActive: accounts.isActive,
       updatedAt: accounts.updatedAt
     }).from(accounts)
@@ -131,5 +147,158 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
       contactEmail: outcome.account.contactEmail,
       changed: outcome.changed
     }, 200);
+  });
+
+  // ---- P7: create a customer, edit its postal code / address / telephone, read the history.
+  const PARTNER_ACTIONS = ['PARTNER_ACCOUNT_CREATED', 'PARTNER_PROFILE_UPDATED', 'PARTNER_CONTACT_EMAIL_UPDATED'] as const;
+
+  function profileInvalid(context: any, field: ProfileField, message: string) {
+    return reply(context, { error: message, code: 'PARTNER_PROFILE_INVALID', field }, 422);
+  }
+
+  /** Parses the keys of `body` that are named in `wanted`; the first invalid field is the answer. */
+  function parseProfile(body: Record<string, unknown>, wanted: readonly ProfileField[]) {
+    const values: Partial<Record<ProfileField, string | null>> = {};
+    for (const field of wanted) {
+      const parsed = PROFILE_PARSERS[field](body[field]);
+      if (!parsed.ok) return { ok: false as const, field: parsed.field, message: parsed.message };
+      values[field] = parsed.value;
+    }
+    return { ok: true as const, values };
+  }
+
+  app.post('/api/partner-accounts', async (context) => {
+    const auth = await authorize(context, 'partner_account:manage');
+    if (!auth.ok) return auth.response;
+    const body = await context.req.json().catch(() => null) as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return reply(context, { error: '顧客の名前（200 文字まで）を入力してください', code: 'PARTNER_ACCOUNT_INVALID', field: 'name' }, 422);
+    }
+    const name = typeof body.name === 'string' ? body.name.replace(/\s+/g, ' ').trim() : '';
+    if (name.length === 0 || [...name].length > 200 || /[\p{Cc}\p{Cf}]/u.test(name)) {
+      return reply(context, { error: '顧客の名前（200 文字まで）を入力してください', code: 'PARTNER_ACCOUNT_INVALID', field: 'name' }, 422);
+    }
+    const rawCode = body.externalCode;
+    const externalCode = rawCode === undefined || rawCode === null || rawCode === ''
+      ? null
+      : typeof rawCode === 'string' && rawCode.trim().length > 0 && rawCode.trim().length <= 64 && !/[\p{Cc}\p{Cf}]/u.test(rawCode)
+        ? rawCode.trim()
+        : undefined;
+    if (externalCode === undefined) {
+      return reply(context, { error: '取引先コードは 64 文字までで入力してください', code: 'PARTNER_ACCOUNT_INVALID', field: 'externalCode' }, 422);
+    }
+    const profile = parseProfile(body, PROFILE_FIELDS);
+    if (!profile.ok) return profileInvalid(context, profile.field, profile.message);
+    const now = new Date();
+    const row = {
+      id: uuidv7(now), name, role: CREATABLE_ROLE, externalCode, contactEmail: null as string | null,
+      postalCode: profile.values.postalCode ?? null, address: profile.values.address ?? null, phone: profile.values.phone ?? null,
+      isActive: true, createdAt: now, updatedAt: now
+    };
+    try {
+      await db.transaction(async (tx) => {
+        const [sameName] = await tx.select({ id: accounts.id }).from(accounts)
+          .where(and(eq(accounts.name, name), eq(accounts.role, CREATABLE_ROLE))).limit(1);
+        if (sameName) throw Object.assign(new Error('duplicate'), { code: '23505', field: 'name' });
+        await tx.insert(accounts).values(row);
+        await recordAuditEvent(tx, {
+          projectId: null,
+          actorUserId: auth.user.id,
+          action: 'PARTNER_ACCOUNT_CREATED',
+          entityType: 'account',
+          entityId: row.id,
+          afterState: { id: row.id, name, role: row.role, externalCode, postalCode: row.postalCode, address: row.address, phone: row.phone },
+          occurredAt: now,
+          requestMetadata: { operation: 'partner_account:manage' }
+        });
+      });
+    } catch (error) {
+      if (postgresCode(error) === '23505') {
+        const constraint = String((error as { cause?: { constraint?: string } }).cause?.constraint ?? (error as { constraint?: string }).constraint ?? '');
+        const field = (error as { field?: string }).field ?? (/external_code/.test(constraint) ? 'externalCode' : 'name');
+        return reply(context, {
+          error: field === 'name' ? '同じ名前の顧客がすでに登録されています。一覧で確認してください' : 'この取引先コードはすでに使われています',
+          code: 'PARTNER_ACCOUNT_DUPLICATE',
+          field
+        }, 409);
+      }
+      throw error;
+    }
+    return reply(context, {
+      id: row.id, name, role: row.role, externalCode, contactEmail: null,
+      postalCode: row.postalCode, address: row.address, phone: row.phone, isActive: true, projectCodes: []
+    }, 201);
+  });
+
+  app.patch('/api/partner-accounts/:accountId/profile', async (context) => {
+    const auth = await authorize(context, 'partner_account:manage');
+    if (!auth.ok) return auth.response;
+    const accountId = context.req.param('accountId');
+    if (!isUuid(accountId)) {
+      return reply(context, { error: '経路パラメータ（accountId）はUUIDである必要があります', code: 'INVALID_PATH_PARAMETER' }, 400);
+    }
+    const body = await context.req.json().catch(() => null) as Record<string, unknown> | null;
+    const wanted = body && typeof body === 'object' && !Array.isArray(body) ? PROFILE_FIELDS.filter((field) => Object.hasOwn(body, field)) : [];
+    if (!body || wanted.length === 0) {
+      return reply(context, { error: '郵便番号（postalCode）・住所（address）・電話番号（phone）のどれかを指定してください。消すときは null です', code: 'PARTNER_PROFILE_INVALID' }, 422);
+    }
+    const profile = parseProfile(body, wanted);
+    if (!profile.ok) return profileInvalid(context, profile.field, profile.message);
+    const now = new Date();
+    const outcome = await db.transaction(async (tx) => {
+      const [locked] = await tx.select({
+        id: accounts.id, name: accounts.name, role: sql<string>`${accounts.role}::text`,
+        postalCode: accounts.postalCode, address: accounts.address, phone: accounts.phone, deletedAt: accounts.deletedAt
+      }).from(accounts).where(eq(accounts.id, accountId)).limit(1).for('update');
+      if (!locked || locked.deletedAt || !(PARTNER_ACCOUNT_ROLES as readonly string[]).includes(locked.role)) return null;
+      const changedFields = wanted.filter((field) => (locked[field] ?? null) !== (profile.values[field] ?? null));
+      const view = { id: locked.id, name: locked.name, role: locked.role, ...Object.fromEntries(PROFILE_FIELDS.map((field) => [field, changedFields.includes(field) ? profile.values[field] ?? null : locked[field]])) } as {
+        id: string; name: string; role: string; postalCode: string | null; address: string | null; phone: string | null;
+      };
+      if (changedFields.length === 0) return { changed: false as const, account: view, changedFields };
+      await tx.update(accounts).set({ ...Object.fromEntries(changedFields.map((field) => [field, profile.values[field] ?? null])), updatedAt: now })
+        .where(eq(accounts.id, accountId));
+      await recordAuditEvent(tx, {
+        projectId: null,
+        actorUserId: auth.user.id,
+        action: 'PARTNER_PROFILE_UPDATED',
+        entityType: 'account',
+        entityId: accountId,
+        beforeState: { id: accountId, role: locked.role, ...Object.fromEntries(changedFields.map((field) => [field, locked[field] ?? null])) },
+        afterState: { id: accountId, role: locked.role, ...Object.fromEntries(changedFields.map((field) => [field, profile.values[field] ?? null])) },
+        occurredAt: now,
+        requestMetadata: { operation: 'partner_account:manage', fields: changedFields }
+      });
+      return { changed: true as const, account: view, changedFields };
+    });
+    if (!outcome) return reply(context, notFound, 404);
+    return reply(context, {
+      id: outcome.account.id, name: outcome.account.name, role: outcome.account.role,
+      postalCode: outcome.account.postalCode, address: outcome.account.address, phone: outcome.account.phone,
+      changed: outcome.changed, changedFields: outcome.changedFields
+    }, 200);
+  });
+
+  app.get('/api/partner-accounts/history', async (context) => {
+    const auth = await authorize(context, 'partner_account:manage');
+    if (!auth.ok) return auth.response;
+    const requested = Number(context.req.query('limit') ?? 30);
+    const limit = Number.isInteger(requested) && requested >= 1 ? Math.min(requested, 100) : 30;
+    const rows = await db.select({
+      id: auditEvents.id,
+      action: auditEvents.action,
+      accountId: auditEvents.entityId,
+      accountName: accounts.name,
+      beforeState: auditEvents.beforeState,
+      afterState: auditEvents.afterState,
+      occurredAt: auditEvents.occurredAt,
+      actorDisplayName: users.displayName
+    }).from(auditEvents)
+      .innerJoin(accounts, sql`${accounts.id}::text = ${auditEvents.entityId}`)
+      .leftJoin(users, eq(users.id, auditEvents.actorUserId))
+      .where(and(eq(auditEvents.entityType, 'account'), inArray(auditEvents.action, [...PARTNER_ACTIONS]), inArray(accounts.role, [...PARTNER_ACCOUNT_ROLES])))
+      .orderBy(desc(auditEvents.occurredAt), desc(auditEvents.id))
+      .limit(limit);
+    return context.json({ events: rows }, 200, NO_STORE);
   });
 }

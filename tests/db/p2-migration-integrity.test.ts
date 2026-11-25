@@ -197,6 +197,8 @@ const ORIGINAL_TABLES: Array<[string, string]> = [
 ];
 const P2_NEW_COLUMNS: Record<string, string[]> = {
   users: ['display_language'],
+  // P7 (0034): the customer profile columns; existing accounts keep NULL (tests below).
+  accounts: ['postal_code', 'address', 'phone'],
   film_supply_orders: ['requested_delivery_date', 'planned_delivery_date']
 };
 
@@ -225,10 +227,10 @@ describe('P2 migrations on an empty database', () => {
     await migrate(drizzle(pool), { migrationsFolder: fullFolder });
   });
 
-  it('records all 34 migrations, ending with 0033', async () => {
-    expect(await migrationCount(pool)).toBe(34);
+  it('records all 35 migrations, ending with 0034 (P7 account profile)', async () => {
+    expect(await migrationCount(pool)).toBe(35);
     const last = await pool.query('select created_at::text as created_at from drizzle.__drizzle_migrations order by id desc limit 1');
-    expect(last.rows[0].created_at).toBe('1796855160000');
+    expect(last.rows[0].created_at).toBe('1796941560000');
   });
 
   it('creates the four P2 tables', async () => {
@@ -338,8 +340,8 @@ describe('P2 migrations on a database already at 0024 with real rows', () => {
       await migrate(drizzle(pool), { migrationsFolder: fullFolder });
     });
 
-    it('applies the nine new migrations (0025-0033)', async () => {
-      expect(await migrationCount(pool)).toBe(34);
+    it('applies the ten new migrations (0025-0034)', async () => {
+      expect(await migrationCount(pool)).toBe(35);
     });
 
     it('keeps every original column of every existing row unchanged', async () => {
@@ -355,6 +357,10 @@ describe('P2 migrations on a database already at 0024 with real rows', () => {
       for (const row of orders.rows) expect(row).toEqual({ requested_delivery_date: null, planned_delivery_date: null });
       const people = await pool.query('select display_language from users');
       for (const row of people.rows) expect(row.display_language).toBeNull();
+      // P7 (0034): no existing account gets an invented postal code, address or telephone.
+      const accountRows = await pool.query('select postal_code, address, phone from accounts');
+      expect(accountRows.rows.length).toBeGreaterThan(0);
+      for (const row of accountRows.rows) expect(row).toEqual({ postal_code: null, address: null, phone: null });
     });
 
     it('backfills the maker PO numbers by JST year, then created_at, then id', async () => {
@@ -439,7 +445,7 @@ describe('P2 migrations on a database already at 0024 with real rows', () => {
 
       it('treats a drizzle re-run as a no-op', async () => {
         await migrate(drizzle(pool), { migrationsFolder: fullFolder });
-        expect(await migrationCount(pool)).toBe(34);
+        expect(await migrationCount(pool)).toBe(35);
       });
     });
   });

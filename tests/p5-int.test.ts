@@ -427,7 +427,7 @@ describe('R5: 取引先の連絡先 — the representative sets the customer / �
     expect(listed.map((row) => row.id).sort()).toEqual([ids.customer, ids.customerNoMail, ids.seven].sort());
     expect(listed.find((row) => row.id === ids.customer)).toMatchObject({ role: 'end_customer', contactEmail: CUSTOMER_MAIL, projectCodes: ['P5-A'] });
     expect(listed.find((row) => row.id === ids.seven)).toMatchObject({ role: 'seven', contactEmail: SEVEN_MAIL, projectCodes: ['P5-A', 'P5-B'] });
-    for (const row of listed) expect(Object.keys(row).sort()).toEqual(['contactEmail', 'externalCode', 'id', 'isActive', 'name', 'projectCodes', 'role', 'updatedAt']);
+    for (const row of listed) expect(Object.keys(row).sort()).toEqual(['address', 'contactEmail', 'externalCode', 'id', 'isActive', 'name', 'phone', 'postalCode', 'projectCodes', 'role', 'updatedAt']);
     expect(answer.text).not.toContain('maker@maker-p5.example');
   });
 

@@ -721,6 +721,8 @@ export const ACTION_LABELS: Readonly<Record<string, string>> = {
   FILM_SUPPLY_ORDER_DELIVERY_DATES_UPDATED: '納期（希望納期・納品予定日）を記録',
   SEVEN_PO_ORDER_FACTS_UPDATED: 'セブン化学発注書の数量・金額を記録',
   MAKER_ACCOUNT_CREATED: 'メーカーを登録',
+  PARTNER_ACCOUNT_CREATED: '顧客を登録',
+  PARTNER_PROFILE_UPDATED: '取引先の住所・電話を変更',
   MAKER_RECIPIENT_ADDRESS_CREATED: 'メーカーの宛先を登録',
   MAKER_RECIPIENT_ADDRESS_UPDATED: 'メーカーの宛先を変更',
   USER_DISPLAY_LANGUAGE_UPDATED: '表示言語を変更',

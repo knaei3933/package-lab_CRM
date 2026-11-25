@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import { redirect } from 'next/navigation';
 import { PartnerContactsNotice, PartnerContactsScreen, PARTNERS_TITLE } from '../../components/PartnerContacts';
 import { loadSession } from '../../lib/api';
-import { loadPartnerAccounts } from '../../lib/partner-contacts';
+import { loadPartnerAccounts, loadPartnerHistory } from '../../lib/partner-contacts';
 
 export const dynamic = 'force-dynamic';
 
@@ -19,5 +19,5 @@ export default async function PartnersPage() {
   if (session.kind === 'anonymous') redirect('/');
   if (session.kind !== 'user') return null;
   if (session.user.role !== 'admin') return <PartnerContactsNotice />;
-  return <PartnerContactsScreen read={await loadPartnerAccounts()} />;
+  return <PartnerContactsScreen read={await loadPartnerAccounts()} history={await loadPartnerHistory()} />;
 }

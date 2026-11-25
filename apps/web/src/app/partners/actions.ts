@@ -3,7 +3,7 @@
 import { revalidatePath } from 'next/cache';
 import { callApi } from '../../lib/api';
 import { recordIdOf, refreshesListOn, refusalState } from '../../lib/action-result';
-import { isContactEmail, isPartnerAccountId } from '../../lib/partner-contacts';
+import { isContactEmail, isPartnerAccountId, isPhoneNumber, normalizePostalCode } from '../../lib/partner-contacts';
 import { idempotencyKeyOf } from '../../lib/project-context';
 import type { ActionState } from '../../lib/types';
 
@@ -45,6 +45,64 @@ export async function updatePartnerContactEmailAction(_prev: ActionState | null,
         : changed ? `連絡先を ${email.toLowerCase()} にしました。これからの承認メールの差出人はこのドメインと照合します。` : '同じ連絡先がすでに登録されています（変更なし）。',
       changedId: recordIdOf(result.data)
     };
+  }
+  if (refreshesListOn(result.code)) revalidatePath('/partners');
+  return refusalState(result);
+}
+
+/**
+ * P7: create a customer (POST /api/partner-accounts) and edit its postal code / address / telephone
+ * (PATCH /api/partner-accounts/:id/profile). Admin only — the API is the gate (403 CEO_ONLY) and writes the
+ * audit row; the checks here only save a round trip. The form's Idempotency-Key is forwarded.
+ */
+function profileProblem(postalCode: string, address: string, phone: string): string | null {
+  if (postalCode.length > 0 && normalizePostalCode(postalCode) === null) return '郵便番号は 7 桁の数字（例: 100-0005）で入力してください。';
+  if (address.length > 300) return '住所は 300 文字までで入力してください。';
+  if (phone.length > 0 && !isPhoneNumber(phone)) return '電話番号は数字とハイフンで入力してください（例: 03-1234-5678）。';
+  return null;
+}
+
+export async function createPartnerAccountAction(_prev: ActionState | null, formData: FormData): Promise<ActionState> {
+  const name = field(formData, 'name');
+  const externalCode = field(formData, 'externalCode');
+  const postalCode = field(formData, 'postalCode');
+  const address = field(formData, 'address');
+  const phone = field(formData, 'phone');
+  if (name.length === 0) return missing('顧客の名前を入力してください。');
+  if (name.length > 200) return missing('顧客の名前は 200 文字までで入力してください。');
+  if (externalCode.length > 64) return missing('取引先コードは 64 文字までで入力してください。');
+  const problem = profileProblem(postalCode, address, phone);
+  if (problem) return missing(problem);
+  const result = await callApi('/api/partner-accounts', {
+    method: 'POST',
+    body: { name, externalCode: externalCode || null, postalCode: postalCode || null, address: address || null, phone: phone || null },
+    idempotencyKey: idempotencyKeyOf(formData)
+  });
+  if (result.ok) {
+    revalidatePath('/partners');
+    return { ok: true, message: `顧客「${name}」を登録しました。連絡先メールは下の一覧で登録できます。`, changedId: recordIdOf(result.data) };
+  }
+  if (refreshesListOn(result.code)) revalidatePath('/partners');
+  return refusalState(result);
+}
+
+export async function updatePartnerProfileAction(_prev: ActionState | null, formData: FormData): Promise<ActionState> {
+  const accountId = field(formData, 'accountId');
+  const postalCode = field(formData, 'postalCode');
+  const address = field(formData, 'address');
+  const phone = field(formData, 'phone');
+  if (!isPartnerAccountId(accountId)) return missing('取引先を読み取れませんでした。画面を再読み込みしてください。');
+  const problem = profileProblem(postalCode, address, phone);
+  if (problem) return missing(problem);
+  const result = await callApi(`/api/partner-accounts/${encodeURIComponent(accountId)}/profile`, {
+    method: 'PATCH',
+    body: { postalCode: postalCode || null, address: address || null, phone: phone || null },
+    idempotencyKey: idempotencyKeyOf(formData)
+  });
+  if (result.ok) {
+    revalidatePath('/partners');
+    const changed = (result.data as { changed?: unknown } | null)?.changed !== false;
+    return { ok: true, message: changed ? '住所・郵便番号・電話番号を保存しました。変更は履歴に残ります。' : '変更はありません（同じ内容がすでに登録されています）。', changedId: recordIdOf(result.data) };
   }
   if (refreshesListOn(result.code)) revalidatePath('/partners');
   return refusalState(result);

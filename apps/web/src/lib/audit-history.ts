@@ -105,6 +105,8 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   FILM_DELIVERY_CONFIRMED: '納品の確認を記録',
   // Round 2 (p5-int review M-2): a change of this project's customer / セブン化学 contact address.
   PARTNER_CONTACT_EMAIL_UPDATED: '取引先の連絡先を変更',
+  // P7 (admin only): the project's customer's address / telephone changed.
+  PARTNER_PROFILE_UPDATED: '取引先の住所・電話を変更',
   FILLING_DELIVERY_CONFIRMED: '充填製品納品の確認を記録'
 };
 

@@ -58,7 +58,9 @@ export type Operation =
   // P4 N1: list, add and remove the users assigned to a project (representative only).
   | 'project_assignment:manage'
   // P5 R5: the registered contact address of a customer / セブン化学 account (representative only).
-  | 'partner_contact:manage';
+  | 'partner_contact:manage'
+  // P7: create a customer and edit its postal code / address / telephone (representative only).
+  | 'partner_account:manage';
 
 export interface AuthenticatedActor {
   id: string;
@@ -111,7 +113,9 @@ const P2_ADMIN_ONLY_OPERATIONS: readonly Operation[] = [
   'project_assignment:manage',
   // P5 R5: the registered domain decides which approval mails count by
   // themselves (N4(b)), so setting it is the representative's decision.
-  'partner_contact:manage'
+  'partner_contact:manage',
+  // P7: customer master (create, address, telephone) is company information — the representative's.
+  'partner_account:manage'
 ];
 
 /**

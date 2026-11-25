@@ -3551,7 +3551,8 @@ export function createApp({
               eq(auditEvents.projectId, projectId),
               and(
                 isNull(auditEvents.projectId),
-                eq(auditEvents.action, 'PARTNER_CONTACT_EMAIL_UPDATED'),
+                // P7: the representative also sees the customer's address / telephone changes; the auditor does not (they are not an approval fact).
+                inArray(auditEvents.action, user.role === 'admin' ? ['PARTNER_CONTACT_EMAIL_UPDATED', 'PARTNER_PROFILE_UPDATED'] : ['PARTNER_CONTACT_EMAIL_UPDATED']),
                 inArray(auditEvents.entityId, [project.endCustomerAccountId, project.sevenAccountId].filter((id): id is string => typeof id === 'string'))
               )
             )

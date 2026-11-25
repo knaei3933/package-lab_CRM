@@ -481,7 +481,7 @@ describe('R5: /partners — the representative registers the customer / セブ�
     expect(text).toContain('合成顧客 顧客');
     expect(text).toContain('連絡先: approvals@customer.example');
     expect(text).toContain('連絡先: 未登録（この取引先の承認メールの差出人は照合されません）');
-    expect(submitLabels(html)).toEqual(['連絡先を変更する', '連絡先を消す', '連絡先を登録する']);
+    expect(submitLabels(html)).toEqual(['顧客を登録する', '連絡先を変更する', '連絡先を消す', '住所・電話を保存する', '連絡先を登録する', '住所・電話を保存する']);
     expect(html).toContain('name="contactEmail"');
     expect(html).toContain('value="approvals@customer.example"');
     expect(HANGUL.test(html)).toBe(false);

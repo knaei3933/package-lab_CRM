@@ -164,7 +164,7 @@ function approvedLivePaper(orderIds: ReturnType<typeof eq>) {
   return and(orderIds, isNull(makerPurchaseOrders.deletedAt), ne(makerPurchaseOrders.status, 'CANCELLED'), isNotNull(makerPurchaseOrders.ceoApprovedAt));
 }
 
-function postgresCode(error: unknown): string | undefined {
+export function postgresCode(error: unknown): string | undefined {
   const own = (error as { code?: unknown } | null)?.code;
   if (typeof own === 'string') return own;
   const cause = (error as { cause?: { code?: unknown } } | null)?.cause?.code;

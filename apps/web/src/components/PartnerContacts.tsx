@@ -1,9 +1,9 @@
 import { ActionForm } from './ActionForm';
 import { Bilingual } from './Bilingual';
 import { TextField } from './fields';
-import { updatePartnerContactEmailAction } from '../app/partners/actions';
-import { PARTNER_ROLE_LABELS } from '../lib/partner-contacts';
-import type { PartnerAccountsRead, PartnerAccountView } from '../lib/partner-contacts';
+import { createPartnerAccountAction, updatePartnerContactEmailAction, updatePartnerProfileAction } from '../app/partners/actions';
+import { PARTNER_HISTORY_LABELS, PARTNER_ROLE_LABELS } from '../lib/partner-contacts';
+import type { PartnerAccountsRead, PartnerAccountView, PartnerHistoryEvent, PartnerHistoryRead } from '../lib/partner-contacts';
 
 /**
  * P5 R5: 取引先の連絡先 — one panel per customer / セブン化学 account with its
@@ -35,11 +35,12 @@ export function PartnerContactsNotice() {
   );
 }
 
-export function PartnerContactsScreen({ read }: { read: PartnerAccountsRead }) {
+export function PartnerContactsScreen({ read, history }: { read: PartnerAccountsRead; history?: PartnerHistoryRead }) {
   if (read.kind === 'forbidden') return <PartnerContactsNotice />;
   return (
     <section className="p1-home p2-makers" aria-labelledby="partners-title">
       <Header />
+      {read.kind === 'ok' ? <NewCustomerPanel /> : null}
       {read.kind === 'error' ? (
         <p className="p1-banner p1-banner--error" role="alert">
           取引先の一覧を読み込めませんでした（{read.error}）。少し待ってから再読み込みしてください。
@@ -49,6 +50,7 @@ export function PartnerContactsScreen({ read }: { read: PartnerAccountsRead }) {
       ) : (
         read.accounts.map((account) => <PartnerPanel key={account.id} account={account} />)
       )}
+      {read.kind === 'ok' && history ? <PartnerHistory history={history} /> : null}
     </section>
   );
 }
@@ -67,6 +69,14 @@ function PartnerPanel({ account }: { account: PartnerAccountView }) {
         連絡先: {account.contactEmail
           ? <span translate="no" className="p2-recipient-email">{account.contactEmail}</span>
           : <>未登録（この取引先の承認メールの差出人は照合されません）</>}
+      </p>
+      <p className="p2-recipient-facts" data-profile={account.address || account.postalCode || account.phone ? 'set' : 'unset'}>
+        {account.postalCode || account.address || account.phone ? (
+          <>
+            住所: {account.postalCode ? <span translate="no">〒{account.postalCode} </span> : null}{account.address ? <span>{account.address}</span> : <>（未登録）</>}
+            {' ／ '}電話: {account.phone ? <span translate="no">{account.phone}</span> : <>（未登録）</>}
+          </>
+        ) : <>住所・電話: 未登録</>}
       </p>
       {account.projectCodes.length > 0 ? (
         <p className="p1-muted">使っている案件: <span translate="no">{account.projectCodes.join('、')}</span></p>
@@ -108,6 +118,78 @@ function PartnerPanel({ account }: { account: PartnerAccountView }) {
           </ActionForm>
         ) : null}
       </div>
+      <div className="p2-maker-add">
+        <ActionForm action={updatePartnerProfileAction} submitLabel="住所・電話を保存する" submitContext={account.name}>
+          <input type="hidden" readOnly name="accountId" value={account.id} />
+          <ProfileFields account={account} />
+        </ActionForm>
+      </div>
+    </section>
+  );
+}
+
+function ProfileFields({ account }: { account?: PartnerAccountView }) {
+  return (
+    <>
+      <TextField name="postalCode" label="郵便番号" width={140} autoComplete="off" spellCheck={false} inputMode="numeric"
+        defaultValue={account?.postalCode ?? ''} placeholder="100-0005" hint="7 桁の数字。空にすると消えます。" />
+      <TextField name="address" label="住所" width={480} autoComplete="off" defaultValue={account?.address ?? ''}
+        placeholder="東京都千代田区丸の内1-2-3" hint="300 文字まで。" />
+      <TextField name="phone" label="電話番号" width={200} autoComplete="off" spellCheck={false} inputMode="text"
+        defaultValue={account?.phone ?? ''} placeholder="03-1234-5678" hint="数字とハイフン。空にすると消えます。" />
+    </>
+  );
+}
+
+function NewCustomerPanel() {
+  return (
+    <section className="p1-panel p2-maker" aria-labelledby="partner-new-title" data-partner-new="customer">
+      <h2 id="partner-new-title" className="p1-section-title p2-maker-head"><span><Bilingual ja="顧客を追加する" ko="고객 추가" /></span></h2>
+      <p className="p1-muted">新しい顧客（エンドユーザー）を登録します。住所・電話は後から変更できます。登録と変更は監査履歴に残ります。</p>
+      <div className="p2-maker-add">
+        <ActionForm action={createPartnerAccountAction} submitLabel="顧客を登録する" submitContext="新しい顧客">
+          <TextField name="name" label="顧客の名前" required width={420} autoComplete="off" hint="200 文字まで。同じ名前の顧客は登録できません。" />
+          <TextField name="externalCode" label="取引先コード（任意）" width={200} autoComplete="off" spellCheck={false} hint="64 文字まで。" />
+          <ProfileFields />
+        </ActionForm>
+      </div>
+    </section>
+  );
+}
+
+function historyDetail(event: PartnerHistoryEvent): string {
+  const after = event.after ?? {};
+  const parts: string[] = [];
+  for (const [key, label] of [['postalCode', '郵便番号'], ['address', '住所'], ['phone', '電話'], ['contactEmail', '連絡先メール']] as const) {
+    if (!Object.hasOwn(after, key)) continue;
+    const before = event.before && Object.hasOwn(event.before, key) ? event.before[key] : null;
+    const next = after[key];
+    if (event.action === 'PARTNER_ACCOUNT_CREATED') { if (typeof next === 'string' && next) parts.push(`${label}: ${next}`); continue; }
+    parts.push(`${label}: ${typeof before === 'string' && before ? before : '（なし）'} → ${typeof next === 'string' && next ? next : '（なし）'}`);
+  }
+  return parts.join(' ／ ');
+}
+
+function PartnerHistory({ history }: { history: PartnerHistoryRead }) {
+  return (
+    <section className="p1-panel p2-maker" aria-labelledby="partner-history-title" data-partner-history="">
+      <h2 id="partner-history-title" className="p1-section-title p2-maker-head"><span><Bilingual ja="最近の取引先の変更" ko="최근 거래처 변경" /></span></h2>
+      {history.kind === 'error' ? (
+        <p className="p1-muted">履歴を読み込めませんでした。</p>
+      ) : history.events.length === 0 ? (
+        <p className="p1-muted">まだ記録がありません。</p>
+      ) : (
+        <ul className="p2-recipient-list">
+          {history.events.map((event) => (
+            <li key={event.id} data-history-action={event.action}>
+              <time dateTime={event.occurredAt}>{new Date(event.occurredAt).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' })}</time>
+              {' '}{event.accountName}: {PARTNER_HISTORY_LABELS[event.action] ?? '記録'}
+              {event.actorDisplayName ? `（${event.actorDisplayName}）` : ''}
+              {historyDetail(event) ? <span className="p1-muted-inline"> — {historyDetail(event)}</span> : null}
+            </li>
+          ))}
+        </ul>
+      )}
     </section>
   );
 }

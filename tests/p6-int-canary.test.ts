@@ -278,7 +278,7 @@ async function everyGetUrl() {
   const urls = ['/api/me', '/api/projects', `/api/projects/${P}`, `/api/projects/${P}/assignments`, `/api/projects/${P}/audit-history`,
     `/api/projects/${P}/audit-history?limit=500&order=desc`, `/api/projects/${P}/evidence-metadata`, `/api/projects/${P}/film-supply-orders`,
     `/api/projects/${P}/film-supply-orders?attention=true`, `/api/projects/${P}/maker-recipient-addresses`, '/api/representative-queue',
-    '/api/assignable-users', '/api/maker-accounts', '/api/partner-accounts', '/api/status-labels', '/api/health'];
+    '/api/assignable-users', '/api/maker-accounts', '/api/partner-accounts', '/api/partner-accounts/history', '/api/status-labels', '/api/health'];
   for (const o of orders) urls.push(`/api/film-supply-orders/${o}/approval-gate`, `/api/film-supply-orders/${o}/delivery-status`, `/api/film-supply-orders/${o}/maker-purchase-orders`, `/api/film-supply-orders/${o}/payment-gate`, `/api/film-supply-orders/${o}/auto-advance`);
   for (const m of papers) urls.push(`/api/maker-purchase-orders/${m}`, `/api/maker-purchase-orders/${m}/approval-card`, `/api/maker-purchase-orders/${m}/send-evidence-candidates`);
   for (const s of sevens) urls.push(`/api/seven-purchase-orders/${s}/order-facts`);
@@ -365,7 +365,7 @@ async function everyGetUrlTemplates() {
   return [
     '/api/health', '/api/me', '/api/projects', '/api/projects/:projectId', '/api/projects/:projectId/assignments', '/api/projects/:projectId/audit-history',
     '/api/projects/:projectId/evidence-metadata', '/api/projects/:projectId/film-supply-orders', '/api/projects/:projectId/maker-recipient-addresses',
-    '/api/representative-queue', '/api/assignable-users', '/api/maker-accounts', '/api/partner-accounts', '/api/status-labels',
+    '/api/representative-queue', '/api/assignable-users', '/api/maker-accounts', '/api/partner-accounts', '/api/partner-accounts/history', '/api/status-labels',
     '/api/film-supply-orders/:orderId/approval-gate', '/api/film-supply-orders/:orderId/delivery-status', '/api/film-supply-orders/:orderId/maker-purchase-orders',
     '/api/film-supply-orders/:orderId/payment-gate', '/api/film-supply-orders/:orderId/auto-advance',
     '/api/maker-purchase-orders/:poId', '/api/maker-purchase-orders/:poId/approval-card', '/api/maker-purchase-orders/:poId/send-evidence-candidates',
