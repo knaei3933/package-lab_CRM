@@ -39,7 +39,8 @@ jobs:
         run: |
           for script in scripts/backup-kanei.sh scripts/prune-kanei-backups.sh \
             scripts/backup-health-check.sh scripts/restore-verification.sh \
-            scripts/run-restore-drill.sh; do
+            scripts/run-restore-drill.sh scripts/nas-cutover.sh \
+            scripts/nas-cutover-health.sh scripts/nas-cutover-rollback.sh; do
             bash -n "$script"
           done
           for module in scripts/restore-verification.mjs \
