@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Kanei CRM backup freshness daily
+
+[Timer]
+OnCalendar=*-*-* 08:00:00
+RandomizedDelaySec=10m
+Persistent=true
+Unit=kanei-backup-health.service
+
+[Install]
+WantedBy=timers.target

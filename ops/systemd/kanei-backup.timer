@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Kanei CRM backup daily
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+RandomizedDelaySec=15m
+Persistent=true
+Unit=kanei-backup.service
+
+[Install]
+WantedBy=timers.target

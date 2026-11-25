@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 const backup = readFileSync('scripts/backup-kanei.sh', 'utf8');
@@ -13,7 +13,7 @@ describe('backup/restore operational contract', () => {
     expect(backup).not.toContain('mkfifo');
     expect(backup).not.toContain('"$DATABASE_URL"');
     expect(backup).toContain('"$pg_dump_cmd" --format=custom "$PGDATABASE"');
-    expect(backup).toContain('client_major=$("$pg_dump_cmd" --version');
+    expect(backup).toContain('if ! client_version_output=$("$pg_dump_cmd" --version); then');
   });
 
   it('restores via stdin and libpq environment without a credential URL argument', () => {
@@ -30,8 +30,9 @@ describe('backup/restore operational contract', () => {
     expect(restoreNode).toContain('const mapped = relative(sourceRoot, recorded);');
     expect(restoreNode).toContain("if (isAbsolute(mapped) || mapped.startsWith('..'))");
     expect(restoreNode).toContain('const candidate = join(restoredRoot, mapped);');
-    expect(restore).toContain("[[ \"$db_magic\" == 'PGDMP' ]]");
-    expect(restore).toContain('database backup is not pg_dump custom format');
+    expect(restore).toContain('"${PG_RESTORE_CMD:-pg_restore}" --dbname="$PGDATABASE" --no-owner --exit-on-error');
+    expect(restore).toContain('pg_restore accepts a custom-format stream on stdin');
+    expect(restore).toContain('node "$script_dir/restore-verification.mjs"');
   });
 
   it('keeps generated restore credentials inside the trapped cleanup directory', () => {
@@ -39,5 +40,80 @@ describe('backup/restore operational contract', () => {
     expect(restore).toContain('trap cleanup EXIT');
     expect(restore).toContain('PGPASSFILE="$work/pgpass"');
     expect(restore).not.toContain("mktemp \"${TMPDIR:-/tmp}/kanei-restore-pgpass");
+  });
+});
+const prune = readFileSync('scripts/prune-kanei-backups.sh', 'utf8');
+const health = readFileSync('scripts/backup-health-check.sh', 'utf8');
+const preflight = readFileSync('scripts/run-schema-preflight.mjs', 'utf8');
+const drill = readFileSync('scripts/run-restore-drill.sh', 'utf8');
+const synthetic = readFileSync('scripts/create-synthetic-restore-data.mjs', 'utf8');
+const operations = readFileSync('ops/BACKUP_RESTORE_OPERATIONS.md', 'utf8');
+const custody = readFileSync('ops/BACKUP_KEY_CUSTODY.md', 'utf8');
+const timer = readFileSync('ops/systemd/kanei-backup.timer', 'utf8');
+const drillTimer = readFileSync('ops/systemd/kanei-restore-drill.timer', 'utf8');
+
+describe('backup scheduling and retention contract', () => {
+  it('requires an independent destination and publish-success only after restore proof', () => {
+    for (const name of ['BACKUP_SECONDARY_ROOT', 'BACKUP_GPG_HOMEDIR', 'BACKUP_VERIFY_DATABASE_URL']) {
+      expect(backup).toMatch(new RegExp(`\\b${name}\\b`));
+    }
+    expect(backup).toContain('secondary backup copy hash mismatch');
+    expect(backup.indexOf('secondary backup copy hash mismatch')).toBeLessThan(backup.indexOf("status: 'success'"));
+    expect(backup).toContain('isolated restore verification failed');
+    expect(backup).toContain('last-success.json');
+    expect(backup).toContain("status: 'failed'");
+    expect(backup).toContain('flock -n 9');
+    expect(backup).toContain('insufficient free space');
+  });
+
+  it('does not delete unverified or current backups and limits destructive deletion', () => {
+    expect(prune).toContain("mode=plan");
+    expect(prune).toContain('verified success state is missing');
+    expect(prune).toContain('current backup is not a fully verified success');
+    expect(prune).toContain('current backup is not a fully verified success');
+    expect(prune).toContain('value !== state.timestamp');
+    expect(prune).toContain('BACKUP_PRUNE_MAX_DELETE');
+    expect(prune).toContain('refusing a zero-retention policy');
+    expect(prune).toContain('incomplete historical sets are intentionally never partially deleted');
+  });
+
+  it('detects stale, altered, and half-copied successful backups', () => {
+    expect(health).toContain('BACKUP_MAX_AGE_HOURS');
+    expect(health).toContain('success age is');
+    expect(health).toContain('hash mismatch');
+    expect(health).toContain('secondary');
+    expect(health).toContain('restore report does not pass');
+  });
+
+  it('uses systemd rather than installing cron and defaults to daily and monthly verification', () => {
+    expect(timer).toContain('OnCalendar=*-*-* 02:00:00');
+    expect(timer).toContain('Persistent=true');
+    expect(drillTimer).toContain('OnCalendar=Sat *-*-1..7 03:00:00');
+    expect(existsSync('ops/systemd/kanei-backup.service')).toBe(true);
+    expect(existsSync('ops/kanei-backup.env.example')).toBe(true);
+    expect(operations).toContain('sudo systemctl enable --now');
+    expect(operations).toContain('sudo systemctl disable --now');
+  });
+
+  it('requires application schema-preflight and detailed restore evidence', () => {
+    expect(preflight).toContain('checkSchemaPreflight');
+    expect(restore).toContain('run-schema-preflight.mjs');
+    expect(restoreNode).toContain('--schema-report');
+    expect(restoreNode).toContain('schema_preflight: schemaReport');
+    expect(restoreNode).toContain('table_rows:');
+    expect(drill).toContain('kanei_restore_drill_');
+    expect(synthetic).toContain('createHash');
+    expect(operations).toContain('rto_seconds');
+  });
+
+  it('keeps key custody and destinations outside repository source', () => {
+    expect(custody).toContain('秘密鍵・パスフレーズ・接続情報をリポジトリ');
+    expect(custody).toContain('鍵をなくしたとき');
+    expect(custody).toContain('入れかえ');
+    expect(operations).toContain('BACKUP_SECONDARY_ROOT');
+    expect(operations).not.toMatch(/@(?!example\.invalid)[a-z0-9.-]+\.(com|net|org|jp)\b/i);
+    const envExample = readFileSync('ops/kanei-backup.env.example', 'utf8');
+    expect(envExample).toContain('<inject the full URL from the approved secret store');
+    expect(envExample).not.toMatch(/postgresql:\/\/[^ \n`]+:[^ \n`]+@/);
   });
 });

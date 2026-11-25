@@ -16,8 +16,9 @@ const restored = option('restored');
 const source = option('source');
 const startedText = option('started');
 const reportPath = option('report');
-if (!database || !restored || !source || !startedText || !reportPath) {
-  console.error('--database --restored --source --started --report are required');
+const schemaReportPath = option('schema-report');
+if (!database || !restored || !source || !startedText || !reportPath || !schemaReportPath) {
+  console.error('--database --restored --source --started --report --schema-report are required');
   process.exit(2);
 }
 if (['kanei_crm_mvp', 'kanei_crm_mvp_test'].includes(database) || /(^|_)(prod|production)(_|$)/i.test(database)) {
@@ -36,6 +37,12 @@ const tables = await scalar("select count(*)::int as value from information_sche
 const audits = await scalar('select count(*)::int as value from audit_events');
 const documents = await scalar('select count(*)::int as value from document_versions');
 const latest = (await client.query('select max(occurred_at) as value from audit_events')).rows[0]?.value;
+const tableNames = (await client.query("select table_name, quote_ident(table_name) as quoted_name from information_schema.tables where table_schema='public' order by table_name")).rows;
+const tableRows = [];
+for (const row of tableNames) {
+  const count = (await client.query(`select count(*)::int as value from ${row.quoted_name}`)).rows[0]?.value ?? 0;
+  tableRows.push({ table_name: row.table_name, rows: count });
+}
 const versions = (await client.query('select storage_path, sha256 from document_versions order by id')).rows;
 let checked = 0;
 const missingOrMismatch = [];
@@ -56,15 +63,18 @@ for (const row of versions) {
 }
 const triggers = (await client.query("select tgname from pg_trigger where tgrelid='audit_events'::regclass and not tgisinternal")).rows.map(row => row.tgname);
 const required = new Set(['audit_events_no_update', 'audit_events_no_delete']);
+const schemaReport = JSON.parse(await readFileAsync(schemaReportPath));
 const rpoSeconds = latest ? Math.max(0, (Date.now() - new Date(latest).getTime()) / 1000) : 0;
 const result = {
   target: database,
   database: { tables, audit_events: audits, document_versions: documents, latest_audit_at: latest },
+  table_rows: Object.fromEntries(tableRows.map(row => [row.table_name, row.rows])),
   documents: { checked, missing_or_mismatch: missingOrMismatch.length },
   append_only_locks: { present: [...required].every(name => triggers.includes(name)), observed: triggers.sort() },
   rpo_seconds: Math.round(rpoSeconds),
   rto_seconds: Math.round(Date.now() / 1000 - Number(startedText)),
-  passed: missingOrMismatch.length === 0 && [...required].every(name => triggers.includes(name))
+  schema_preflight: schemaReport,
+  passed: missingOrMismatch.length === 0 && [...required].every(name => triggers.includes(name)) && schemaReport.ok === true
 };
 writeFileSync(reportPath, `${JSON.stringify(result, null, 2)}\n`);
 console.log(JSON.stringify(result, null, 2));
