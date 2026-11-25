@@ -17,6 +17,11 @@
 }
 .p7-proj .form-row { align-items: flex-start; }
 .p7-proj-created { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2, 8px); }
+.p7-proj-created + div select {
+  /* Only the overview entered from 「登録しました」: its assignment selector is the next action. */
+  min-height: 44px !important;
+  font-size: 16px !important;
+}
 .p7-open-create {
   display: inline-flex;
   align-items: center;

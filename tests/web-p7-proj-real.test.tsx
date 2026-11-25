@@ -184,7 +184,7 @@ describe('the registration (real API)', () => {
     const code = `P7-${tag()}`;
     const before = await projectCount();
     const result = await run(createProjectAction(null, form(input(code, { name: '  合成の新案件  ' }))));
-    expect(result.redirect).toBe(`/p/${code}?created=1`);
+    expect(result.redirect).toMatch(new RegExp(`^/p/${code}\\?created=1&createdEvent=[0-9a-f-]+$`));
     expect(await projectCount()).toBe(before + 1);
     const [row] = await db.select().from(projects).where(eq(projects.code, code));
     expect(row).toMatchObject({
@@ -296,6 +296,35 @@ describe('the registration (real API)', () => {
     expect(await projectCount()).toBe(before);
   });
 
+  it('the API itself allows the representative only and still writes nothing for every other caller', async () => {
+    const before = await projectCount();
+    const expected: Record<'staff' | 'viewer' | 'auditor', string> = {
+      staff: 'CEO_ONLY', viewer: 'READ_ONLY_ROLE', auditor: 'READ_ONLY_ROLE'
+    };
+    for (const role of ['staff', 'viewer', 'auditor'] as const) {
+      const response = await app.request('/api/projects', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: `${SESSION_COOKIE}=${tokens[role]}` },
+        body: JSON.stringify({ route: 'F1', ...input(`P7-API-${tag()}`) })
+      });
+      expect(response.status).toBe(403);
+      expect(((await response.json()) as { code: string }).code).toBe(expected[role]);
+    }
+    const anonymous = await app.request('/api/projects', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ route: 'F1', ...input(`P7-API-${tag()}`) })
+    });
+    expect(anonymous.status).toBe(401);
+    expect(((await anonymous.json()) as { code: string }).code).toBe('AUTH_REQUIRED');
+    const allowed = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: `${SESSION_COOKIE}=${tokens.admin}` },
+      body: JSON.stringify({ route: 'F1', ...input(`P7-API-${tag()}`) })
+    });
+    expect(allowed.status).toBe(201);
+    expect(await projectCount()).toBe(before + 1);
+  });
+
   it('the API itself refuses viewer / auditor (READ_ONLY_ROLE) and still writes nothing (the web is not the only gate)', async () => {
     const before = await projectCount();
     for (const role of ['viewer', 'auditor'] as const) {
@@ -308,6 +337,29 @@ describe('the registration (real API)', () => {
       expect(((await response.json()) as { code: string }).code).toBe('READ_ONLY_ROLE');
     }
     expect(await projectCount()).toBe(before);
+  });
+
+  it('the API applies the same route-code and project-name rules as the screen', async () => {
+    signIn('admin');
+    const before = await projectCount();
+    const post = async (code: unknown, name: unknown) => {
+      const response = await app.request('/api/projects', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: `${SESSION_COOKIE}=${tokens.admin}` },
+        body: JSON.stringify({ route: 'F1', code, name, endCustomerAccountId: acc.customer, sevenAccountId: acc.seven, makerAccountId: acc.maker })
+      });
+      return { status: response.status, body: (await response.json()) as { code?: string; name?: string; id?: string } };
+    };
+    expect(await post('A'.repeat(64), '名'.repeat(200))).toMatchObject({ status: 201 });
+    expect(await post('A'.repeat(65), 'valid name')).toMatchObject({ status: 422, body: { code: 'PROJECT_CODE_INVALID' } });
+    expect(await post('bad code', 'valid name')).toMatchObject({ status: 422, body: { code: 'PROJECT_CODE_INVALID' } });
+    expect(await post('a/b', 'valid name')).toMatchObject({ status: 422, body: { code: 'PROJECT_CODE_INVALID' } });
+    expect(await post(' spaced-code ', 'valid name')).toMatchObject({ status: 422, body: { code: 'PROJECT_CODE_INVALID' } });
+    expect(await post('valid-h1-api', '  trim both ends  ')).toMatchObject({ status: 201, body: { name: 'trim both ends' } });
+    expect(await post('valid-h1-api-2', '名'.repeat(201))).toMatchObject({ status: 422, body: { code: 'PROJECT_NAME_INVALID' } });
+    expect(await post('', 'valid name')).toMatchObject({ status: 422, body: { code: 'PROJECT_FIELDS_REQUIRED' } });
+    expect(await post('valid-h1-api-3', '   ')).toMatchObject({ status: 422, body: { code: 'PROJECT_FIELDS_REQUIRED' } });
+    expect(await projectCount()).toBe(before + 2);
   });
 
   it('a lost session: SESSION_EXPIRED with nothing sent', async () => {
@@ -323,29 +375,47 @@ describe('the registration (real API)', () => {
     const data = form(input(code));
     const first = await run(createProjectAction(null, data));
     const second = await run(createProjectAction(null, data));
-    expect(first.redirect).toBe(`/p/${code}?created=1`);
+    expect(first.redirect).toMatch(new RegExp(`^/p/${code}\\?created=1&createdEvent=[0-9a-f-]+$`));
     // the repeat is answered with the first result (idempotent replay) or as a duplicate — never a second row
     expect(second.redirect !== null || second.state?.code === 'DUPLICATE').toBe(true);
     expect((await db.select().from(projects).where(eq(projects.code, code)))).toHaveLength(1);
+  });
+
+  it('a Japanese code in the action redirect is percent-encoded exactly once', async () => {
+    signIn('admin');
+    const code = `P7案件-${tag()}`;
+    const result = await run(createProjectAction(null, form(input(code))));
+    expect(result.redirect).toMatch(new RegExp(`^/p/${encodeURIComponent(code)}\\?created=1&createdEvent=[0-9a-f-]+$`));
   });
 });
 
 describe('the new project\'s overview (real API)', () => {
   /** The fragment the page returns: its first child is the notice (or null), the second the overview. */
-  async function overviewOf(code: string, created: string | undefined) {
-    const element = await ProjectPage({ params: Promise.resolve({ project: code }), searchParams: Promise.resolve(created === undefined ? {} : { created }) }) as any;
+  async function overviewOf(code: string, created: string | undefined, createdEvent?: string) {
+    const search = created === undefined ? {} : { created, ...(createdEvent ? { createdEvent } : {}) };
+    const element = await ProjectPage({ params: Promise.resolve({ project: code }), searchParams: Promise.resolve(search) }) as any;
     return element.props.children as any[];
   }
   it('admin right after the registration (?created=1): the next-step notice comes before the overview; without the flag, none', async () => {
     signIn('admin');
     const code = `P7-${tag()}`;
-    expect((await run(createProjectAction(null, form(input(code))))).redirect).toBe(`/p/${code}?created=1`);
-    const [notice, screen] = await overviewOf(code, '1');
+    const redirect = (await run(createProjectAction(null, form(input(code))))).redirect;
+    expect(redirect).toMatch(new RegExp(`^/p/${code}\\?created=1&createdEvent=[0-9a-f-]+$`));
+    const [notice, screen] = await overviewOf(code, '1', new URL(redirect!, 'http://x').searchParams.get('createdEvent') ?? undefined);
     expect(notice.type).toBe(ProjectCreatedNotice);
     expect(notice.props.code).toBe(code);
     expect(screen).toBeTruthy();
     expect((await overviewOf(code, undefined))[0]).toBeFalsy();
     expect((await overviewOf(code, '2'))[0]).toBeFalsy();
+  });
+  it('an existing project does not show the notice after time has passed, even with ?created=1', async () => {
+    signIn('admin');
+    const code = `P7-${tag()}`;
+    await run(createProjectAction(null, form(input(code))));
+    const [row] = await db.select({ id: projects.id }).from(projects).where(eq(projects.code, code));
+    const oldCreatedAt = new Date(Date.now() - 61_000);
+    await db.update(projects).set({ createdAt: oldCreatedAt, updatedAt: oldCreatedAt }).where(eq(projects.id, row!.id));
+    expect((await overviewOf(code, '1'))[0]).toBeFalsy();
   });
   it('a role that is not the representative never gets the notice, even with the flag', async () => {
     signIn('admin');

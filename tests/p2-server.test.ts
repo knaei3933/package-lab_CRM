@@ -1171,12 +1171,15 @@ describe('P-2 auditor role and the unchanged viewer answers', () => {
       expect(auditAfter).toHaveLength(auditBefore.length);
     });
 
-    it('still lets staff create a project', async () => {
-      const created = await post('staff', '/api/projects', {
-        route: 'F1', code: `P2-STAFF-${nextTag()}`, name: 'staff作成',
+    it('refuses staff creating a project with 403 CEO_ONLY and writes nothing', async () => {
+      const code = `P2-STAFF-${nextTag()}`;
+      const refused = await post('staff', '/api/projects', {
+        route: 'F1', code, name: 'staff作成',
         endCustomerAccountId: ids.customer, sevenAccountId: ids.seven, makerAccountId: ids.makerA
       });
-      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      expect(refused.status, JSON.stringify(refused.body)).toBe(403);
+      expect(refused.body.code).toBe('CEO_ONLY');
+      expect(await db.select({ id: projects.id }).from(projects).where(eq(projects.code, code))).toHaveLength(0);
     });
 
     // P2 conductor decision: the viewer writes nothing (P1 let it create projects).

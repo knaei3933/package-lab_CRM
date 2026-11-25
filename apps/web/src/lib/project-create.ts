@@ -1,24 +1,23 @@
 import { loadMakerAccounts } from './maker-master';
 import { loadPartnerAccounts } from './partner-contacts';
 import { isRouteCode } from './project-route';
+import { PROJECT_CODE_MAX, PROJECT_NAME_MAX, validateProjectCreateText } from '@kanei/core/project-input';
 import type { Choice } from './types';
 
 /**
  * p7/proj: 案件の登録 — the representative registers a project (POST /api/projects)
  * from the screen. The project is F1, in DRAFT, and names three accounts: the end
- * customer, セブン化学 and the maker. The API decides everything (admin and staff may
- * POST; viewer / auditor 403 READ_ONLY_ROLE; the three accounts must be active and
+ * customer, セブン化学 and the maker. The API decides everything (only admin may
+ * POST; viewer / auditor 403 READ_ONLY_ROLE and staff 403 CEO_ONLY; the three accounts must be active and
  * of their roles; a taken code is 409 DUPLICATE); this file is only the shape of
  * what the screen sends and the choice lists it draws.
  *
  * The code is typed by the representative (no rule numbers it: API and decisions are
- * silent). The API takes any non-empty text, but the project's address is /p/{code},
- * and only a route code (letters, digits, . _ -; 1–64) can stand in it — a project
- * with another code could never be opened from the screen, so the web refuses it first.
+ * silent). The shared core rule refuses any code that cannot stand in the project's
+ * address (/p/{code}); the API applies the same rule before it reads the database.
  */
 
-export const PROJECT_CODE_MAX = 64;
-export const PROJECT_NAME_MAX = 200;
+export { PROJECT_CODE_MAX, PROJECT_NAME_MAX };
 
 export const PROJECT_CREATE_TITLE = '案件の登録';
 export const PROJECT_CREATE_ONLY_NOTICE = 'この画面は代表者だけが使います。案件の登録は代表者に依頼してください。';
@@ -26,6 +25,7 @@ export const PROJECT_CREATE_ONLY_NOTICE = 'この画面は代表者だけが使�
 export const PROJECT_CODE_INVALID_MESSAGE = `案件コードは、英数字・日本語・「.」「_」「-」だけの${PROJECT_CODE_MAX}文字以内で入力してください（空白や「/」は使えません）。`;
 export const PROJECT_NAME_INVALID_MESSAGE = `案件名は${PROJECT_NAME_MAX}文字以内で入力してください。`;
 export const PROJECT_CODE_DUPLICATE_MESSAGE = 'この案件コードはすでに使われています。別のコードにするか、登録済みの案件を開いてください。';
+export const PROJECT_CREATED_NOTICE_WINDOW_MS = 60_000;
 
 export interface ProjectInput {
   code: string;
@@ -33,6 +33,64 @@ export interface ProjectInput {
   endCustomerAccountId: string;
   sevenAccountId: string;
   makerAccountId: string;
+}
+
+/**
+ * M-1: 「登録しました」 is a fact about the registration just performed, not a
+ * fact claimed by the URL. The page asks the API for the project, then accepts
+ * only the same creator within this short server-checked window. No secret or
+ * environment value is added; `createdByUserId` and `createdAt` already exist.
+ */
+export function isRecentProjectCreatedBy(
+  project: unknown,
+  userId: string | undefined,
+  now: Date = new Date()
+): boolean {
+  if (typeof project !== 'object' || project === null || userId === undefined) return false;
+  const source = project as { createdByUserId?: unknown; createdAt?: unknown };
+  const createdAt = typeof source.createdAt === 'string' ? Date.parse(source.createdAt) : Number.NaN;
+  if (source.createdByUserId !== userId || !Number.isFinite(createdAt)) return false;
+  const age = now.getTime() - createdAt;
+  return age >= 0 && age <= PROJECT_CREATED_NOTICE_WINDOW_MS;
+}
+
+/** The project id from a successful create answer (the audit lookup needs it before the code is decoded). */
+export function createdProjectIdOf(data: unknown): string | null {
+  if (typeof data !== 'object' || data === null) return null;
+  const id = (data as { id?: unknown }).id;
+  return typeof id === 'string' && id.length > 0 ? id : null;
+}
+
+type CreatedAuditEvent = {
+  id?: unknown;
+  action?: unknown;
+  entityType?: unknown;
+  entityId?: unknown;
+  actor?: { id?: unknown } | null;
+};
+
+/**
+ * The audit event is the creation capability: the URL alone is never trusted.
+ * The server matches its id, action, project, actor, creator and short age.
+ */
+export function isRecentCreatedEvent(
+  project: unknown,
+  events: unknown,
+  userId: string | undefined,
+  token: string | undefined,
+  now: Date = new Date()
+): boolean {
+  if (!isRecentProjectCreatedBy(project, userId, now) || typeof token !== 'string' || token.length === 0) return false;
+  if (typeof project !== 'object' || project === null || !Array.isArray(events)) return false;
+  const projectId = (project as { id?: unknown }).id;
+  return events.some((event) => {
+    const source = (typeof event === 'object' && event !== null ? event : {}) as CreatedAuditEvent;
+    return source.id === token
+      && source.action === 'PROJECT_CREATED'
+      && source.entityType === 'project'
+      && source.entityId === projectId
+      && source.actor?.id === userId;
+  });
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -51,17 +109,23 @@ export function checkProjectInput(formData: FormData): ProjectInputCheck {
   const endCustomerAccountId = text(formData, 'endCustomerAccountId');
   const sevenAccountId = text(formData, 'sevenAccountId');
   const makerAccountId = text(formData, 'makerAccountId');
-  if (code.length === 0) return { ok: false, message: '案件コードを入力してください。', code: null };
-  if (!isRouteCode(code)) return { ok: false, message: PROJECT_CODE_INVALID_MESSAGE, code: null };
-  if (name.length === 0) return { ok: false, message: '案件名を入力してください。', code: null };
-  if (name.length > PROJECT_NAME_MAX) return { ok: false, message: PROJECT_NAME_INVALID_MESSAGE, code: null };
+  const textCheck = validateProjectCreateText({ code, name });
+  if (!textCheck.ok) {
+    if (textCheck.code === 'PROJECT_CODE_INVALID') return { ok: false, message: PROJECT_CODE_INVALID_MESSAGE, code: null };
+    if (textCheck.code === 'PROJECT_NAME_INVALID') return { ok: false, message: PROJECT_NAME_INVALID_MESSAGE, code: null };
+    return {
+      ok: false,
+      message: code.length === 0 ? '案件コードを入力してください。' : '案件名を入力してください。',
+      code: null
+    };
+  }
   if (!endCustomerAccountId) return { ok: false, message: '顧客を選択してください。', code: null };
   if (!sevenAccountId) return { ok: false, message: 'セブン化学を選択してください。', code: null };
   if (!makerAccountId) return { ok: false, message: 'メーカーを選択してください。', code: null };
   if (![endCustomerAccountId, sevenAccountId, makerAccountId].every((id) => UUID.test(id))) {
     return { ok: false, message: '取引先を読み取れませんでした。画面を再読み込みして選び直してください。', code: null };
   }
-  return { ok: true, input: { code, name, endCustomerAccountId, sevenAccountId, makerAccountId } };
+  return { ok: true, input: { ...textCheck.input, endCustomerAccountId, sevenAccountId, makerAccountId } };
 }
 
 export interface ProjectAccountChoices {

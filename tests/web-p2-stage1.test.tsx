@@ -308,7 +308,7 @@ describe('§7 the auditor role: label, notices, menu', () => {
 });
 
 // ---------------------------------------------------------------------------
-describe('§8-1 viewer and auditor cannot register a project', () => {
+describe('§8-1 only the representative registers a project', () => {
   it('the empty-project screen says so for viewer and auditor only', () => {
     expect(noneMessage('viewer').next).toContain(READ_ONLY_PROJECT_NOTE);
     expect(noneMessage('auditor').next).toContain(READ_ONLY_PROJECT_NOTE);
@@ -325,7 +325,9 @@ describe('§8-1 viewer and auditor cannot register a project', () => {
     const action = readFileSync(path.join(dir, 'app/projects/new/actions.ts'), 'utf8');
     expect(action.indexOf("user.role !== 'admin'")).toBeGreaterThan(-1);
     expect(action.indexOf("user.role !== 'admin'")).toBeLessThan(action.indexOf("callApi('/api/projects'"));
-    expect(permissions.canRoleOperate('viewer', 'project:create')).toBe(false);
+    for (const role of ['staff', 'viewer', 'auditor'] as const) {
+      expect(permissions.canRoleOperate(role, 'project:create'), role).toBe(false);
+    }
   });
 });
 

@@ -27,19 +27,10 @@ export type ProjectScreen = (typeof PROJECT_SCREENS)[number];
 /** The legacy (cookie-scoped) address of each screen. */
 export const LEGACY_SCREEN_PATHS = PROJECT_SCREENS.map((screen) => `/${screen}`);
 
-/**
- * A code that may stand in a URL segment: letters (any script), digits and
- * `.` `_` `-`, 1–64 characters. Anything else (a slash, a space, `..`, a
- * control character) never names a project or order here.
- */
-export function isRouteCode(value: unknown): value is string {
-  return typeof value === 'string'
-    && value.length > 0
-    && value.length <= 64
-    && value !== '.'
-    && value !== '..'
-    && /^[\p{L}\p{N}._-]+$/u.test(value);
-}
+// The route-code shape is shared with POST /api/projects (packages/core).
+import { isProjectRouteCode as isRouteCode, PROJECT_CODE_MAX } from '@kanei/core/project-input';
+
+export { isRouteCode, PROJECT_CODE_MAX };
 
 /** A URL segment decoded once; null when it does not decode or is not a route code. */
 export function decodeRouteCode(segment: unknown): string | null {

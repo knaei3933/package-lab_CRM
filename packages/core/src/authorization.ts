@@ -223,10 +223,10 @@ export function canPerform(
   if (P2_ADMIN_ONLY_OPERATIONS.includes(operation)) return { allowed: false, reason: 'ROLE_FORBIDDEN' };
 
   if (operation === 'project:create') {
-    // P2 conductor decision (2026-11-21): the viewer writes nothing — creating
-    // a project included (until P2 any signed-in role could).
-    if (actor.role === 'viewer') return { allowed: false, reason: 'ROLE_FORBIDDEN' };
-    return businessUnit === 'F1' ? { allowed: true } : { allowed: false, reason: 'ROLE_FORBIDDEN' };
+    // Owner decision (2026-11-25): only the representative creates a project.
+    // The screen already gates this way; staff creation would otherwise leave a
+    // DRAFT the creator cannot open and no one is assigned to yet.
+    return { allowed: false, reason: 'ROLE_FORBIDDEN' };
   }
 
   // M8-OPERATOR FIX 1: the maker PO status read is the one maker-PO operation a

@@ -1,4 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 /**
@@ -128,5 +130,11 @@ describe('ProjectCreateScreen', () => {
     expect(out).toContain('data-project-created="PRJ-9"');
     expect(out).toContain('id="project-created-status"');
     expect(out).toContain('tabindex="-1"');
+  });
+  it('only the assignment panel reached from the created notice gets the 44px select', () => {
+    const css = readFileSync(path.join(process.cwd(), 'apps/web/src/app/p7-proj.css'), 'utf8');
+    expect(css).toMatch(/\.p7-proj-created \+ div select\s*\{[^}]*min-height:\s*44px\s*!important/);
+    expect(css).toMatch(/\.p7-proj-created \+ div select\s*\{[^}]*font-size:\s*16px\s*!important/);
+    expect(css).not.toMatch(/(^|\n)select\s*\{[^}]*min-height:\s*44px/);
   });
 });

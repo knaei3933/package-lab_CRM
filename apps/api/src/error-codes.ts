@@ -57,6 +57,8 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
   // ---- project
   PROJECT_UPDATE_INVALID: '案件名を入力してください',
   PROJECT_FIELDS_REQUIRED: '案件コード・案件名・取引先（顧客・セブン化学・メーカー）を入力してください',
+  PROJECT_CODE_INVALID: '案件コードは、英数字・日本語と、半角の句点・下線・ハイフンだけの64文字以内で入力してください（空白や斜線は使えません）',
+  PROJECT_NAME_INVALID: '案件名は前後の空白を除いて200文字以内で入力してください',
   PROJECT_ACCOUNT_ROLE_INVALID: '取引先の役割（顧客・セブン化学・メーカー）が正しくありません',
   PROJECT_ACCOUNT_INVALID: '選んだ取引先は使用できません（無効または削除済み）',
   PROJECT_ACCOUNTS_REQUIRED: '顧客・セブン化学・メーカーの3社を別々に選んでください',
