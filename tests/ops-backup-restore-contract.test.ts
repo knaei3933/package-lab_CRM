@@ -61,9 +61,12 @@ describe('backup scheduling and retention contract', () => {
     expect(backup.indexOf('secondary backup copy hash mismatch')).toBeLessThan(backup.indexOf("status: 'success'"));
     expect(backup).toContain('isolated restore verification failed');
     expect(backup).toContain('last-success.json');
-    expect(backup).toContain("status: 'failed'");
+    expect(backup).toContain('status, backup_succeeded: status !== \'failed\'');
     expect(backup).toContain('flock -n 9');
     expect(backup).toContain('insufficient free space');
+    expect(backup).toContain('[[ "$secondary_db_sha" == "$db_sha" && "$secondary_docs_sha" == "$docs_sha" && \\');
+    expect(backup).toContain('if (report.ok !== true) process.exit(1);');
+    expect(backup).toContain("[[ \"$verify_database\" != kanei_backup_verify_* ]]");
   });
 
   it('does not delete unverified or current backups and limits destructive deletion', () => {
@@ -75,6 +78,9 @@ describe('backup scheduling and retention contract', () => {
     expect(prune).toContain('BACKUP_PRUNE_MAX_DELETE');
     expect(prune).toContain('refusing a zero-retention policy');
     expect(prune).toContain('incomplete historical sets are intentionally never partially deleted');
+    expect(prune).toContain('BACKUP_SECONDARY_ROOT');
+    expect(prune).toContain('current secondary ${kind} hash mismatch; deletion is disabled');
+    expect(prune).toContain('state.verified !== true');
   });
 
   it('detects stale, altered, and half-copied successful backups', () => {
@@ -104,6 +110,12 @@ describe('backup scheduling and retention contract', () => {
     expect(drill).toContain('kanei_restore_drill_');
     expect(synthetic).toContain('createHash');
     expect(operations).toContain('rto_seconds');
+    expect(restoreNode).toContain('actualRows[row.table_name] = count;');
+    expect(restoreNode).toContain('row_count_mismatches');
+    expect(restoreNode).toContain("const databaseName = 'kanei_crm_mvp_test';");
+    expect(restoreNode).toContain("if (['kanei_crm_mvp', databaseName].includes(database) ||");
+    expect(restoreNode).toContain("['prod', 'production'].some(name => database.toLowerCase().includes(name))");
+    expect(restore).toContain('BACKUP_MANIFEST_GPG');
   });
 
   it('keeps key custody and destinations outside repository source', () => {

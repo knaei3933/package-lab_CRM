@@ -51,6 +51,9 @@ success_tmp="$work/success.json"
 failure_tmp="$work/failure.json"
 failure_reason='backup failed'
 published=false
+success_marker_published=false
+verify_database_created=false
+verify_database=
 alert_sent=false
 cleanup_status=0
 
@@ -68,12 +71,13 @@ atomic_state() {
 }
 
 write_failure_state() {
-  local reason=${1:-backup failed}
-  node --input-type=module - "$failure_tmp" "$timestamp" "$started" "$reason" <<'JS'
+  local reason=${1:-backup failed} status=${2:-failed}
+  node --input-type=module - "$failure_tmp" "$timestamp" "$started" "$reason" "$status" <<'JS'
 import { writeFile } from 'node:fs/promises';
-const [path, timestamp, started, reason] = process.argv.slice(2);
+const [path, timestamp, started, reason, status] = process.argv.slice(2);
 await writeFile(path, JSON.stringify({
-  status: 'failed', timestamp, started_at: started, failed_at: new Date().toISOString(), reason
+  status, backup_succeeded: status !== 'failed',
+  timestamp, started_at: started, failed_at: new Date().toISOString(), reason
 }, null, 2) + '\n');
 JS
   atomic_state "$state_dir/last-attempt.json" "$failure_tmp"
@@ -89,37 +93,79 @@ send_alert() {
   fi
 }
 
+cleanup_verify_database() {
+  [[ -n "$verify_database" && "$verify_database_created" == true ]] || return 0
+  local pgpass_args=(env PGHOST="$verify_host" PGPORT="$verify_port")
+  [[ "${verify_has_password:-false}" == true ]] && pgpass_args+=(PGPASSFILE="$verify_pgpass.admin")
+  env "${pgpass_args[@]}" \
+    PGUSER="$verify_user" PGDATABASE="${BACKUP_VERIFY_ADMIN_DATABASE:-postgres}" \
+    PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
+    dropdb -w --force --if-exists "$verify_database" \
+      >/dev/null 2>&1 || echo 'isolated verification database cleanup failed; inspect PostgreSQL' >&2
+}
+
+on_signal() {
+  local code=$1 signal=$2
+  failure_reason="terminated by ${signal}"
+  kill "$(jobs -p)" 2>/dev/null || true
+  exit "$code"
+}
+
 cleanup() {
   cleanup_status=$?
   set +e
+  cleanup_verify_database
   if (( cleanup_status != 0 )); then
-    write_failure_state "$failure_reason"
-  fi
-  if (( cleanup_status != 0 )); then
-    # Remove only this run's exact final names and partial names.
-    rm -f -- \
-      "$BACKUP_ROOT/kanei-database-${timestamp}.dump.gpg" \
-      "$BACKUP_ROOT/kanei-documents-${timestamp}.tar.gpg" \
-      "$BACKUP_ROOT/kanei-manifest-${timestamp}.json.gpg" \
-      "$BACKUP_SECONDARY_ROOT/.kanei-database-${timestamp}.dump.gpg.partial" \
-      "$BACKUP_SECONDARY_ROOT/.kanei-documents-${timestamp}.tar.gpg.partial" \
-      "$BACKUP_SECONDARY_ROOT/.kanei-manifest-${timestamp}.json.gpg.partial" \
-      "$BACKUP_SECONDARY_ROOT/kanei-database-${timestamp}.dump.gpg" \
-      "$BACKUP_SECONDARY_ROOT/kanei-documents-${timestamp}.tar.gpg" \
-      "$BACKUP_SECONDARY_ROOT/kanei-manifest-${timestamp}.json.gpg"
+    if [[ "$published" == false ]]; then
+      write_failure_state "$failure_reason" failed
+      # Remove only this run's exact final names and partial names.
+      rm -f -- \
+        "$BACKUP_ROOT/kanei-database-${timestamp}.dump.gpg" \
+        "$BACKUP_ROOT/kanei-documents-${timestamp}.tar.gpg" \
+        "$BACKUP_ROOT/kanei-manifest-${timestamp}.json.gpg" \
+        "$BACKUP_SECONDARY_ROOT/.kanei-database-${timestamp}.dump.gpg.partial" \
+        "$BACKUP_SECONDARY_ROOT/.kanei-documents-${timestamp}.tar.gpg.partial" \
+        "$BACKUP_SECONDARY_ROOT/.kanei-manifest-${timestamp}.json.gpg.partial" \
+        "$BACKUP_SECONDARY_ROOT/kanei-database-${timestamp}.dump.gpg" \
+        "$BACKUP_SECONDARY_ROOT/kanei-documents-${timestamp}.tar.gpg" \
+        "$BACKUP_SECONDARY_ROOT/kanei-manifest-${timestamp}.json.gpg"
+    elif [[ "$success_marker_published" == true ]]; then
+      write_failure_state "$failure_reason" retention_cleanup_failed
+    else
+      write_failure_state "$failure_reason" publication_cleanup_failed
+    fi
   fi
   rm -rf -- "$work"
   if (( cleanup_status != 0 )) && [[ "$alert_sent" == false ]]; then
-    send_alert "KANEI backup FAILED ${timestamp}" \
-      "result: failure; no new success marker was written; reason: ${failure_reason}; inspect operator logs"
+    if [[ "$published" == true && "$success_marker_published" == true ]]; then
+      send_alert "KANEI backup RETENTION FAILED ${timestamp}" \
+        "result: backup succeeded and published; retention cleanup failed; published set was retained; reason: ${failure_reason}; inspect operator logs"
+    else
+      send_alert "KANEI backup FAILED ${timestamp}" \
+        "result: failure; no new success marker was written; reason: ${failure_reason}; inspect operator logs"
+    fi
   fi
   cd "$restore_home"
   exit "$cleanup_status"
 }
 trap cleanup EXIT
+trap 'on_signal 143 SIGTERM' TERM
+trap 'on_signal 130 SIGINT' INT
 
-mkdir -p "$BACKUP_SECONDARY_ROOT"
-chmod 0700 "$BACKUP_SECONDARY_ROOT"
+if ! mkdir -p "$BACKUP_SECONDARY_ROOT" || ! chmod 0700 "$BACKUP_SECONDARY_ROOT"; then
+  failure_reason='secondary backup destination is unavailable'
+  { echo "$failure_reason" >&2; exit 2; }
+fi
+
+# SIGKILL cannot run a trap. Remove only this operator's stale work directories
+# whose exact backup-generated names validate, before creating new credentials.
+for stale_dir in "${TMPDIR:-/tmp}"/kanei-backup-work-*.??????; do
+  [[ -d "$stale_dir" ]] || continue
+  stale_name=$(basename "$stale_dir")
+  [[ "$stale_name" =~ ^kanei-backup-work-[0-9]{14}\.[A-Za-z0-9]{6}$ ]] || continue
+  [[ $(stat -c %u "$stale_dir") == "$(id -u)" ]] || continue
+  [[ "$stale_dir" != "$work" ]] && rm -rf -- "$stale_dir"
+done
 
 # Prevent overlapping daily runs and stale concurrent drills.
 exec 9>"$state_dir/backup.lock"
@@ -184,10 +230,17 @@ const pgpass = [
 ].join(':') + '\n';
 const connection = [
   url.hostname, url.port || '5432', decodeURIComponent(url.pathname.slice(1)),
-  decodeURIComponent(url.username || '')
+  decodeURIComponent(url.username || ''), Boolean(url.password)
 ].join('\t') + '\n';
 await writeFile(pgpassPath, pgpass, { mode: 0o600, flag: 'w' });
-await writeFile(`${pgpassPath}.password`, decodeURIComponent(url.password || ''), { mode: 0o600, flag: 'w' });
+if (url.password) {
+  const adminPgpass = [
+    escapePgpass(url.hostname), url.port || '5432', '*',
+    escapePgpass(decodeURIComponent(url.username || '')),
+    escapePgpass(decodeURIComponent(url.password || ''))
+  ].join(':') + '\n';
+  await writeFile(`${pgpassPath}.admin`, adminPgpass, { mode: 0o600, flag: 'w' });
+}
 await writeFile(connectionPath, connection, { mode: 0o600, flag: 'w' });
 JS
   then
@@ -196,39 +249,47 @@ JS
   fi
 }
 parse_url DATABASE_URL "$parse_database_url"
-IFS=$'\t' read -r connection_host connection_port connection_database connection_user < "$parse_database_url"
-export PGPASSFILE="$pgpass" PGHOST="$connection_host" PGPORT="$connection_port" PGDATABASE="$connection_database" PGUSER="$connection_user"
+IFS=$'\t' read -r connection_host connection_port connection_database connection_user connection_has_password < "$parse_database_url"
+export PGPASSFILE="$pgpass"
 export PGHOST="$connection_host"
 export PGPORT="$connection_port"
 export PGDATABASE="$connection_database"
 export PGUSER="$connection_user"
+export PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}"
+# Preserve an inherited PGPASSWORD for CI-shaped URLs without an embedded
+# password; a URL password stays only in the private pgpass file.
+if [[ "${connection_has_password:-false}" != true ]]; then
+  export PGPASSWORD="${PGPASSWORD:-}"
+fi
 chmod 0600 "$PGPASSFILE"
-pgpass_password=$(cat "${pgpass}.password")
-export PGPASSWORD="$pgpass_password"
 
 # Recreate only an explicitly configured isolated verification database.
 verify_connection="$work/verify-connection.tsv"
 parse_url BACKUP_VERIFY_DATABASE_URL "$verify_connection" "$verify_pgpass"
-IFS=$'\t' read -r verify_host verify_port verify_database verify_user < "$verify_connection"
+IFS=$'\t' read -r verify_host verify_port verify_database verify_user verify_has_password < "$verify_connection"
 export VERIFY_PGHOST="$verify_host" VERIFY_PGPORT="$verify_port" VERIFY_PGUSER="$verify_user" VERIFY_PGDATABASE="$verify_database" VERIFY_PGPASSFILE="$verify_pgpass"
 chmod 0600 "$verify_pgpass"
-verify_password=$(cat "${verify_pgpass}.password")
 if protected_name "$verify_database" || [[ "$verify_database" != kanei_backup_verify_* ]]; then
   failure_reason='restore verification target must be a kanei_backup_verify_ scratch database'
   { echo "$failure_reason" >&2; exit 2; }
 fi
-if ! PGPASSFILE="$pgpass" PGPASSWORD="$pgpass_password" PGHOST="$connection_host" PGPORT="$connection_port" \
-  PGDATABASE="$connection_database" PGUSER="$connection_user" VERIFY_PGDATABASE="$verify_database" \
-  dropdb --force --if-exists "$verify_database"; then
+verify_pgpass_args=(env PGHOST="$verify_host" PGPORT="$verify_port")
+[[ "${verify_has_password:-false}" == true ]] && verify_pgpass_args+=(PGPASSFILE="$verify_pgpass.admin")
+if ! env "${verify_pgpass_args[@]}" \
+  PGUSER="$verify_user" PGDATABASE="${BACKUP_VERIFY_ADMIN_DATABASE:-postgres}" \
+  PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
+  dropdb -w --force --if-exists "$verify_database"; then
   failure_reason='could not reset isolated restore verification database'
   { echo "$failure_reason" >&2; exit 2; }
 fi
-if ! PGPASSFILE="$pgpass" PGPASSWORD="$pgpass_password" PGHOST="$connection_host" PGPORT="$connection_port" \
-  PGDATABASE="$connection_database" PGUSER="$connection_user" VERIFY_PGDATABASE="$verify_database" \
-  createdb --template=template0 --encoding=UTF8 "$verify_database"; then
+if ! env "${verify_pgpass_args[@]}" \
+  PGUSER="$verify_user" PGDATABASE="${BACKUP_VERIFY_ADMIN_DATABASE:-postgres}" \
+  PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
+  createdb -w --template=template0 --encoding=UTF8 "$verify_database"; then
   failure_reason='could not create isolated restore verification database'
   { echo "$failure_reason" >&2; exit 2; }
 fi
+verify_database_created=true
 echo 'backup stage: verify database prepared'
 
 # Create and encrypt artifacts in private temporary storage. No plaintext dump,
@@ -248,6 +309,27 @@ fi
 db_gpg="$work/database.dump.gpg"
 docs_gpg="$work/documents.tar.gpg"
 manifest="$work/MANIFEST.json"
+expected_rows_file="$work/expected-table-rows.json"
+if ! node --input-type=module - "$expected_rows_file" <<'JS'
+import { writeFile } from 'node:fs/promises';
+import pg from 'pg';
+const client = new pg.Client();
+await client.connect();
+try {
+  const names = (await client.query("select quote_ident(table_name) as quoted_name, table_name from information_schema.tables where table_schema='public' order by table_name")).rows;
+  const rows = {};
+  for (const name of names) {
+    rows[name.table_name] = Number((await client.query(`select count(*)::bigint as value from ${name.quoted_name}`)).rows[0].value);
+  }
+  await writeFile(process.argv[2], JSON.stringify(rows, null, 2) + '\n', { mode: 0o600 });
+} finally {
+  await client.end();
+}
+JS
+then
+  failure_reason='source table row counts could not be recorded'
+  { echo "$failure_reason" >&2; exit 2; }
+fi
 echo 'backup stage: database dump and encryption'
 if ! "$pg_dump_cmd" --format=custom "$PGDATABASE" \
   | gpg --batch --yes --trust-model always --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
@@ -273,6 +355,7 @@ cat > "$manifest" <<JSON
   "backup_completed_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "database": {"format":"pg_dump/custom encrypted stream","sha256_encrypted":"${db_sha}"},
   "document_storage": {"archive":"documents.tar.gpg","sha256_encrypted":"${docs_sha}"},
+  "table_rows": $(cat "$expected_rows_file"),
   "retention_days": ${retention_days},
   "encrypted": true,
   "plaintext_intermediates": false
@@ -300,7 +383,8 @@ if ! RESTORE_DATABASE_URL="$BACKUP_VERIFY_DATABASE_URL" \
   RESTORE_GPG_HOMEDIR="$BACKUP_GPG_HOMEDIR" \
   RESTORED_STORAGE_DIR="$restored_docs" RESTORE_SOURCE_STORAGE_DIR="$DOCUMENT_STORAGE_DIR" \
   RESTORE_REPORT="$restore_report" RESTORE_SCHEMA_REPORT="$schema_report" \
-  PGPASSFILE="$verify_pgpass" PGPASSWORD="$verify_password" PGHOST="$verify_host" PGPORT="$verify_port" \
+  BACKUP_MANIFEST_GPG="$work/manifest.json.gpg" \
+  PGPASSFILE="$verify_pgpass" PGHOST="$verify_host" PGPORT="$verify_port" \
   PGDATABASE="$verify_database" PGUSER="$verify_user" \
   "$restore_script"; then
   failure_reason='isolated restore verification failed'
@@ -326,7 +410,7 @@ secondary_db_sha=$(sha256sum "$secondary_db" | awk '{print $1}')
 secondary_docs_sha=$(sha256sum "$secondary_docs" | awk '{print $1}')
 secondary_manifest_sha=$(sha256sum "$secondary_manifest" | awk '{print $1}')
 primary_manifest_sha=$(sha256sum "$work/manifest.json.gpg" | awk '{print $1}')
-[[ "$secondary_db_sha" == "$db_sha" && "$secondary_docs_sha" == "$docs_sha" && \
+  [[ "$secondary_db_sha" == "$db_sha" && "$secondary_docs_sha" == "$docs_sha" && \
   "$secondary_manifest_sha" == "$primary_manifest_sha" ]] || {
   failure_reason='secondary backup copy hash mismatch'; { echo "$failure_reason" >&2; exit 2; }
 }
@@ -373,10 +457,12 @@ fi
 cp -f "$success_tmp" "$state_tmp"
 atomic_state "$state_dir/last-attempt.json" "$success_tmp"
 atomic_state "$state_dir/last-success.json" "$state_tmp"
+success_marker_published=true
 chmod 0600 "$restore_report" "$restore_report.verified"
 
 if [[ "${BACKUP_PRUNE_ENABLED:-true}" == true ]]; then
   if ! BACKUP_ROOT="$BACKUP_ROOT" BACKUP_STATE_DIR="$state_dir" \
+    BACKUP_SECONDARY_ROOT="$BACKUP_SECONDARY_ROOT" \
     BACKUP_RETENTION_DAYS="$retention_days" \
     "$script_dir/prune-kanei-backups.sh" --execute --timestamp "$timestamp"; then
     failure_reason='verified retention cleanup failed'

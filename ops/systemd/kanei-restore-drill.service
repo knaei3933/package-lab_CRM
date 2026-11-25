@@ -1,9 +1,11 @@
 [Unit]
 Description=Run isolated Kanei CRM restore drill
+OnFailure=kanei-backup-failure.service
 
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/kanei/restore-drill.env
+TimeoutStartSec=6h
 ExecStart=/opt/kanei-crm/scripts/run-restore-drill.sh
 User=kanei-backup
 Group=kanei-backup

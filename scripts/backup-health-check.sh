@@ -35,6 +35,12 @@ const ageHours = state.completed_at ? (now - Date.parse(state.completed_at)) / 3
 if (state.status !== 'success' || state.verified !== true || state.secondary_copied !== true) problems.push('success state is incomplete');
 if (!Number.isFinite(ageHours) || ageHours > Number(env.MAX_AGE_HOURS)) problems.push(`success age is ${Number.isFinite(ageHours) ? ageHours.toFixed(2) : 'unknown'} hours`);
 const report = state.restore_report ? `${state.restore_report}.verified` : '';
+let lastAttempt = {};
+try { lastAttempt = JSON.parse(await readFile(resolve(env.BACKUP_STATE_DIR) + '/last-attempt.json', 'utf8')); } catch {}
+if (lastAttempt.status === 'failed' &&
+    (!state.completed_at || !lastAttempt.failed_at || Date.parse(lastAttempt.failed_at) > Date.parse(state.completed_at))) {
+  problems.push('latest backup attempt failed');
+}
 if (!report) problems.push('restore report is missing');
 else {
   try {

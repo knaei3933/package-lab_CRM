@@ -26,6 +26,7 @@ while (($#)); do
 done
 [[ "$requested_timestamp" =~ ^[0-9]{14}$ ]] || { echo 'a valid --timestamp is required' >&2; exit 2; }
 : "${BACKUP_ROOT:?BACKUP_ROOT is required}"
+: "${BACKUP_SECONDARY_ROOT:?BACKUP_SECONDARY_ROOT is required}"
 : "${BACKUP_STATE_DIR:?BACKUP_STATE_DIR is required}"
 daily_keep=${BACKUP_DAILY_KEEP:-7}
 weekly_keep=${BACKUP_WEEKLY_KEEP:-4}
@@ -49,6 +50,7 @@ cleanup_status=0
 trap 'cleanup_status=$?; rm -f -- "$plan_file"; exit "$cleanup_status"' EXIT
 
 if ! BACKUP_ROOT="$BACKUP_ROOT" BACKUP_STATE_DIR="$BACKUP_STATE_DIR" \
+  BACKUP_SECONDARY_ROOT="$BACKUP_SECONDARY_ROOT" \
   REQUESTED_TIMESTAMP="$requested_timestamp" DAILY_KEEP="$daily_keep" \
   WEEKLY_KEEP="$weekly_keep" MAX_DELETE="$max_delete" RETENTION_DAYS="$retention_days" \
   STATE_PATH="$state" REPORT_PATH="$report" \
@@ -66,14 +68,17 @@ if (state.status !== 'success' || state.verified !== true || state.secondary_cop
   process.exit(1);
 }
 const root = resolve(env.BACKUP_ROOT);
+const secondaryRoot = resolve(env.BACKUP_SECONDARY_ROOT);
 const kinds = [
   ['database', 'kanei-database-', '.dump.gpg'],
   ['documents', 'kanei-documents-', '.tar.gpg'],
   ['manifest', 'kanei-manifest-', '.json.gpg']
 ];
-const current = {};
+const currentPrimary = {};
+const currentSecondary = {};
 for (const [kind, prefix, suffix] of kinds) {
   const path = resolve(state.primary[kind]);
+  const secondaryPath = resolve(state.secondary[kind]);
   const expected = `${prefix}${state.timestamp}${suffix}`;
   if (isAbsolute(path) === false || !path.startsWith(`${root}/`) || !path.endsWith(expected)) {
     console.error(`current ${kind} is outside BACKUP_ROOT or has an unexpected name`);
@@ -84,7 +89,13 @@ for (const [kind, prefix, suffix] of kinds) {
     console.error(`current ${kind} hash mismatch; deletion is disabled`);
     process.exit(1);
   }
-  current[kind] = path;
+  const secondaryActual = createHash('sha256').update(await readFile(secondaryPath)).digest('hex');
+  if (secondaryActual !== state.hashes[kind]) {
+    console.error(`current secondary ${kind} hash mismatch; deletion is disabled`);
+    process.exit(1);
+  }
+  currentPrimary[kind] = path;
+  currentSecondary[kind] = secondaryPath;
 }
 const names = new Set();
 for (const entry of await readdir(root, { withFileTypes: true })) {
@@ -94,7 +105,10 @@ for (const entry of await readdir(root, { withFileTypes: true })) {
 }
 const candidates = [];
 for (const timestamp of [...names].filter(value => value !== state.timestamp).sort().reverse()) {
-  const paths = kinds.map(([, prefix, suffix]) => `${root}/${prefix}${timestamp}${suffix}`);
+  const paths = [
+    ...kinds.map(([, prefix, suffix]) => `${root}/${prefix}${timestamp}${suffix}`),
+    ...kinds.map(([, prefix, suffix]) => `${secondaryRoot}/${prefix}${timestamp}${suffix}`)
+  ];
   const hashes = [];
   try {
     for (const path of paths) hashes.push(createHash('sha256').update(await readFile(path)).digest('hex'));

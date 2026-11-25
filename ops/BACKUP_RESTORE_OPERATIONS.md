@@ -46,10 +46,13 @@ NAS 上で Docker を使う場合でも、バックアップは host 側の syst
 4. `ops/systemd/kanei-backup.service` の `ReadWritePaths` を実設定に合わせて狭める。既定の `/var/lib/kanei` は例である。
 5. unit と timer を `/etc/systemd/system/` に copy する。
    ```
+   sudo cp ops/systemd/kanei-backup-failure.service /etc/systemd/system/
    sudo cp ops/systemd/kanei-backup.{service,timer} /etc/systemd/system/
    sudo cp ops/systemd/kanei-backup-health.{service,timer} /etc/systemd/system/
+   sudo cp ops/kanei-restore-drill.env.example /etc/kanei/restore-drill.env
+   sudo cp ops/systemd/kanei-restore-drill.{service,timer} /etc/systemd/system/
    sudo systemctl daemon-reload
-   sudo systemctl enable --now kanei-backup.timer kanei-backup-health.timer
+   sudo systemctl enable --now kanei-backup.timer kanei-backup-health.timer kanei-restore-drill.timer
    ```
 6. 最初の 1 回は `sudo systemctl start kanei-backup.service` で手動確認する。
 7. 状態は `systemctl status kanei-backup.service`、`journalctl -u kanei-backup.service`、`${BACKUP_STATE_DIR}/last-success.json`、`${BACKUP_STATE_DIR}/last-health.json` で見る。
@@ -76,13 +79,13 @@ sudo systemctl reset-failed
 1. lock、必須設定、鍵 ring、空き容量、宛先の確認。
 2. DB を custom-format `pg_dump` で stream し、GPG 公開鍵で暗号化。
 3. 文書 tar を stream し、暗号化。平文の dump/tar はディスクに残さない。
-4. 新しい暗号物を、分離 scratch DB に実際に `pg_restore` し、表ごとの行数、文書 SHA-256、audit の append-only トリガ、アプリの `schema-preflight` を確認。
-5. 二次保存先に `.partial` で書き、三つの暗号物の SHA-256 を一致確認。
+4. 元 DB の表ごと行数を暗号 manifest に記録し、新しい暗号物を、分離 scratch DB に実際に `pg_restore` して manifest の行数・文書 SHA-256・audit の append-only トリガ・アプリの `schema-preflight` と照合する。
+5. 二次保存先に `.partial` で書き、三つの暗号物ずつの SHA-256 を primary と一致確認。
 6. 一致後に primary に publish し、secondary を rename。この時点以降のみ `last-success.json` を書く。
-7. 検証済み現行を除外して retention を dry-run 計算し、上限つきで削除。
+7. 検証済み現行を除外して primary/secondary を同じ規則で dry-run 計算し、上限つきで削除。
 8. 成功通知。
 
-失敗では、この実行の final 名・partial 名だけを掃除し、`last-attempt.json` に `status: failed` を書く。古い `last-success.json` は消さない。それは「前回成功」として有益だが、`backup-health-check.sh` が年齢で異常化する。通知コマンドは stdin に subject と body を受け取る実行可能コマンドで指定する。未設定なら状態ファイルと journal/log のみ。
+publish 前の失敗では、この実行の final 名・partial 名だけを掃除し、`last-attempt.json` に `status: failed` を書く。publish 後に retention だけ失敗した場合は、公開済み一次・二次集合を消さず、`last-attempt.json` に `status: retention_cleanup_failed` と `backup_succeeded: true` を書き、通知題名は RETENTION FAILED にする。`last-success.json` は実在する公開集合を指し続ける。それ以前の失敗では古い `last-success.json` を消さない。通知コマンドは stdin に subject と body を受け取る実行可能コマンドで指定する。未設定なら状態ファイルと journal/log のみ。systemd が script 前に止めた場合は `OnFailure=kanei-backup-failure.service` を使う。
 
 二次宛先が mount 切れ・書き込み不可・hash 不一致のときは失敗扱いになり、成功印は書かれない。
 
@@ -99,8 +102,8 @@ BACKUP_ROOT=/... BACKUP_STATE_DIR=/... BACKUP_MAX_AGE_HOURS=26 \
 
 `prune-kanei-backups.sh` は既定が dry-run。削除には次をすべて要求する:
 
-- 現行 timestamp の `last-success.json` が `verified: true` かつ `secondary_copied: true`。
-- primary 三暗号物の hash が state と一致。
+- primary・secondary 両方の実物を見て、現行 timestamp の `last-success.json` が `verified: true` かつ `secondary_copied: true`。
+- primary・secondary それぞれ三暗号物の hash が state と一致。
 - `.verified` 復元レポートが `passed: true`。
 - 現行 timestamp を削除対象に含めない。
 - 1 回の削除数が `BACKUP_PRUNE_MAX_DELETE`（初期 100）以下。
@@ -110,8 +113,8 @@ BACKUP_ROOT=/... BACKUP_STATE_DIR=/... BACKUP_MAX_AGE_HOURS=26 \
 
 計画だけ:
 ```
-BACKUP_ROOT=/... BACKUP_STATE_DIR=/... \
-  /opt/kanei-crm/scripts/prune-kanei-backups.sh --execute --timestamp 20261125020000
+BACKUP_ROOT=/... BACKUP_SECONDARY_ROOT=/... BACKUP_STATE_DIR=/... \
+  /opt/kanei-crm/scripts/prune-kanei-backups.sh --timestamp 20261125020000
 ```
 ただし最初に引数なしで計画を必ず読む。`--execute` は state が現行の証明を満たすときのみ使う。
 
@@ -119,27 +122,20 @@ BACKUP_ROOT=/... BACKUP_STATE_DIR=/... \
 
 本物のバックアップを、本番 DB とは別の Postgres と一時文書フォルダへ戻す。目的 DB 名は必ず `kanei_restore_drill_<suffix>` にする。
 
-1. 空の drill DB を作る。`restore-verification.sh` 自身も空チェックと protected-name ガードを持つ。
-2. `RESTORE_DATABASE_URL` を libpq に展開し、`PGDATABASE` を drill DB にする。
-3. 既存バックアップを使う訓練:
+1. `/etc/kanei/restore-drill.env` に既存 backup 三物・source docs・`DRILL_REPORT` を設定する。URL の DB 名は必ず `kanei_restore_drill_<suffix>` にする。
+2. `run-restore-drill.sh` 自身が空 drill DB を作り、`restore-verification.sh` の protected-name と空チェックを通して復元する。
    ```
-   RESTORE_DATABASE_URL=... \
-   RESTORE_TARGET_DB=kanei_restore_drill_20261205 \
-   RESTORE_CONFIRM_TOKEN=kanei-restore-confirm-20261119 \
-   BACKUP_DATABASE_GPG=/.../kanei-database-....dump.gpg \
-   BACKUP_DOCUMENTS_GPG=/.../kanei-documents-....tar.gpg \
-   RESTORE_GPG_HOMEDIR=/... \
-   RESTORED_STORAGE_DIR=$(mktemp -d) \
-   RESTORE_SOURCE_STORAGE_DIR=/var/lib/kanei/documents \
-   DRILL_REPORT=/var/lib/kanei/backup-state/drill-20261205.json \
+   set -a
+   . /etc/kanei/restore-drill.env
+   set +a
    /opt/kanei-crm/scripts/run-restore-drill.sh
    ```
-   （実際の URL は環境ファイルから source し、コマンド履歴に貼らない。）
-4. `drill DB` と一時文書フォルダを訓練終了後に DROP/削除する。時間・行数・hash 数はレポートに残る。
+   （環境ファイルは root 0600 にする。値をコマンド履歴に貼らない。）
+3. 成功・失敗どちらでも、script は drill DB と work/restored folder を cleanup する。失敗時は `DRILL_REPORT` を診断のために残す。
 5. 本番規模に近づけるには、まず drill DB を migrate してから `scripts/create-synthetic-restore-data.mjs` を使う。`--projects --documents-per-project --bytes` で大きさを決め、文書を一時 source root に作る。その集合を `backup-kanei.sh` で暗号化し、上記訓練を走らせる。
 6. レポートの `rto_seconds` は実行機械の参考値である。本番 NAS の値としては報告しない。本番値を出すには、本番同等の CPU・I/O・データ量・ネットワーク分離で別の承認付き訓練が必要である。
 
-`schema-preflight` は API の実装関数 `checkSchemaPreflight` を経由して確認する。表ごとの正確な行数と文書 hash も `DRILL_REPORT` に記録する。
+`schema-preflight` は API の実装関数 `checkSchemaPreflight` を経由して確認する。元 manifest の表ごと行数と実際の行数が一致しなければ不合格になる。文書 hash も `DRILL_REPORT` に記録する。
 
 ## 9. 失敗入れこみ訓練
 

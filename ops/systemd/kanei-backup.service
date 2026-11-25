@@ -1,12 +1,14 @@
 [Unit]
 Description=Kanei CRM encrypted backup and isolated restore proof
 Documentation=file:/opt/kanei-crm/ops/BACKUP_RESTORE_OPERATIONS.md
+OnFailure=kanei-backup-failure.service
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/kanei/backup.env
+TimeoutStartSec=4h
 ExecStart=/opt/kanei-crm/scripts/backup-kanei.sh
 User=kanei-backup
 Group=kanei-backup
@@ -26,7 +28,11 @@ ProtectControlGroups=true
 ProtectClock=true
 ProtectHostname=true
 LockPersonality=true
-MemoryDenyWriteExecute=true
+# MemoryDenyWriteExecute is intentionally omitted: this unit invokes Node, whose
+# JIT needs executable pages. The 2026-11-25 local PR_SET_MDWE check with
+# Node 22 did not reproduce the reviewer's crash, but that check was not real
+# systemd; removing this hardening is safer than risking a non-starting backup.
+# Other hardening, including NoNewPrivileges, remains enabled.
 RestrictNamespaces=true
 RestrictRealtime=true
 RestrictSUIDSGID=true

@@ -3,14 +3,16 @@
 # confirmed empty scratch DB, and streams decrypted bytes without plaintext.
 # Required:
 #   RESTORE_DATABASE_URL, RESTORE_TARGET_DB, RESTORE_CONFIRM_TOKEN
-#   BACKUP_DATABASE_GPG, BACKUP_DOCUMENTS_GPG, RESTORE_GPG_HOMEDIR
+#   BACKUP_DATABASE_GPG, BACKUP_DOCUMENTS_GPG, BACKUP_MANIFEST_GPG,
+#   RESTORE_GPG_HOMEDIR
 #   RESTORED_STORAGE_DIR, RESTORE_SOURCE_STORAGE_DIR
 # Optional: RESTORE_REPORT, PG_RESTORE_CMD, PGPASSFILE
 set -euo pipefail
 umask 077
 require() { [[ -n "${!1:-}" ]] || { echo "missing env: $1" >&2; exit 2; }; }
 for name in RESTORE_DATABASE_URL RESTORE_TARGET_DB RESTORE_CONFIRM_TOKEN BACKUP_DATABASE_GPG \
-  BACKUP_DOCUMENTS_GPG RESTORE_GPG_HOMEDIR RESTORED_STORAGE_DIR RESTORE_SOURCE_STORAGE_DIR; do
+  BACKUP_DOCUMENTS_GPG BACKUP_MANIFEST_GPG RESTORE_GPG_HOMEDIR RESTORED_STORAGE_DIR \
+  RESTORE_SOURCE_STORAGE_DIR; do
   require "$name"
 done
 [[ "$RESTORE_CONFIRM_TOKEN" == 'kanei-restore-confirm-20261119' ]] || {
@@ -104,6 +106,9 @@ echo 'restore stage: documents'
 gpg --homedir "$RESTORE_GPG_HOMEDIR" --batch --quiet --decrypt "$BACKUP_DOCUMENTS_GPG" \
   | tar --extract --directory="$RESTORED_STORAGE_DIR"
 echo 'restore stage: schema preflight'
+expected_manifest="$work/expected-manifest.json"
+gpg --homedir "$RESTORE_GPG_HOMEDIR" --batch --quiet --output "$expected_manifest" \
+  --decrypt "$BACKUP_MANIFEST_GPG"
 
 report=${RESTORE_REPORT:-restore-verification-$(date -u +%Y%m%dT%H%M%SZ).json}
 (
@@ -115,7 +120,7 @@ export RESTORE_REPORT
 node "$script_dir/restore-verification.mjs" \
   --database "$PGDATABASE" --restored "$RESTORED_STORAGE_DIR" \
   --source "$RESTORE_SOURCE_STORAGE_DIR" --started "$started" --report "$report" \
-  --schema-report "$schema_report"
+  --schema-report "$schema_report" --expected-manifest "$expected_manifest"
 rc=$?
 (( rc == 0 )) || { echo 'restore integrity checks failed' >&2; exit "$rc"; }
 printf 'restore verification report: %s\n' "$report"
