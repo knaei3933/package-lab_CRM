@@ -64,6 +64,7 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
   PROJECT_ACCOUNTS_REQUIRED: '顧客・セブン化学・メーカーの3社を別々に選んでください',
   UNSUPPORTED_ROUTE: 'この案件の種類はまだ作成できません（作成できるのはF1案件だけです）',
   ROUTE_IMMUTABLE: '案件の種類はあとから変更できません',
+  PROJECT_ARCHIVED: '使用停止中の案件には書きこめません。代表者が使用を再開してから操作してください',
 
   // ---- R01: payment terms
   PAYMENT_TERMS_REQUIRED: '支払条件を選んでください（前払い・納品後払い・未定）',

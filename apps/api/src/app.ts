@@ -320,6 +320,17 @@ function requiredPaymentTermsInput(value: unknown):
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/**
+ * The owner's 2026-11-25 project-master rule uses the same vocabulary as project
+ * creation: read-only roles are named by what they are, and staff are named by
+ * the representative-only boundary instead of a generic forbidden answer.
+ */
+function projectMasterWriteRefusal(user: { role: UserRole }): { error: string; code: 'READ_ONLY_ROLE' | 'CEO_ONLY' } {
+  return user.role === 'viewer' || user.role === 'auditor'
+    ? { error: '閲覧・監査の権限では案件を変更できません', code: 'READ_ONLY_ROLE' }
+    : { error: 'この操作は代表者だけが行えます', code: 'CEO_ONLY' };
+}
+
 function isUuid(value: unknown): value is string {
   return typeof value === 'string' && UUID_PATTERN.test(value);
 }
@@ -1390,15 +1401,18 @@ export function createApp({
     return context.json(outcome.project, 201);
   });
 
-  // M8-UI3: the list the operator-UI project selector reads. It answers exactly
-  // the projects the caller may already open by id (admin: every non-deleted
-  // project; staff / viewer: only the project_assignments rows they hold), so
-  // the dropdown is UI support for the existing permission model — a role that
-  // cannot read a project never learns that it exists. Only the fields the
-  // selector renders are returned.
+  // M8-UI3 + p7/projedit: the list the operator UI reads. Default answers only
+  // runnable projects (never soft-deleted and never ARCHIVED). The representative
+  // may explicitly ask for stopped projects to review and restart them; staff,
+  // viewer and auditor cannot widen their own list.
   app.get('/api/projects', async (context) => {
     const user = await getSessionUser(context.req.raw, db);
     if (!user) return context.json({ error: '認証が必要です', code: 'AUTH_REQUIRED' }, 401);
+
+    const includeArchived = context.req.query('includeArchived') === 'true';
+    if (includeArchived && user.role !== 'admin') {
+      return context.json(projectMasterWriteRefusal(user), 403);
+    }
 
     const selectorColumns = {
       id: projects.id,
@@ -1406,15 +1420,17 @@ export function createApp({
       name: projects.name,
       status: projects.status
     };
+    const live = and(isNull(projects.deletedAt), sql`${projects.status}::text <> 'ARCHIVED'`);
     const rows = user.role === 'admin'
       ? await db.select(selectorColumns).from(projects)
-          .where(isNull(projects.deletedAt))
+          .where(includeArchived ? isNull(projects.deletedAt) : live)
           .orderBy(asc(projects.code))
       : await db.select(selectorColumns).from(projects)
           .innerJoin(projectAssignments, eq(projectAssignments.projectId, projects.id))
-          .where(and(eq(projectAssignments.userId, user.id), isNull(projects.deletedAt)))
+          .where(and(eq(projectAssignments.userId, user.id), live))
           .orderBy(asc(projects.code));
 
+    context.header('Cache-Control', 'private, no-store');
     return context.json({ projects: rows });
   });
 
@@ -1433,6 +1449,7 @@ export function createApp({
 
     const [project] = await db.select().from(projects).where(eq(projects.id, projectId)).limit(1);
     if (!project || project.deletedAt) return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
+    context.header('Cache-Control', 'private, no-store');
     return context.json(project);
   });
 
@@ -1447,35 +1464,101 @@ export function createApp({
       }, 400);
     }
 
+    const decision = canPerform(toActor(user), 'project:update', 'F1', projectId);
+    if (!decision.allowed) return context.json(projectMasterWriteRefusal(user), 403);
+
     const body = await context.req.json().catch(() => null) as any;
-    if (Object.hasOwn(body ?? {}, 'route') || Object.hasOwn(body ?? {}, 'businessUnit')) {
-      return context.json({ error: 'M0ではルート変更は禁止されています', code: 'ROUTE_IMMUTABLE' }, 422);
+    if (!body || typeof body !== 'object' || Array.isArray(body) || !Object.hasOwn(body, 'name')) {
+      return context.json({ error: '新しい案件名（name）を指定してください', code: 'PROJECT_UPDATE_INVALID' }, 422);
+    }
+    if (Object.hasOwn(body, 'route') || Object.hasOwn(body, 'businessUnit') || Object.hasOwn(body, 'code')) {
+      return context.json({ error: '案件コードと種類は変更できません', code: 'ROUTE_IMMUTABLE' }, 422);
+    }
+
+    const outcome = await db.transaction(async (tx) => {
+      const [current] = await tx.select().from(projects)
+        .where(eq(projects.id, projectId)).limit(1).for('update');
+      if (!current || current.deletedAt) return null;
+      const textCheck = validateProjectCreateText({ code: current.code, name: body.name });
+      if (!textCheck.ok) return { refusal: textCheck.code };
+      if (textCheck.input.name === current.name) return { changed: false as const, current };
+      const updatedAt = new Date();
+      const updated = { ...current, name: textCheck.input.name, updatedAt };
+      await tx.update(projects).set({ name: textCheck.input.name, updatedAt }).where(eq(projects.id, projectId));
+      await recordAuditEvent(tx, {
+        projectId,
+        id: uuidv7(updatedAt),
+        actorUserId: user.id,
+        action: 'PROJECT_RENAMED',
+        entityType: 'project',
+        entityId: projectId,
+        beforeState: { id: projectId, code: current.code, name: current.name, status: current.status },
+        afterState: { id: projectId, code: current.code, name: textCheck.input.name, status: current.status },
+        occurredAt: updatedAt,
+        requestMetadata: { operation: 'project:update', fields: ['name'] }
+      });
+      return { changed: true as const, current: updated };
+    });
+    if (outcome === null) return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
+    if ('refusal' in outcome) return context.json({ error: ERROR_MESSAGES_JA[outcome.refusal]!, code: outcome.refusal }, 422);
+    context.header('Cache-Control', 'private, no-store');
+    return context.json({
+      id: outcome.current.id, code: outcome.current.code, name: outcome.current.name,
+      status: outcome.current.status, changed: outcome.changed
+    });
+  });
+
+  app.patch('/api/projects/:projectId/activation', async (context) => {
+    const user = await getSessionUser(context.req.raw, db);
+    if (!user) return context.json({ error: '認証が必要です', code: 'AUTH_REQUIRED' }, 401);
+    const projectId = context.req.param('projectId');
+    if (!isUuid(projectId)) {
+      return context.json({
+        error: '経路パラメータ（projectId）はUUIDである必要があります',
+        code: 'INVALID_PATH_PARAMETER'
+      }, 400);
     }
 
     const decision = canPerform(toActor(user), 'project:update', 'F1', projectId);
-    if (!decision.allowed) return context.json({ error: '権限がありません', code: 'FORBIDDEN' }, 403);
-    if (typeof body?.name !== 'string' || body.name.length === 0) {
-      return context.json({ error: '更新項目が無効です', code: 'PROJECT_UPDATE_INVALID' }, 422);
+    if (!decision.allowed) return context.json(projectMasterWriteRefusal(user), 403);
+
+    const body = await context.req.json().catch(() => null) as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body) || !Object.hasOwn(body, 'isActive') || typeof body.isActive !== 'boolean') {
+      return context.json({ error: '使用停止・再開（isActive）には true か false を指定してください', code: 'PROJECT_UPDATE_INVALID', field: 'isActive' }, 422);
     }
 
-    const [current] = await db.select().from(projects).where(eq(projects.id, projectId)).limit(1);
-    if (!current || current.deletedAt) return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
-    const updated = { name: body.name, updatedAt: new Date() };
-    await db.transaction(async (tx) => {
-      await tx.update(projects).set(updated).where(eq(projects.id, projectId));
+    const wanted = body.isActive;
+    const outcome = await db.transaction(async (tx) => {
+      const [current] = await tx.select().from(projects)
+        .where(eq(projects.id, projectId)).limit(1).for('update');
+      if (!current || current.deletedAt) return null;
+      const archived = current.status === 'ARCHIVED';
+      if (archived === !wanted) return { changed: false as const, project: current };
+      // The current application creates only DRAFT work; there is no previous-active
+      // column, so resume intentionally returns to the same non-archived state.
+      const status = (wanted ? 'DRAFT' : 'ARCHIVED') as 'DRAFT' | 'ARCHIVED';
+      const updatedAt = new Date();
+      await tx.update(projects).set({ status, updatedAt }).where(eq(projects.id, projectId));
       await recordAuditEvent(tx, {
         projectId,
-        id: uuidv7(updated.updatedAt),
+        id: uuidv7(updatedAt),
         actorUserId: user.id,
-        action: 'PROJECT_UPDATED',
+        action: wanted ? 'PROJECT_RESUMED' : 'PROJECT_ARCHIVED',
         entityType: 'project',
         entityId: projectId,
-        beforeState: current,
-        afterState: { ...current, ...updated },
-        occurredAt: updated.updatedAt
+        beforeState: { id: projectId, code: current.code, name: current.name, status: current.status },
+        afterState: { id: projectId, code: current.code, name: current.name, status },
+        occurredAt: updatedAt,
+        requestMetadata: { operation: 'project:update', isActive: wanted }
       });
+      return { changed: true as const, project: { ...current, status, updatedAt } };
     });
-    return context.json({ ...current, ...updated });
+    if (!outcome) return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
+    context.header('Cache-Control', 'private, no-store');
+    return context.json({
+      id: outcome.project.id, code: outcome.project.code, name: outcome.project.name,
+      status: outcome.project.status, changed: outcome.changed
+    });
   });
 
   app.post('/api/ceo-approvals', async (context) => {

@@ -1100,6 +1100,10 @@ export const ERROR_DICTIONARY: Readonly<Record<string, ErrorDictionaryEntry>> = 
     ja: 'この操作の権限がありません。',
     ko: '이 작업을 할 권한이 없습니다.'
   },
+  PROJECT_ARCHIVED: {
+    ja: '使用停止中の案件には書きこめません。代表者が使用を再開してから操作してください。',
+    ko: '사용 정지 중인 안건에는 기록할 수 없습니다. 대표자가 사용을 다시 시작한 후 작업하세요.'
+  },
   ROUTE_IMMUTABLE: {
     ja: '案件の取引ルートは変更できません。変更せずに、ほかの項目だけを更新してください。',
     ko: '안건의 거래 경로는 변경할 수 없습니다. 다른 항목만 갱신하세요.'
