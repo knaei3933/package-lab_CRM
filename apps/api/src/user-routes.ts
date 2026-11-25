@@ -85,7 +85,9 @@ function parseUsername(value: unknown): { ok: true; value: string } | { ok: fals
 function parseDisplayName(value: unknown): { ok: true; value: string } | { ok: false } {
   if (typeof value !== 'string') return { ok: false };
   const value_ = value.trim();
-  return value_.length >= 1 && value_.length <= 64 && !/[\u0000-\u001f\u007f]/.test(value_)
+  // \p{Cf} also rejects zero-width spaces and bidi overrides; this matches the
+  // customer name rule in p5-routes.ts rather than a users-only vocabulary.
+  return value_.length >= 1 && value_.length <= 64 && !/[\p{Cc}\p{Cf}]/u.test(value_)
     ? { ok: true, value: value_ } : { ok: false };
 }
 
@@ -361,8 +363,9 @@ export function registerUserRoutes(app: Hono<any>, { db, recordAuditEvent }: Use
       const updated = { role: nextRole, updatedAt: now };
       await tx.update(users).set(updated).where(eq(users.id, userId));
       // The role-aware session hash lets an old build fail closed for auditor
-      // sessions. Rewrite the hash prefix in the same transaction so the same
-      // browser session continues — now with the new role read on every request.
+      // sessions. Rewrite the hash prefix in the same transaction so staff and
+      // viewer changes keep the session; the existing 0032 trigger deliberately
+      // revokes sessions when a target becomes auditor, forcing a new login.
       const liveSessions = await tx.select({ id: sessions.id, tokenHash: sessions.tokenHash })
         .from(sessions).where(and(eq(sessions.userId, userId), sql`${sessions.revokedAt} is null`));
       for (const session of liveSessions) {

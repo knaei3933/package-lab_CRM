@@ -109,7 +109,6 @@
 
 .p7-users-table {
   width: 100%;
-  min-width: 72rem;
   border-collapse: collapse;
   font-size: 0.875rem;
 }
@@ -120,6 +119,23 @@
   border-bottom: 1px solid var(--line);
   text-align: left;
   vertical-align: top;
+}
+
+.p7-users-table tbody th,
+.p7-users-table tbody td {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* A maximum keeps two maximum-length identities on the same row without
+   dragging the representative-only directory past its card edge. */
+.p7-users-table tbody th[scope="row"] {
+  max-width: 21rem;
+}
+
+.p7-users-table tbody td[data-label="表示名"] {
+  max-width: 18rem;
 }
 
 .p7-users-table thead th {
