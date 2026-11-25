@@ -333,6 +333,7 @@ Web はこの `code` で辞書を引いてください。表にないコード�
 | `DELIVERY_EVIDENCE_PROJECT_MISMATCH` | 422 | 納品の証跡がこの案件に見つかりません |  |
 | `DELIVERY_EVIDENCE_ORDER_MISMATCH` | 422 | 納品の証跡は別の発注に紐付いています |  |
 | `DELIVERY_ALREADY_CONFIRMED` | 422 | この納品はすでに確認済みです |  |
+| `DELIVERY_ROWS_REQUIRED` | 409 | 納品の記録がないため「納品済み」にできません。納品の明細を記録してから進めてください | p7 Y2（REMAINING.md の推奨案 (a)）: `FILM_DELIVERED` への遷移は納品行が 1 行以上あることを要求する。競合は発注行ロック内で再検査する |
 | `DELIVERY_SEQUENCE_EXISTS` | 422 | この納品の連番はすでに登録されています |  |
 | `INVALID_DELIVERY_SEQUENCE` | 422 | 納品の連番は1以上の整数にしてください |  |
 | `DELIVERY_UNIT_MISMATCH` | 422 | 納品の単位は発注の明細と同じ単位にしてください | `lineUnit`, `deliveredUnit`（単位の値。表示は日本語ラベルに変換） |
