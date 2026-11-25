@@ -28,6 +28,63 @@ const ids = {
 const tokens: Partial<Record<'admin' | 'staff' | 'viewer' | 'auditor' | 'outside', string>> = {};
 const ORDER_COUNT = 80;
 
+/**
+ * Real PostgreSQL answers measured with `SELECT $1::timestamptz` on the
+ * scratch database. Cursor syntax checks that already rejected a shape before
+ * this fix (for example 7-digit fractions) stay 422 even when PostgreSQL would
+ * truncate it.
+ */
+const POSTGRES_CURSOR_BOUNDARY: ReadonlyArray<{ value: string; postgresAccepts: boolean }> = [
+  { value: '0000-11-02 00:00:00+00', postgresAccepts: false },
+  { value: '0001-11-02 00:00:00+00', postgresAccepts: true },
+  { value: '9999-11-02 00:00:00+00', postgresAccepts: true },
+  { value: '2024-02-28 00:00:00+00', postgresAccepts: true },
+  { value: '2024-02-29 00:00:00+00', postgresAccepts: true },
+  { value: '2024-02-30 00:00:00+00', postgresAccepts: false },
+  { value: '2023-02-28 00:00:00+00', postgresAccepts: true },
+  { value: '2023-02-29 00:00:00+00', postgresAccepts: false },
+  { value: '2026-02-28 00:00:00+00', postgresAccepts: true },
+  { value: '2026-02-29 00:00:00+00', postgresAccepts: false },
+  { value: '2026-02-30 00:00:00+00', postgresAccepts: false },
+  { value: '2026-02-30T00:00:00Z', postgresAccepts: false },
+  { value: '2026-04-30 00:00:00+00', postgresAccepts: true },
+  { value: '2026-04-31 00:00:00+00', postgresAccepts: false },
+  { value: '2026-12-31 00:00:00+00', postgresAccepts: true },
+  { value: '2026-11-02 23:59:59+00', postgresAccepts: true },
+  { value: '2026-11-02 24:00:00+00', postgresAccepts: true },
+  { value: '2026-11-02 24:00:01+00', postgresAccepts: false },
+  { value: '2026-11-02 00:00:00+15:59', postgresAccepts: true },
+  { value: '2026-11-02 00:00:00+16:00', postgresAccepts: false },
+  { value: '2026-11-02 00:00:00-15:59', postgresAccepts: true },
+  { value: '2026-11-02 00:00:00-16:00', postgresAccepts: false },
+  { value: '2026-11-02 00:00:00+24', postgresAccepts: false },
+  { value: '2026-11-02 00:00:00+0900', postgresAccepts: true },
+  { value: '2026-11-02 00:00:00+09', postgresAccepts: true },
+  { value: '2026-11-02T00:00:00Z', postgresAccepts: true },
+  { value: '2026-11-02T00:00:00+00', postgresAccepts: true },
+  { value: '2026-11-02T00:00:00+00:00', postgresAccepts: true },
+  { value: '2026-11-02T00:00:00+09:00', postgresAccepts: true },
+  { value: '2026-11-02 00:00:00+00', postgresAccepts: true },
+  { value: '2026-11-02 00:00:00.0+00', postgresAccepts: true },
+  { value: '2026-11-02 00:00:00.123+00', postgresAccepts: true },
+  { value: '2026-11-02 00:00:00.123456+00', postgresAccepts: true },
+  { value: '2026-11-02 00:00:00.1234567+00', postgresAccepts: true },
+  { value: '2026-13-02 00:00:00+00', postgresAccepts: false },
+  { value: '2026-11-00 00:00:00+00', postgresAccepts: false },
+  { value: '2026-11-02 25:00:00+00', postgresAccepts: false },
+  { value: '2026-11-02 00:00:60+00', postgresAccepts: true },
+  { value: '2026-11-02 00:00:00+99', postgresAccepts: false },
+  { value: '2026-11-02 00:00:00+00:60', postgresAccepts: false }
+];
+
+function cursorForCreatedAt(createdAt: string): string {
+  return Buffer.from(JSON.stringify({
+    projectId: ids.project,
+    createdAt,
+    id: uuidv7()
+  }), 'utf8').toString('base64url');
+}
+
 interface FilmOrderPage {
   orders: Array<{ id: string; code: string; sevenPurchaseOrderId?: string | null }>;
   count: number;
@@ -405,6 +462,58 @@ describe('p7 project film order listing', () => {
       get(tokens.staff!, '')
     );
     expect(crossed.status).toBe(422);
+  });
+
+  it('rejects cursor dates accepted by JavaScript but not PostgreSQL', async () => {
+    const app = createApp({ db });
+    const invalidDates = [
+      '2026-02-30 00:00:00+00',
+      '2026-02-30T00:00:00Z',
+      '0000-11-02 00:00:00+00',
+      '2026-11-02T00:00:00+16:00',
+      '2026-11-02 00:00:00+24'
+    ];
+    for (const createdAt of invalidDates) {
+      const response = await app.request(
+        `/api/projects/${ids.project}/film-supply-orders?limit=5&order=desc&cursor=${encodeURIComponent(cursorForCreatedAt(createdAt))}`,
+        get(tokens.staff!, '')
+      );
+      expect(response.status, createdAt).toBe(422);
+      const body = await response.json() as { code: string };
+      expect(body.code, createdAt).toBe('VALIDATION_FAILED');
+    }
+  });
+
+  it('matches the measured PostgreSQL timestamp boundary without a server error', async () => {
+    const app = createApp({ db });
+    const statuses: Array<{ value: string; status: number }> = [];
+    for (const boundary of POSTGRES_CURSOR_BOUNDARY) {
+      const response = await app.request(
+        `/api/projects/${ids.project}/film-supply-orders?limit=5&order=desc&cursor=${encodeURIComponent(cursorForCreatedAt(boundary.value))}`,
+        get(tokens.staff!, '')
+      );
+      statuses.push({ value: boundary.value, status: response.status });
+      if (response.status !== 422) {
+        // Discard the body before the next request; only the response code
+        // participates in this contract table.
+        await response.text();
+      }
+    }
+    for (const boundary of POSTGRES_CURSOR_BOUNDARY) {
+      const status = statuses.find((entry) => entry.value === boundary.value)!.status;
+      // Keep cursor checks that already rejected a shape before this fix; all
+      // PostgreSQL-rejected shapes become 422, never 500.
+      const currentSyntaxAllows = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}(?::?\d{2})?)$/.test(boundary.value);
+      // JS's own parser rejects several ISO spellings that PostgreSQL accepts
+      // (notably +00). Preserve those established 200 cases explicitly.
+      // Existing checks reject second 60 before PostgreSQL (which accepts it
+      // as a leap-second-style carry); keep that established 422.
+      const second = Number(boundary.value.slice(17, 19));
+      const legacyCursorAccepts = currentSyntaxAllows && second <= 59;
+      const expected = boundary.postgresAccepts && legacyCursorAccepts ? 200 : 422;
+      expect(status, boundary.value).toBe(expected);
+      expect(status, boundary.value).not.toBe(500);
+    }
   });
 
   it('rejects attention paging and non-decimal limits instead of producing a dead cursor', async () => {

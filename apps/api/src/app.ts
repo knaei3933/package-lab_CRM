@@ -227,6 +227,38 @@ interface FilmOrderCursor {
 const FILM_ORDER_CURSOR_TIMESTAMP = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}(?::?\d{2})?)$/;
 
 /**
+ * `new Date` is deliberately permissive about non-existent calendar dates and
+ * displacements that PostgreSQL later rejects. Validate the exact text without
+ * constructing a Date so cursor parsing stays 422 instead of reaching SQL.
+ */
+function isPostgreSqlTimestamptzText(value: string): boolean {
+  const match = value.match(FILM_ORDER_CURSOR_TIMESTAMP);
+  if (!match) return false;
+  const year = Number(value.slice(0, 4));
+  const month = Number(value.slice(5, 7));
+  const day = Number(value.slice(8, 10));
+  const hour = Number(value.slice(11, 13));
+  const minute = Number(value.slice(14, 16));
+  const second = Number(value.slice(17, 19));
+  const fractionText = value.slice(20).match(/^\.(\d{1,6})/)?.[1] ?? '0';
+  const fraction = Number(fractionText.padEnd(6, '0'));
+  if (year < 1 || month < 1 || month > 12 || day < 1) return false;
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  if (day > daysInMonth) return false;
+  if (hour === 24) return minute === 0 && second === 0 && fraction === 0;
+  if (hour > 23 || minute > 59 || second > 59) return false;
+
+  const zone = value.match(/(?:Z|[+-]\d{2}(?::?\d{2})?)$/)?.[0] ?? '';
+  if (zone === 'Z') return true;
+  const offsetMatch = zone.match(/^([+-])(\d{2})(?::?(\d{2}))?$/);
+  if (!offsetMatch) return false;
+  const offsetHours = Number(offsetMatch[2]);
+  const offsetMinutes = Number(offsetMatch[3] ?? '0');
+  if (offsetMinutes > 59) return false;
+  return offsetHours < 15 || (offsetHours === 15 && offsetMinutes <= 59);
+}
+
+/**
  * The cursor is opaque to clients and self-scoped to one project. Table order
  * is (created_at, id), so the same key can never move between pages when rows
  * arrive with the same timestamp.
@@ -244,8 +276,7 @@ function decodeFilmOrderCursor(value: string): FilmOrderCursor | null {
     if (typeof cursor.id !== 'string' || !isUuid(cursor.id)) return null;
     if (typeof cursor.createdAt !== 'string') return null;
     if (!FILM_ORDER_CURSOR_TIMESTAMP.test(cursor.createdAt)) return null;
-    const parsedAt = new Date(cursor.createdAt);
-    if (Number.isNaN(parsedAt.getTime())) return null;
+    if (!isPostgreSqlTimestamptzText(cursor.createdAt)) return null;
     return { projectId: cursor.projectId, createdAt: cursor.createdAt, id: cursor.id };
   } catch {
     return null;
