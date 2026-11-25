@@ -1,5 +1,5 @@
 import { cookies } from 'next/headers';
-import { loadSession, PROJECT_COOKIE } from './api';
+import { callApi, loadSession, PROJECT_COOKIE } from './api';
 import type { SessionState } from './api';
 import { loadSelectableProjectList } from './project-data';
 import type { ProjectSummary } from './project-data';
@@ -28,7 +28,19 @@ export async function resolveRouteProject(segment: string): Promise<RouteProject
   // the API's per-project permission still decides the read.
   const list = await loadSelectableProjectList(session.user.role === 'admin');
   if (list.error) return { kind: 'list-failed', error: list.error };
-  const project = code ? list.projects.find((candidate) => candidate.code === code) : undefined;
+  let project = code ? list.projects.find((candidate) => candidate.code === code) : undefined;
+  if (code && !project) {
+    // A stopped project is absent from the default chooser list, but a formerly
+    // open address can still resolve through the same project:read permission.
+    const direct = await callApi<{ id?: unknown; code?: unknown; name?: unknown; status?: unknown }>(
+      `/api/projects/by-code/${encodeURIComponent(code)}`
+    );
+    const row = direct.data;
+    if (direct.ok && row && typeof row.id === 'string' && typeof row.code === 'string'
+      && typeof row.name === 'string' && typeof row.status === 'string') {
+      project = { id: row.id, code: row.code, name: row.name, status: row.status };
+    }
+  }
   return project
     ? { kind: 'open', project, projects: list.projects }
     : { kind: 'not-found', code, projects: list.projects };

@@ -280,6 +280,16 @@ describe('visibility', () => {
       expect(answer.headers.get('cache-control')).toBe('private, no-store');
     }
     expect((await get('staffOther', `/api/projects/${ids.project}`)).status).toBe(403);
+    // The named route resolver lets the old /p/{code} address render for readers,
+    // while the chooser list stays clean.
+    for (const role of ['staff', 'viewer', 'auditor'] as const) {
+      const byCode = await get(role, '/api/projects/by-code/PROJEDIT-A');
+      expect(byCode.status, role).toBe(200);
+      expect(byCode.body).toMatchObject({ code: 'PROJEDIT-A', status: 'ARCHIVED' });
+    }
+    expect((await get('staffOther', '/api/projects/by-code/PROJEDIT-A')).status).toBe(403);
+    expect((await get('admin', '/api/projects/by-code/PROJEDIT-MISSING')).status).toBe(404);
+    expect((await get('admin', '/api/projects/by-code/bad code')).status).toBe(400);
     expect((await codes('admin', '/api/projects?includeArchived=true')).filter((code) => code === 'PROJEDIT-A')).toHaveLength(1);
     await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: true });
     expect(await codes('staff')).toContain('PROJEDIT-A');

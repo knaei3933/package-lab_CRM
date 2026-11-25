@@ -80,7 +80,8 @@ vi.mock('next/headers', () => ({
   })
 }));
 
-const { default: DashboardPage } = await import('../apps/web/src/app/dashboard/page.js');
+const { default: DashboardPageBase } = await import('../apps/web/src/app/dashboard/page.js');
+const DashboardPageForTest = () => DashboardPageBase({});
 const OrdersPage = projectScreen((await import('../apps/web/src/screens/OrdersScreen.js')).OrdersScreen);
 const DocumentsPage = projectScreen((await import('../apps/web/src/screens/DocumentsScreen.js')).DocumentsScreen);
 const { GET: projectSelectionRoute } = await import('../apps/web/src/app/project-selection/route.js');
@@ -227,8 +228,8 @@ describe('a remembered project this operator cannot open is forgotten without a 
   for (const [label, remembered] of cases) {
     it(`${label}: the dashboard does not open it — the cards follow, no message (P1 R20)`, async () => {
       signIn('many', remembered);
-      expect(await redirectOf(DashboardPage)).toBeNull();
-      const html = await render(DashboardPage);
+      expect(await redirectOf(DashboardPageForTest)).toBeNull();
+      const html = await render(DashboardPageForTest);
       expect(html).not.toContain(OLD_MESSAGE);
       expect(html).not.toContain('案件が見つかりません');
       expect(html).toContain(CHOOSE_TITLE);
@@ -259,13 +260,13 @@ describe('a remembered project this operator cannot open is forgotten without a 
 describe('after login: 1 / N / 0 projects (real API)', () => {
   it('1 project: opened for the operator at its own address (/p/{code})', async () => {
     signIn('one');
-    expect(await redirectOf(DashboardPage)).toBe('/p/TEST-PS-A');
+    expect(await redirectOf(DashboardPageForTest)).toBe('/p/TEST-PS-A');
   });
 
   it('N projects: one large card per project the operator may open — not the deleted or unassigned ones', async () => {
     signIn('many');
-    expect(await redirectOf(DashboardPage)).toBeNull();
-    const html = await render(DashboardPage);
+    expect(await redirectOf(DashboardPageForTest)).toBeNull();
+    const html = await render(DashboardPageForTest);
     expect(html).toContain(CHOOSE_TITLE);
     expect(html).toContain('あなたが開ける案件は2件です。');
     const cards = html.match(/<a class="project-choice" href="[^"]+">[\s\S]*?<\/a>/g) ?? [];
@@ -298,13 +299,13 @@ describe('after login: 1 / N / 0 projects (real API)', () => {
 
   it('N projects with a valid remembered one: the dashboard opens it at its address', async () => {
     signIn('many', project.b);
-    expect(await redirectOf(DashboardPage)).toBe('/p/TEST-PS-B');
+    expect(await redirectOf(DashboardPageForTest)).toBe('/p/TEST-PS-B');
   });
 
   it('0 projects: why, and the next step for the role — no card, no dead end', async () => {
     signIn('none');
-    expect(await redirectOf(DashboardPage)).toBeNull();
-    const html = await render(DashboardPage);
+    expect(await redirectOf(DashboardPageForTest)).toBeNull();
+    const html = await render(DashboardPageForTest);
     expect(html).toContain(NONE_TITLE);
     expect(html).toContain('あなたが担当する案件が、まだ割り当てられていません。');
     expect(html).toContain('代表者に「担当する案件への割り当て」を依頼してください。');
@@ -316,7 +317,7 @@ describe('after login: 1 / N / 0 projects (real API)', () => {
 
   it('admin sees every live project as a card (the API lists all for the representative)', async () => {
     signIn('admin');
-    const html = await render(DashboardPage);
+    const html = await render(DashboardPageForTest);
     const cards = html.match(/class="project-choice"/g) ?? [];
     expect(cards).toHaveLength(3);
     expect(html).toContain('TEST-PS-X');
@@ -356,7 +357,7 @@ describe('the /project-selection route', () => {
       const answer = await selectRoute('many', '', NOT_IN_DB);
       expect(answer.setCookie).toEqual([]);
       signIn('many');
-      expect(await render(DashboardPage)).toContain(LIST_FAILED_TITLE);
+      expect(await render(DashboardPageForTest)).toContain(LIST_FAILED_TITLE);
     } finally {
       app = failingApp;
     }

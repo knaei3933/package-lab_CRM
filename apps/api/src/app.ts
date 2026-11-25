@@ -120,7 +120,7 @@ import {
   type AutoAdvanceStep,
   type UserRole
 } from '@kanei/core';
-import { validateProjectCreateText } from '@kanei/core/project-input';
+import { isProjectRouteCode, validateProjectCreateText } from '@kanei/core/project-input';
 import {
   accounts,
   artworkApprovalEvents,
@@ -1435,6 +1435,28 @@ export function createApp({
 
     context.header('Cache-Control', 'private, no-store');
     return context.json({ projects: rows });
+  });
+
+  // p7/projedit: the route resolver for an archived project. The default list
+  // stays clean; this named read repeats project:read and lets a formerly open
+  // /p/{code} address show its retained record and ARCHIVED banner.
+  app.get('/api/projects/by-code/:projectCode', async (context) => {
+    const user = await getSessionUser(context.req.raw, db);
+    if (!user) return context.json({ error: '認証が必要です', code: 'AUTH_REQUIRED' }, 401);
+    const code = context.req.param('projectCode');
+    if (!isProjectRouteCode(code)) {
+      return context.json({ error: '経路パラメータ（projectCode）が正しくありません', code: 'INVALID_PATH_PARAMETER' }, 400);
+    }
+    const [project] = await db.select({ id: projects.id, code: projects.code, name: projects.name, status: projects.status })
+      .from(projects).where(eq(projects.code, code)).limit(1);
+    if (!project || !project.id) return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
+    const decision = canPerform(toActor(user), 'project:read', 'F1', project.id);
+    if (!decision.allowed) return context.json({ error: '権限がありません', code: 'FORBIDDEN' }, 403);
+    const [current] = await db.select({ id: projects.id, code: projects.code, name: projects.name, status: projects.status })
+      .from(projects).where(eq(projects.id, project.id)).limit(1);
+    if (!current || current.status === undefined) return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
+    context.header('Cache-Control', 'private, no-store');
+    return context.json(current);
   });
 
   app.get('/api/projects/:projectId', async (context) => {
