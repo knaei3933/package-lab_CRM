@@ -340,4 +340,60 @@ export function registerUserRoutes(app: Hono<any>, { db, recordAuditEvent }: Use
     return context.json({ user: result.user, oneTimePassword: password });
   });
 
+  app.patch('/api/users/:userId/role', async (context) => {
+    const access = await requireAdmin(context, db);
+    if (!access.ok) return access.response;
+    const userId = context.req.param('userId');
+    if (!isUuid(userId)) return context.json(badId('userId'), 400);
+    const body = await context.req.json().catch(() => null) as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body) || !parseManageableRole(body.role)) {
+      return context.json(badBody('role'), 422);
+    }
+    const nextRole = body.role as Exclude<UserRole, 'admin'>;
+    const now = new Date();
+    const result = await db.transaction(async (tx) => {
+      const [target] = await tx.select().from(users).where(eq(users.id, userId)).limit(1).for('update');
+      if (!target || target.deletedAt !== null || !target.isActive) return { kind: 'not_found' as const };
+      if (target.role === 'admin') return { kind: 'admin_forbidden' as const };
+      if (target.role === nextRole) return { kind: 'unchanged' as const };
+      const assignmentCount = await countAssignments(tx, userId);
+      const before = publicUser(userView({ ...target, assignmentCount }));
+      const updated = { role: nextRole, updatedAt: now };
+      await tx.update(users).set(updated).where(eq(users.id, userId));
+      // The role-aware session hash lets an old build fail closed for auditor
+      // sessions. Rewrite the hash prefix in the same transaction so the same
+      // browser session continues — now with the new role read on every request.
+      const liveSessions = await tx.select({ id: sessions.id, tokenHash: sessions.tokenHash })
+        .from(sessions).where(and(eq(sessions.userId, userId), sql`${sessions.revokedAt} is null`));
+      for (const session of liveSessions) {
+        const bare = session.tokenHash.startsWith(`${ROLE_AWARE_SESSION_PREFIX}`)
+          ? session.tokenHash.slice(ROLE_AWARE_SESSION_PREFIX.length)
+          : session.tokenHash;
+        await tx.update(sessions).set({ tokenHash: sessionTokenHashForRole(bare, nextRole) })
+          .where(eq(sessions.id, session.id));
+      }
+      await recordAuditEvent(tx, {
+        projectId: null,
+        id: uuidv7(now),
+        actorUserId: access.user.id,
+        action: 'USER_ROLE_CHANGED',
+        entityType: 'user_account',
+        entityId: userId,
+        beforeState: before,
+        afterState: { ...before, role: nextRole, updatedAt: now.toISOString() },
+        occurredAt: now,
+        requestMetadata: { operation: 'user_account:manage' }
+      });
+      return { kind: 'ok' as const, user: { ...before, role: nextRole } };
+    });
+    if (result.kind === 'not_found') return context.json(notFound, 404);
+    if (result.kind === 'unchanged') {
+      return context.json({ error: '選んだ役割は、いまの役割と同じです', code: 'USER_ROLE_UNCHANGED' }, 422);
+    }
+    if (result.kind === 'admin_forbidden') {
+      return context.json({ error: '代表者の停止・役割変更はこの画面では行えません', code: 'USER_ADMIN_TARGET_FORBIDDEN' }, 422);
+    }
+    context.header('Cache-Control', 'private, no-store');
+    return context.json({ user: result.user });
+  });
 }
