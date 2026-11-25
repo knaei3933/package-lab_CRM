@@ -1283,10 +1283,12 @@ export function createApp({
 
     const decision = canPerform(toActor(user), 'project:create', 'F1');
     if (!decision.allowed) {
-      // P2 decision: read-only roles (viewer, auditor) never create a project.
+      // P2 read-only contract plus the 2026-11-25 owner decision: project
+      // creation is representative-only. Staff get CEO_ONLY, not FORBIDDEN,
+      // so the screen and the API name the same rule.
       return user.role === 'viewer' || user.role === 'auditor'
         ? context.json({ error: '閲覧・監査の権限では案件を登録できません', code: 'READ_ONLY_ROLE' }, 403)
-        : context.json({ error: '権限がありません', code: 'FORBIDDEN' }, 403);
+        : context.json({ error: 'この操作は代表者だけが行えます', code: 'CEO_ONLY' }, 403);
     }
 
     const body = await context.req.json().catch(() => null) as any;

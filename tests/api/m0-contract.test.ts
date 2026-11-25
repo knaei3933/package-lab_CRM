@@ -17,6 +17,7 @@ const customerAccountId = uuidv7();
 const sevenAccountId = uuidv7();
 const makerAccountId = uuidv7();
 const seededProjectId = uuidv7();
+let adminToken = '';
 let staffToken = '';
 let staffTokenHash = '';
 
@@ -85,6 +86,7 @@ beforeAll(async () => {
     { id: uuidv7(now), userId: staffId, projectId: seededProjectId },
     { id: uuidv7(now), userId: viewerId, projectId: seededProjectId }
   ]);
+  adminToken = await createSession(adminId);
   staffToken = await createSession(staffId);
   staffTokenHash = '';
 });
@@ -108,7 +110,7 @@ describe('M0 foundation contracts', () => {
     const before = await countAll();
     const response = await app.request('/api/projects', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...cookieHeader(staffToken) },
+      headers: { 'content-type': 'application/json', ...cookieHeader(adminToken) },
       body: JSON.stringify({
         route: 'F1',
         code: 'TEST-F1-T01',
@@ -139,7 +141,7 @@ describe('M0 foundation contracts', () => {
     const before = await countAll();
     const response = await app.request('/api/projects', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...cookieHeader(staffToken) },
+      headers: { 'content-type': 'application/json', ...cookieHeader(adminToken) },
       body: JSON.stringify({
         route: 'direct_film',
         code: 'TEST-DIRECT-FILM',
@@ -160,7 +162,7 @@ describe('M0 foundation contracts', () => {
     const before = await countAll();
     const f2Response = await app.request('/api/projects', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...cookieHeader(staffToken) },
+      headers: { 'content-type': 'application/json', ...cookieHeader(adminToken) },
       body: JSON.stringify({
         route: 'F2',
         code: 'TEST-F2-REJECTED',

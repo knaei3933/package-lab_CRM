@@ -6,8 +6,8 @@ import type { Choice } from './types';
 /**
  * p7/proj: 案件の登録 — the representative registers a project (POST /api/projects)
  * from the screen. The project is F1, in DRAFT, and names three accounts: the end
- * customer, セブン化学 and the maker. The API decides everything (admin and staff may
- * POST; viewer / auditor 403 READ_ONLY_ROLE; the three accounts must be active and
+ * customer, セブン化学 and the maker. The API decides everything (only admin may
+ * POST; viewer / auditor 403 READ_ONLY_ROLE and staff 403 CEO_ONLY; the three accounts must be active and
  * of their roles; a taken code is 409 DUPLICATE); this file is only the shape of
  * what the screen sends and the choice lists it draws.
  *
@@ -103,4 +103,3 @@ export function createdProjectCodeOf(data: unknown): string | null {
   const code = (data as { code?: unknown }).code;
   return typeof code === 'string' && isRouteCode(code) ? code : null;
 }
-

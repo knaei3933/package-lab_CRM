@@ -275,6 +275,35 @@ describe('the registration (real API)', () => {
     expect(await projectCount()).toBe(before);
   });
 
+  it('the API itself allows the representative only and still writes nothing for every other caller', async () => {
+    const before = await projectCount();
+    const expected: Record<'staff' | 'viewer' | 'auditor', string> = {
+      staff: 'CEO_ONLY', viewer: 'READ_ONLY_ROLE', auditor: 'READ_ONLY_ROLE'
+    };
+    for (const role of ['staff', 'viewer', 'auditor'] as const) {
+      const response = await app.request('/api/projects', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: `${SESSION_COOKIE}=${tokens[role]}` },
+        body: JSON.stringify({ route: 'F1', ...input(`P7-API-${tag()}`) })
+      });
+      expect(response.status).toBe(403);
+      expect(((await response.json()) as { code: string }).code).toBe(expected[role]);
+    }
+    const anonymous = await app.request('/api/projects', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ route: 'F1', ...input(`P7-API-${tag()}`) })
+    });
+    expect(anonymous.status).toBe(401);
+    expect(((await anonymous.json()) as { code: string }).code).toBe('AUTH_REQUIRED');
+    const allowed = await app.request('/api/projects', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: `${SESSION_COOKIE}=${tokens.admin}` },
+      body: JSON.stringify({ route: 'F1', ...input(`P7-API-${tag()}`) })
+    });
+    expect(allowed.status).toBe(201);
+    expect(await projectCount()).toBe(before + 1);
+  });
+
   it('the API itself refuses viewer / auditor (READ_ONLY_ROLE) and still writes nothing (the web is not the only gate)', async () => {
     const before = await projectCount();
     for (const role of ['viewer', 'auditor'] as const) {
