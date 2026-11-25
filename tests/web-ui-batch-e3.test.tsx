@@ -10,7 +10,10 @@ import type { AuditHistoryRow } from '../apps/api/src/audit-view.js';
  * /orders column by tests/web-ui-batch-e3-parity.test.tsx.
  */
 const callApi = vi.hoisted(() => vi.fn());
-vi.mock('../apps/web/src/lib/api.js', () => ({ callApi: (...args: unknown[]) => callApi(...args) }));
+vi.mock('../apps/web/src/lib/api.js', () => ({
+  callApi: (...args: unknown[]) => callApi(...args),
+  loadSessionUser: async () => null
+}));
 
 const { loadWorkspace } = await import('../apps/web/src/lib/project-data.js');
 const { STAFF_VISIBLE_STATE_KEYS, VIEWER_VISIBLE_STATE_KEYS, HIDDEN_BY_ROLE_LABEL, isFieldHiddenByRole } =
