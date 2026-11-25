@@ -209,6 +209,8 @@ export interface AppOptions {
   healthDbTimeoutMs?: number;
   /** P2 R05: the idempotency store (the idempotency_keys table by default). */
   idempotencyStore?: IdempotencyBackend;
+  /** Production pool used only by the archived-project write guard's raw FOR SHARE transaction. */
+  dbPool?: { connect(): Promise<{ query(settings: { text: string; values?: unknown[] }): Promise<{ rows: Array<Record<string, unknown>> }>; release(): void }> };
 }
 
 interface AuthContext {
@@ -877,7 +879,8 @@ export function createApp({
   port = 3081,
   loginTimeoutMs = 15_000,
   healthDbTimeoutMs = 2_000,
-  idempotencyStore = new DbIdempotencyStore(db)
+  idempotencyStore = new DbIdempotencyStore(db),
+  dbPool
 }: AppOptions) {
   const app = new Hono<AuthContext>();
 
@@ -1101,7 +1104,7 @@ export function createApp({
       const user = await getSessionUser(request, db);
       return user !== null && canPerform(toActor(user), 'project:read', 'F1', projectId).allowed;
     }
-  }));
+  }, dbPool));
   app.get('/api/health', async (context) => {
     if (healthProbe && Date.now() - healthProbe.at < 5_000) {
       return context.json({ status: 'ok', app: 'api', port, db: healthProbe.state });
@@ -1476,7 +1479,6 @@ export function createApp({
     }
 
     const outcome = await db.transaction(async (tx) => {
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${projectId}, 0))`);
       const [current] = await tx.select().from(projects)
         .where(eq(projects.id, projectId)).limit(1).for('update');
       if (!current || current.deletedAt) return null;
@@ -1530,7 +1532,6 @@ export function createApp({
 
     const wanted = body.isActive;
     const outcome = await db.transaction(async (tx) => {
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${projectId}, 0))`);
       const [current] = await tx.select().from(projects)
         .where(eq(projects.id, projectId)).limit(1).for('update');
       if (!current || current.deletedAt) return null;

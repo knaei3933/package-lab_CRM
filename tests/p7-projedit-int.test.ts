@@ -57,7 +57,7 @@ async function auditActions(entityId: string, action: string) {
 }
 
 beforeAll(async () => {
-  app = createApp({ db });
+  app = createApp({ db, dbPool: pool });
   await db.execute(sql`
     truncate table audit_events, delivery_confirmations, film_deliveries, filling_deliveries,
       film_supply_order_lines, filling_order_lines, film_supply_orders, filling_orders,
