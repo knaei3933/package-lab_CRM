@@ -291,4 +291,53 @@ export function registerUserRoutes(app: Hono<any>, { db, recordAuditEvent }: Use
     return context.json({ user: result.user });
   });
 
+  app.post('/api/users/:userId/password-reset', async (context) => {
+    const access = await requireAdmin(context, db);
+    if (!access.ok) return access.response;
+    if (context.req.header('Idempotency-Key') !== undefined) {
+      return context.json({ error: 'はじめのパスワードは一度だけ表示します。画面からもう一度新しい操作として送ってください', code: 'USER_ONE_TIME_KEY_FORBIDDEN' }, 400);
+    }
+    const userId = context.req.param('userId');
+    if (!isUuid(userId)) return context.json(badId('userId'), 400);
+    const now = new Date();
+    const password = Buffer.from(randomBytes(18)).toString('base64url');
+    const passwordHash = await hashPassword(password);
+    const result = await db.transaction(async (tx) => {
+      const [target] = await tx.select({
+        id: users.id, username: users.username, displayName: users.displayName, role: users.role, deletedAt: users.deletedAt,
+        isActive: users.isActive, createdAt: users.createdAt, updatedAt: users.updatedAt
+      }).from(users).where(eq(users.id, userId)).limit(1).for('update');
+      if (!target || target.deletedAt !== null) return { kind: 'not_found' as const };
+      if (target.role === 'admin') return { kind: 'admin_forbidden' as const };
+      if (!target.isActive) return { kind: 'inactive' as const };
+      const assignmentCount = await countAssignments(tx, userId);
+      const before = publicUser(userView(target));
+      await tx.update(users).set({ passwordHash, updatedAt: now }).where(eq(users.id, userId));
+      await tx.update(sessions).set({ revokedAt: now })
+        .where(and(eq(sessions.userId, userId), sql`${sessions.revokedAt} is null`));
+      await recordAuditEvent(tx, {
+        projectId: null,
+        id: uuidv7(now),
+        actorUserId: access.user.id,
+        action: 'USER_PASSWORD_RESET',
+        entityType: 'user_account',
+        entityId: userId,
+        beforeState: before,
+        afterState: { ...before, updatedAt: now.toISOString(), passwordChanged: true },
+        occurredAt: now,
+        requestMetadata: { operation: 'user_account:manage' }
+      });
+      return { kind: 'ok' as const, user: before };
+    });
+    if (result.kind === 'not_found') return context.json(notFound, 404);
+    if (result.kind === 'admin_forbidden') {
+      return context.json({ error: '代表者のパスワード出しなおしはこの画面では行えません', code: 'USER_ADMIN_TARGET_FORBIDDEN' }, 422);
+    }
+    if (result.kind === 'inactive') {
+      return context.json({ error: '停止中の利用者は、再開してからパスワードを出しなおせます', code: 'USER_INACTIVE' }, 422);
+    }
+    context.header('Cache-Control', 'private, no-store');
+    return context.json({ user: result.user, oneTimePassword: password });
+  });
+
 }
