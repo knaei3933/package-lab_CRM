@@ -2413,6 +2413,10 @@ export function createApp({
           throw new FilmOrderTransitionConflict();
         }
         if (target === 'FILM_DELIVERED') {
+          // Defense in depth only: the append-only delivery trigger makes this
+          // branch unreachable today, because a row present at the precheck cannot
+          // be deleted before this locked recheck. Keep it so the status fact is
+          // still protected if the storage contract changes.
           const [lockedDeliveryRow] = await tx.select({ id: filmDeliveries.id })
             .from(filmDeliveries)
             .where(eq(filmDeliveries.filmSupplyOrderId, orderId))

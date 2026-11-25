@@ -1,7 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createElement } from 'react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+const guidePath = vi.hoisted(() => ({ current: '/p/PRJ-1/orders' }));
+vi.mock('next/navigation', () => ({
+  usePathname: () => guidePath.current
+}));
 
 describe('p7 remaining low fixes (web)', () => {
   it('Y1: every 404-style jump link is a 44px touch target', async () => {
@@ -31,5 +36,50 @@ describe('p7 remaining low fixes (web)', () => {
     expect(viewer?.doHere).not.toContain('項目を押すと');
     expect(screenGuideFor('/dashboard', 'staff')?.doHere).toContain('項目を押すと');
     expect(screenGuideFor('/dashboard', 'auditor')?.doHere).toContain('項目を押すと');
+  });
+
+  it('list guides match what viewer and auditor can actually do', async () => {
+    const { SCREEN_GUIDES, screenGuideFor } = await import('../apps/web/src/lib/navigation.js');
+    const viewer = screenGuideFor('/orders', 'viewer');
+    expect(viewer?.doHere).toContain('行は表示だけです');
+    expect(viewer?.doHere).toContain('発注の画面は閲覧権限では開けません');
+    expect(viewer?.doHere).not.toContain('新しい発注は');
+    expect(viewer?.doHereKo).toContain('행은 표시만입니다');
+
+    const auditor = screenGuideFor('/orders', 'auditor');
+    expect(auditor?.doHere).toContain('発注の画面は開けますが');
+    expect(auditor?.doHere).toContain('監査のため記録・変更はできません');
+    expect(auditor?.doHereKo).toContain('감사를 위해 기록·변경은 할 수 없습니다');
+
+    for (const href of ['/documents', '/approvals', '/maker-po']) {
+      expect(screenGuideFor(href, 'viewer')?.doHere).toContain('発注の画面は閲覧権限では開けません');
+      expect(screenGuideFor(href, 'auditor')?.doHere).toContain('監査のため記録・変更はできません');
+    }
+    expect(screenGuideFor('/deliveries', 'viewer')?.doHere).toContain('発注の画面は閲覧権限では開けません');
+
+    for (const role of ['admin', 'staff'] as const) {
+      expect(screenGuideFor('/orders', role)).toEqual(SCREEN_GUIDES['/orders']);
+    }
+  });
+
+  it('the role-aware guide renders both its Japanese fact and Korean gloss', async () => {
+    const { ScreenGuideLine } = await import('../apps/web/src/components/ScreenGuide.js');
+    const { RenderedContextProvider } = await import('../apps/web/src/components/RenderedContext.js');
+    const viewer = renderToStaticMarkup(createElement(
+      RenderedContextProvider,
+      { value: { projectId: '', showKorean: true } },
+      createElement(ScreenGuideLine, { role: 'viewer' })
+    ));
+    expect(viewer).toContain('発注の画面は閲覧権限では開けません');
+    expect(viewer).toContain('발주 화면은 열람 권한으로 열 수 없습니다');
+    expect(viewer).toContain('lang="ko"');
+
+    const staff = renderToStaticMarkup(createElement(
+      RenderedContextProvider,
+      { value: { projectId: '', showKorean: true } },
+      createElement(ScreenGuideLine, { role: 'staff' })
+    ));
+    expect(staff).toContain('新しい発注は');
+    expect(staff).not.toContain('발주 화면은 열람 권한으로 열 수 없습니다');
   });
 });

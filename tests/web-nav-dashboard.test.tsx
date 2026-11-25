@@ -231,7 +231,7 @@ describe('screen guide lines (C)', () => {
 
   it('the line names the step and links the usual next screen', () => {
     nav.pathname = '/orders';
-    const html = markup(<ScreenGuideLine />);
+    const html = markup(<ScreenGuideLine role="staff" />);
     expect(html).toContain('手順1｜受付・発注');
     expect(html).toContain('この画面でやること');
     // P4 §0: a read-only list sends nobody to another old screen; it says where the record is made.
@@ -240,7 +240,7 @@ describe('screen guide lines (C)', () => {
     expect(html).not.toMatch(/[\uAC00-\uD7A3]/);
     expect(html).not.toContain('<aside');
     nav.pathname = '/deliveries';
-    expect(markup(<ScreenGuideLine />)).not.toContain('次の段階');
+    expect(markup(<ScreenGuideLine role="staff" />)).not.toContain('次の段階');
     nav.pathname = '/';
     expect(markup(<ScreenGuideLine />)).toBe('');
     nav.pathname = '/orders';

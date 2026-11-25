@@ -121,13 +121,13 @@ interface FakeForm {
   container: FakeContainer;
   elements: FakeElement[];
   querySelectorAll: () => FakeElement[];
-  querySelector: () => null;
+  querySelector: (selector: string) => FakeElement | null;
   reset: ReturnType<typeof vi.fn>;
   addEventListener: () => void;
   removeEventListener: () => void;
 }
 
-function fakeForm(nodes: FakeElement[], id = ''): FakeForm {
+function fakeForm(nodes: FakeElement[], id = '', refusalResult: FakeElement | null = null): FakeForm {
   const container = new FakeContainer(nodes);
   return {
     id,
@@ -136,7 +136,7 @@ function fakeForm(nodes: FakeElement[], id = ''): FakeForm {
       return container.nodes;
     },
     querySelectorAll: () => [],
-    querySelector: () => null,
+    querySelector: (selector) => selector === 'span.form-result--error[role="alert"]' ? refusalResult : null,
     reset: vi.fn(),
     addEventListener: () => undefined,
     removeEventListener: () => undefined
@@ -361,6 +361,29 @@ describe('H1: the reset after a result (effects run by hand)', () => {
 
   it('no result yet → no reset', () => {
     expect(runWith(null)).not.toHaveBeenCalled();
+  });
+
+  it('a whole-form refusal moves focus to the failure result, not BODY or a field', () => {
+    const { tree } = renderShell({ state: { ok: false, message: 'この発注は取り消し済みのため、遷移できません' } });
+    const result = new FakeElement();
+    const input = field('poId', 'p1');
+    const form = fakeForm([input], '', result);
+    tree.props.ref.current = form;
+    for (const effect of effects.list) effect();
+    expect(result.focus).toHaveBeenCalledTimes(1);
+    expect(input.focus).not.toHaveBeenCalled();
+    expect(form.reset).not.toHaveBeenCalled();
+  });
+
+  it('success does not move focus to the failure result', () => {
+    const { tree } = renderShell({ state: { ok: true, message: '支払条件を記録しました。' } });
+    const result = new FakeElement();
+    const input = field('poId', 'p1');
+    const form = fakeForm([input], '', result);
+    tree.props.ref.current = form;
+    for (const effect of effects.list) effect();
+    expect(result.focus).not.toHaveBeenCalled();
+    expect(input.focus).not.toHaveBeenCalled();
   });
 });
 

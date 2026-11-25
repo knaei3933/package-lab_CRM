@@ -173,6 +173,8 @@ export interface ScreenGuide {
   step: number | null;
   phase: string;
   doHere: string;
+  /** Korean gloss of a role-specific doHere; rendered beside it in bilingual mode. */
+  doHereKo?: string | undefined;
   next: { href: string; label: string; text: string } | null;
 }
 
@@ -258,20 +260,67 @@ export const SCREEN_GUIDES: Readonly<Record<string, ScreenGuide>> = {
   }
 };
 
+/**
+ * List guides describe the operators' workflow. A viewer cannot open an order
+ * and an auditor may open it only to read, so those two roles need their own
+ * facts instead of an action they cannot do. Operator wording stays unchanged.
+ */
+const ROLE_GUIDE_FACTS: Readonly<Record<NavRole, Partial<Record<string, { doHere: string; doHereKo: string }>>>> = {
+  admin: {},
+  staff: {},
+  viewer: {
+    [DASHBOARD_PATH]: {
+      doHere: '「いま起きていること」を上から順に見ます。行は表示だけです。発注の画面は閲覧権限では開けません。',
+      doHereKo: '「지금 일어나고 있는 일」을 위에서부터 순서대로 봅니다. 행은 표시만입니다. 발주 화면은 열람 권한으로 열 수 없습니다.'
+    },
+    '/orders': {
+      doHere: 'フィルム発注とセブン化学発注書の一覧です。行は表示だけです。発注の画面は閲覧権限では開けません。',
+      doHereKo: '필름 발주와 세븐화학 발주서 목록입니다. 행은 표시만입니다. 발주 화면은 열람 권한으로 열 수 없습니다.'
+    },
+    '/documents': {
+      doHere: 'この案件の書類（発注書・校正ゲラ・各種証跡）の一覧です。行は表示だけです。発注の画面は閲覧権限では開けません。',
+      doHereKo: '이 안건의 문서(발주서·교정본·각종 증빙) 목록입니다. 행은 표시만입니다. 발주 화면은 열람 권한으로 열 수 없습니다.'
+    },
+    '/approvals': {
+      doHere: 'デザインごとの顧客・セブン化学の承認の状況と記録の一覧です。行は表示だけです。発注の画面は閲覧権限では開けません。',
+      doHereKo: '디자인별 고객·세븐화학 승인 상태와 기록 목록입니다. 행은 표시만입니다. 발주 화면은 열람 권한으로 열 수 없습니다.'
+    },
+    '/maker-po': {
+      doHere: 'メーカー発注書の作成・代表承認・送信・受入の状況と履歴の一覧です。行は表示だけです。発注の画面は閲覧権限では開けません。',
+      doHereKo: '제조사 발주서 작성·대표 승인·발송·수입 확인 상태와 이력 목록입니다. 행은 표시만입니다. 발주 화면은 열람 권한으로 열 수 없습니다.'
+    },
+    '/deliveries': {
+      doHere: '納品と手数料準備の状態の一覧です。行は表示だけです。発注の画面は閲覧権限では開けません。',
+      doHereKo: '납품과 수수료 준비 상태 목록입니다. 행은 표시만입니다. 발주 화면은 열람 권한으로 열 수 없습니다.'
+    }
+  },
+  auditor: {
+    '/orders': {
+      doHere: 'フィルム発注とセブン化学発注書の一覧です。発注の画面は開けますが、監査のため記録・変更はできません。',
+      doHereKo: '필름 발주와 세븐화학 발주서 목록입니다. 발주 화면은 열 수 있지만 감사를 위해 기록·변경은 할 수 없습니다.'
+    },
+    '/documents': {
+      doHere: 'この案件の書類（発注書・校正ゲラ・各種証跡）の一覧です。発注の画面は開けますが、監査のため記録・変更はできません。',
+      doHereKo: '이 안건의 문서(발주서·교정본·각종 증빙) 목록입니다. 발주 화면은 열 수 있지만 감사를 위해 기록·변경은 할 수 없습니다.'
+    },
+    '/approvals': {
+      doHere: 'デザインごとの顧客・セブン化学の承認の状況と記録の一覧です。発注の画面は開けますが、監査のため記録・変更はできません。',
+      doHereKo: '디자인별 고객·세븐화학 승인 상태와 기록 목록입니다. 발주 화면은 열 수 있지만 감사를 위해 기록·변경은 할 수 없습니다.'
+    },
+    '/maker-po': {
+      doHere: 'メーカー発注書の作成・代表承認・送信・受入の状況と履歴の一覧です。発注の画面は開けますが、監査のため記録・変更はできません。',
+      doHereKo: '제조사 발주서 작성·대표 승인·발송·수입 확인 상태와 이력 목록입니다. 발주 화면은 열 수 있지만 감사를 위해 기록·변경은 할 수 없습니다.'
+    }
+  }
+};
+
 /** The guide of the screen at `pathname`, or null (login screen, unknown path). */
 export function screenGuideFor(pathname: string | null, role?: string | null | undefined): ScreenGuide | null {
   if (!pathname) return null;
-  const guide = SCREEN_GUIDES[pathname]
-    ?? (Object.keys(SCREEN_GUIDES).find((href) => isCurrentPath(pathname, href))
-      ? SCREEN_GUIDES[Object.keys(SCREEN_GUIDES).find((href) => isCurrentPath(pathname, href))!]!
-      : null);
+  const guideKey = SCREEN_GUIDES[pathname] ? pathname
+    : Object.keys(SCREEN_GUIDES).find((href) => isCurrentPath(pathname, href));
+  const guide = guideKey ? SCREEN_GUIDES[guideKey]! : null;
   if (!guide) return null;
-  // Y (p6 §6): viewer rows are not links. The staff wording would promise a screen they cannot open.
-  if (guide === SCREEN_GUIDES[DASHBOARD_PATH] && navRole(role) === 'viewer') {
-    return {
-      ...guide,
-      doHere: '「いま起きていること」を上から順に見ます。行は表示だけです。発注の画面は閲覧権限では開けません。'
-    };
-  }
-  return guide;
+  const roleFact = ROLE_GUIDE_FACTS[navRole(role)][guideKey!];
+  return roleFact ? { ...guide, ...roleFact } : guide;
 }
