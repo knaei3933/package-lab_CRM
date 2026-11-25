@@ -1,0 +1,12 @@
+[Unit]
+Description=Run Kanei CRM restore drill monthly
+
+[Timer]
+# Any Saturday whose day-of-month is 1..7 is the first Saturday.
+OnCalendar=Sat *-*-1..7 03:00:00
+RandomizedDelaySec=30m
+Persistent=true
+Unit=kanei-restore-drill.service
+
+[Install]
+WantedBy=timers.target

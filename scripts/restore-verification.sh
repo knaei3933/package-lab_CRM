@@ -58,6 +58,8 @@ esac
 [[ -r "$BACKUP_DATABASE_GPG" && -r "$BACKUP_DOCUMENTS_GPG" ]] || { echo 'backup segments not readable' >&2; exit 2; }
 [[ -d "$RESTORE_GPG_HOMEDIR" ]] || { echo 'RESTORE_GPG_HOMEDIR missing' >&2; exit 2; }
 
+script_dir=$(cd "$(dirname "$0")" && pwd)
+schema_report=${RESTORE_SCHEMA_REPORT:-$work/schema-preflight.json}
 started=$(date +%s)
 # Export libpq fields; target name is passed as PGDATABASE, not a credential URL.
 # The generated pgpass is inside the trapped cleanup directory.
@@ -87,28 +89,33 @@ export RESTORE_TARGET_DB
 export RESTORE_CONFIRM_TOKEN
 export RESTORE_GPG_HOMEDIR
 
-# Fail before pg_restore if this is not a custom-format archive. Decryption is
-# repeated below so no plaintext dump is ever written to disk.
-set +o pipefail
-db_magic=$(gpg --homedir "$RESTORE_GPG_HOMEDIR" --batch --quiet --decrypt "$BACKUP_DATABASE_GPG" \
-  | head -c 5)
-set -o pipefail
-[[ "$db_magic" == 'PGDMP' ]] || { echo 'database backup is not pg_dump custom format; use the matching backup script' >&2; exit 2; }
-
+echo 'restore stage: preparation'
 nonempty=$(psql --dbname="$PGDATABASE" --tuples-only --no-align -c \
   "select count(*) from information_schema.tables where table_schema='public'")
 [[ "$nonempty" == 0 ]] || { echo "restore target is not empty (public tables: $nonempty)" >&2; exit 2; }
+echo 'restore stage: empty target confirmed'
 
 # pg_restore accepts a custom-format stream on stdin; tar consumes the other
 # decrypted stream. No plaintext dump or document tar is written.
+echo 'restore stage: database'
 gpg --homedir "$RESTORE_GPG_HOMEDIR" --batch --quiet --decrypt "$BACKUP_DATABASE_GPG" \
   | "${PG_RESTORE_CMD:-pg_restore}" --dbname="$PGDATABASE" --no-owner --exit-on-error
+echo 'restore stage: documents'
 gpg --homedir "$RESTORE_GPG_HOMEDIR" --batch --quiet --decrypt "$BACKUP_DOCUMENTS_GPG" \
   | tar --extract --directory="$RESTORED_STORAGE_DIR"
+echo 'restore stage: schema preflight'
 
 report=${RESTORE_REPORT:-restore-verification-$(date -u +%Y%m%dT%H%M%SZ).json}
+(
+  cd "$script_dir/.."
+  "$PWD/node_modules/.bin/tsx" scripts/run-schema-preflight.mjs --report "$schema_report" --database-url-env RESTORE_DATABASE_URL
+  # RESTORE_DATABASE_URL is supplied by the caller in the process environment.
+ ) || { echo 'application schema-preflight command failed' >&2; exit 2; }
 export RESTORE_REPORT
-node scripts/restore-verification.mjs \
+node "$script_dir/restore-verification.mjs" \
   --database "$PGDATABASE" --restored "$RESTORED_STORAGE_DIR" \
-  --source "$RESTORE_SOURCE_STORAGE_DIR" --started "$started" --report "$report"
+  --source "$RESTORE_SOURCE_STORAGE_DIR" --started "$started" --report "$report" \
+  --schema-report "$schema_report"
+rc=$?
+(( rc == 0 )) || { echo 'restore integrity checks failed' >&2; exit "$rc"; }
 printf 'restore verification report: %s\n' "$report"

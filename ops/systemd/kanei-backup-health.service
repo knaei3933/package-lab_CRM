@@ -1,0 +1,16 @@
+[Unit]
+Description=Check Kanei CRM backup freshness and integrity
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/kanei/backup.env
+ExecStart=/opt/kanei-crm/scripts/backup-health-check.sh
+User=kanei-backup
+Group=kanei-backup
+WorkingDirectory=/opt/kanei-crm
+UMask=0077
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
