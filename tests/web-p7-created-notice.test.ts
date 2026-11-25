@@ -34,4 +34,11 @@ describe('the server-checked project-created notice', () => {
     expect(isRecentCreatedEvent(project, [{ ...events[0], action: 'PROJECT_UPDATED' }], 'u1', 'e1', now)).toBe(false);
     expect(isRecentCreatedEvent(project, events, 'u1', undefined, now)).toBe(false);
   });
+
+  it('hides the notice when the audit event was recorded by another actor than the creator', () => {
+    const project = { id: 'p1', createdByUserId: 'u1', createdAt: CREATED_AT };
+    const events = [{ id: 'e1', action: 'PROJECT_CREATED', entityType: 'project', entityId: 'p1', actor: { id: 'u2' } }];
+    const now = new Date('2026-11-25T04:00:30.000Z');
+    expect(isRecentCreatedEvent(project, events, 'u1', 'e1', now)).toBe(false);
+  });
 });

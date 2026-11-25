@@ -22,6 +22,19 @@ export function isProjectRouteCode(value: unknown): value is string {
     && /^[\p{L}\p{N}._-]+$/u.test(value);
 }
 
+/**
+ * One shape for account ids sent by the screen and checked again by the API.
+ * A malformed id never reaches a UUID column, where database-specific errors
+ * would turn a client input mistake into an internal failure.
+ */
+export function isProjectAccountId(value: unknown): value is string {
+  return typeof value === 'string'
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+/** A lone surrogate is malformed Unicode and cannot be stored in the JSON audit state. */
+const LONE_SURROGATE = /[\ud800-\udfff]/u;
+
 export type ProjectCreateTextValidation =
   | { ok: true; input: { code: string; name: string } }
   | { ok: false; code: 'PROJECT_FIELDS_REQUIRED' | 'PROJECT_CODE_INVALID' | 'PROJECT_NAME_INVALID' };
@@ -35,6 +48,9 @@ export function validateProjectCreateText(value: unknown): ProjectCreateTextVali
   if (typeof rawName !== 'string' || rawName.length === 0) return { ok: false, code: 'PROJECT_FIELDS_REQUIRED' };
   const name = rawName.trim();
   if (name.length === 0) return { ok: false, code: 'PROJECT_FIELDS_REQUIRED' };
+  // The screen trims before this call; the API now does too. Interior controls,
+  // format characters, and malformed Unicode still fail on both callers.
+  if (/[\p{Cc}\p{Cf}]/u.test(name) || LONE_SURROGATE.test(name)) return { ok: false, code: 'PROJECT_NAME_INVALID' };
   if (name.length > PROJECT_NAME_MAX) return { ok: false, code: 'PROJECT_NAME_INVALID' };
   return { ok: true, input: { code, name } };
 }

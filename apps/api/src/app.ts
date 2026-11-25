@@ -120,7 +120,7 @@ import {
   type AutoAdvanceStep,
   type UserRole
 } from '@kanei/core';
-import { validateProjectCreateText } from '@kanei/core/project-input';
+import { isProjectAccountId, validateProjectCreateText } from '@kanei/core/project-input';
 import {
   accounts,
   artworkApprovalEvents,
@@ -1335,6 +1335,11 @@ export function createApp({
       body.makerAccountId
     ]));
     if (accountIds.length !== 3) return context.json({ error: '3種類の取引先が必要です', code: 'PROJECT_ACCOUNTS_REQUIRED' }, 422);
+    if (!accountIds.every((id) => isProjectAccountId(id))) {
+      // The existing account answer: malformed and unknown ids are indistinguishable
+      // to the caller, and neither reaches the database's UUID column.
+      return context.json({ error: '取引先が無効です', code: 'PROJECT_ACCOUNT_INVALID' }, 422);
+    }
 
     const projectId = uuidv7();
     const now = new Date();

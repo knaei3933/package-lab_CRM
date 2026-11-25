@@ -1,7 +1,7 @@
 import { loadMakerAccounts } from './maker-master';
 import { loadPartnerAccounts } from './partner-contacts';
 import { isRouteCode } from './project-route';
-import { PROJECT_CODE_MAX, PROJECT_NAME_MAX, validateProjectCreateText } from '@kanei/core/project-input';
+import { isProjectAccountId, PROJECT_CODE_MAX, PROJECT_NAME_MAX, validateProjectCreateText } from '@kanei/core/project-input';
 import type { Choice } from './types';
 
 /**
@@ -93,8 +93,6 @@ export function isRecentCreatedEvent(
   });
 }
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 function text(formData: FormData, key: string): string {
   const value = formData.get(key);
   return typeof value === 'string' ? value.trim() : '';
@@ -122,7 +120,7 @@ export function checkProjectInput(formData: FormData): ProjectInputCheck {
   if (!endCustomerAccountId) return { ok: false, message: '顧客を選択してください。', code: null };
   if (!sevenAccountId) return { ok: false, message: 'セブン化学を選択してください。', code: null };
   if (!makerAccountId) return { ok: false, message: 'メーカーを選択してください。', code: null };
-  if (![endCustomerAccountId, sevenAccountId, makerAccountId].every((id) => UUID.test(id))) {
+  if (![endCustomerAccountId, sevenAccountId, makerAccountId].every((id) => isProjectAccountId(id))) {
     return { ok: false, message: '取引先を読み取れませんでした。画面を再読み込みして選び直してください。', code: null };
   }
   return { ok: true, input: { ...textCheck.input, endCustomerAccountId, sevenAccountId, makerAccountId } };
