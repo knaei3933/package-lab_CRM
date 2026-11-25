@@ -113,7 +113,7 @@ describe('bootstrap admin argument safety', () => {
   });
 
   it('rejects unknown arguments and missing confirmation or shared input definitions', () => {
-    const env = { DATABASE_URL: 'postgresql://user:secret@127.0.0.1:5434/kanei_crm_mvp_test' };
+    const env = { DATABASE_URL: 'postgresql://kanei@127.0.0.1:5434/kanei_crm_mvp_test' };
     expect(parseBootstrapAdminArgs(['--unexpected'], env).ok).toBe(false);
     expect(parseBootstrapAdminArgs(['--login-name', 'ceo', '--display-name', '代表'], env).ok).toBe(false);
     expect(parseBootstrapAdminArgs(
@@ -132,7 +132,7 @@ describe('bootstrap admin argument safety', () => {
 
   it('refuses when the confirmed database differs before opening the database', async () => {
     const outcome = await runBootstrapAdmin({
-      databaseUrl: 'postgresql://user:secret@127.0.0.1:5434/not-this-database',
+      databaseUrl: 'postgresql://kanei@127.0.0.1:5434/not-this-database',
       confirmDatabase: databaseName,
       username: 'ceo',
       displayName: '代表',
