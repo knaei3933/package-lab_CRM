@@ -57,9 +57,14 @@ export async function updatePartnerContactEmailAction(_prev: ActionState | null,
  */
 function profileProblem(postalCode: string, address: string, phone: string): string | null {
   if (postalCode.length > 0 && normalizePostalCode(postalCode) === null) return '郵便番号は 7 桁の数字（例: 100-0005）で入力してください。';
-  if (address.length > 300) return '住所は 300 文字までで入力してください。';
+  if ([...address].length > 300) return '住所は 300 文字までで入力してください。';
   if (phone.length > 0 && !isPhoneNumber(phone)) return '電話番号は数字とハイフンで入力してください（例: 03-1234-5678）。';
   return null;
+}
+
+/** Count the same characters as the API (code points, not UTF-16 units). */
+function codePoints(value: string): number {
+  return [...value].length;
 }
 
 export async function createPartnerAccountAction(_prev: ActionState | null, formData: FormData): Promise<ActionState> {
@@ -69,7 +74,7 @@ export async function createPartnerAccountAction(_prev: ActionState | null, form
   const address = field(formData, 'address');
   const phone = field(formData, 'phone');
   if (name.length === 0) return missing('顧客の名前を入力してください。');
-  if (name.length > 200) return missing('顧客の名前は 200 文字までで入力してください。');
+  if (codePoints(name) > 200) return missing('顧客の名前は 200 文字までで入力してください。');
   if (externalCode.length > 64) return missing('取引先コードは 64 文字までで入力してください。');
   const problem = profileProblem(postalCode, address, phone);
   if (problem) return missing(problem);

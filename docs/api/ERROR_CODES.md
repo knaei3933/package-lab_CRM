@@ -431,7 +431,7 @@ P4 で既存コードに足した項目（コードは同じ）:
 | `PARTNER_ACCOUNT_NOT_FOUND` | 404 | 取引先が見つかりません | P5 R5: `PATCH /api/partner-accounts/:accountId/contact-email` の対象が顧客・セブン化学の有効な取引先でない（削除済み・メーカーなど） |
 | `PARTNER_CONTACT_EMAIL_INVALID` | 422 | 連絡先はメールアドレスの形式で入力してください（例: approvals@customer.example.jp） | P5 R5: `contactEmail` がない、またはメールアドレスの形式でない。消すときは `null`（空文字も消去として扱う） |
 | `PARTNER_ACCOUNT_INVALID` | 422 | 顧客の名前（200 文字まで）を入力してください。取引先コードは 64 文字までです | P7: `POST /api/partner-accounts` の `name`（空・200 文字超・制御文字）または `externalCode`（64 文字超）が不正。`field` に項目名が入る |
-| `PARTNER_PROFILE_INVALID` | 422 | 郵便番号は 7 桁の数字、電話番号は数字とハイフン、住所は 300 文字までで入力してください | P7: 郵便番号（`NNN-NNNN`。ハイフンなし・全角・〒は正規化）、住所（300 文字まで）、電話番号（数字 6〜15 桁）の形式違反。`PATCH …/profile` で 3 項目のどれも指定がないときも同じコード。`field` に項目名が入る。入力値は応答に含めない |
+| `PARTNER_PROFILE_INVALID` | 422 | 郵便番号は 7 桁の数字、電話番号は数字とハイフン、住所は 300 文字まで（改行・タブは空白に直す。他の制御文字は不可）で入力してください | P7: 郵便番号（`NNN-NNNN`。ハイフンなし・全角・〒は正規化）、住所（300 文字まで。改行・タブは空白に正規化し、他の制御文字は不可）、電話番号（数字 6〜15 桁）の形式違反。`PATCH …/profile` で 3 項目のどれも指定がないときも同じコード。`field` に項目名が入る。入力値は応答に含めない |
 | `PARTNER_ACCOUNT_DUPLICATE` | 409 | 同じ名前の顧客、または同じ取引先コードがすでに登録されています。一覧で確認してください | P7: 同じ名前の顧客、または同じ `externalCode` がすでにある。`field` は `name` か `externalCode` |
 
 ## P5 int round 2: 却下の確定 (L-1), 置き換え済みの承認 (L-2)

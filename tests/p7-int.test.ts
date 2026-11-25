@@ -121,10 +121,12 @@ describe('input shapes (pure)', () => {
     expect(parsePhone('+81 3 1234 5678')).toEqual({ ok: true, value: '+81 3 1234 5678' });
     for (const bad of ['12345', 'abc-1234', '03-1234-5678 ext 9', '0'.repeat(21), '03-12<script>', 123456]) expect(parsePhone(bad).ok, String(bad)).toBe(false);
   });
-  it('address: 1–300 characters, white space collapsed, no control characters', () => {
+  it('address: 1–300 code points; newline and tab are collapsed to spaces, other control characters are refused', () => {
     expect(parseAddress('東京都  千代田区\n丸の内1-2-3')).toEqual({ ok: true, value: '東京都 千代田区 丸の内1-2-3' });
+    expect(parseAddress('東京都\t千代田区')).toEqual({ ok: true, value: '東京都 千代田区' });
     expect(parseAddress('a'.repeat(300)).ok).toBe(true);
     for (const bad of ['a'.repeat(301), 'x\u0000y', 'x‮y', 5]) expect(parseAddress(bad).ok, String(bad)).toBe(false);
+    expect(parseAddress('住所は 300 文字までで入力してください。改行・タブは空白に直し、他の制御文字は使えません').ok).toBe(true);
   });
 });
 

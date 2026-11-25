@@ -122,14 +122,17 @@ describe('P7 /partners screen', () => {
 
 describe('P7 actions', () => {
   it('create: refuses an empty / long name, a bad postal code and a bad phone before the API; a good form POSTs the normalised-by-API body with the form key and refreshes the list', async () => {
-    for (const entries of [{ name: '' }, { name: 'あ'.repeat(201) }, { name: 'X', postalCode: '123' }, { name: 'X', phone: 'abc' }, { name: 'X', address: 'a'.repeat(301) }, { name: 'X', externalCode: 'c'.repeat(65) }]) {
+    for (const entries of [{ name: '' }, { name: 'あ'.repeat(201) }, { name: 'X', postalCode: '123' }, { name: 'X', phone: 'abc' }, { name: 'X', address: 'a'.repeat(301) }, { name: 'X', address: '🌷'.repeat(301) }, { name: 'X', externalCode: 'c'.repeat(65) }]) {
       expect((await partnerActions.createPartnerAccountAction(null, form(entries))).ok, JSON.stringify(entries)).toBe(false);
     }
     expect(callApi).not.toHaveBeenCalled();
+    // The Web counts code points like the API: 200 emoji (400 UTF-16 units) and 300 emoji pass the local check.
     callApi.mockResolvedValue(ok({ id: ID, name: '新顧客' }, 201));
-    const result = await partnerActions.createPartnerAccountAction(null, form({ name: ' 新顧客 ', externalCode: '', postalCode: '１００−０００５', address: '東京都', phone: '03-1234-5678' }));
+    const result = await partnerActions.createPartnerAccountAction(null, form({ name: '🌷'.repeat(200), externalCode: '', postalCode: '１００−０００５', address: '🌷'.repeat(300), phone: '03-1234-5678' }));
     expect(result).toMatchObject({ ok: true, changedId: ID });
-    expect(callApi).toHaveBeenLastCalledWith('/api/partner-accounts', { method: 'POST', body: { name: '新顧客', externalCode: null, postalCode: '１００−０００５', address: '東京都', phone: '03-1234-5678' }, idempotencyKey: KEY });
+    expect(callApi).toHaveBeenLastCalledWith('/api/partner-accounts', { method: 'POST', body: { name: '🌷'.repeat(200), externalCode: null, postalCode: '１００−０００５', address: '🌷'.repeat(300), phone: '03-1234-5678' }, idempotencyKey: KEY });
+    const newline = await partnerActions.updatePartnerProfileAction(null, form({ accountId: ID, postalCode: '', phone: '', address: '東京都\n千代田区\t丸の内' }));
+    expect(newline.ok).toBe(true);
     expect(revalidatePath).toHaveBeenCalledWith('/partners');
   });
 

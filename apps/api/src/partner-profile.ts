@@ -24,7 +24,7 @@ export function parsePostalCode(value: unknown): ProfileParse<string> {
 /** 住所: 1–300 characters, no control characters; runs of white space become one space. */
 export function parseAddress(value: unknown): ProfileParse<string> {
   if (isBlank(value)) return { ok: true, value: null };
-  const bad: ProfileParse<string> = { ok: false, field: 'address', message: '住所は 300 文字までで入力してください（改行や制御文字は使えません）' };
+  const bad: ProfileParse<string> = { ok: false, field: 'address', message: '住所は 300 文字までで入力してください。改行・タブは空白に直し、他の制御文字は使えません' };
   if (typeof value !== 'string') return bad;
   if (/[\p{Cc}\p{Cf}]/u.test(value.replace(/[\r\n\t]/g, ' '))) return bad;
   const text = value.replace(/\s+/g, ' ').trim();
