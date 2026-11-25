@@ -242,6 +242,7 @@ describe('roles', () => {
     ['viewer', 403, 'READ_ONLY_ROLE'],
     ['auditor', 403, 'READ_ONLY_ROLE']
   ] as const)('%s cannot rename or activate: 401/403 order and code', async (role, status, code) => {
+    expect((await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: true })).status).toBe(200);
     const answers = [
       await patch(role, `/api/projects/${ids.project}`, { name: '不許可名' }),
       await patch(role, `/api/projects/${ids.project}/activation`, { isActive: false })

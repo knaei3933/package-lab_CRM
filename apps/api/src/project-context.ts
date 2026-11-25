@@ -28,44 +28,44 @@ const RESOLVERS: ReadonlyArray<{ pattern: RegExp; query: (id: string) => ReturnT
   {
     pattern: /^\/api\/projects\/([^/]+)\//,
     query: (id) => sql`select id as project_id, status::text as project_status, deleted_at as project_deleted_at
-      from projects where id = ${id} for update`
+      from projects where id = ${id}`
   },
   {
     pattern: /^\/api\/film-supply-orders\/([^/]+)\//,
     query: (id) => sql`select o.project_id, project.status::text as project_status, project.deleted_at as project_deleted_at
       from film_supply_orders o join projects project on project.id = o.project_id
-      where o.id = ${id} for update of project`
+      where o.id = ${id}`
   },
   {
     pattern: /^\/api\/seven-purchase-orders\/([^/]+)\//,
     query: (id) => sql`select o.project_id, project.status::text as project_status, project.deleted_at as project_deleted_at
       from seven_purchase_orders o join projects project on project.id = o.project_id
-      where o.id = ${id} for update of project`
+      where o.id = ${id}`
   },
   {
     pattern: /^\/api\/pre-order-references\/([^/]+)\//,
     query: (id) => sql`select o.project_id, project.status::text as project_status, project.deleted_at as project_deleted_at
       from pre_order_references o join projects project on project.id = o.project_id
-      where o.id = ${id} for update of project`
+      where o.id = ${id}`
   },
   {
     pattern: /^\/api\/filling-orders\/([^/]+)\//,
     query: (id) => sql`select o.project_id, project.status::text as project_status, project.deleted_at as project_deleted_at
       from filling_orders o join projects project on project.id = o.project_id
-      where o.id = ${id} for update of project`
+      where o.id = ${id}`
   },
   {
     pattern: /^\/api\/documents\/([^/]+)\//,
     query: (id) => sql`select o.project_id, project.status::text as project_status, project.deleted_at as project_deleted_at
       from documents o join projects project on project.id = o.project_id
-      where o.id = ${id} for update of project`
+      where o.id = ${id}`
   },
   {
     pattern: /^\/api\/maker-purchase-orders\/([^/]+)\//,
     query: (id) => sql`select o.project_id, project.status::text as project_status, project.deleted_at as project_deleted_at
       from maker_purchase_orders p join film_supply_orders o on o.id = p.film_supply_order_id
       join projects project on project.id = o.project_id
-      where p.id = ${id} for update of project`
+      where p.id = ${id}`
   },
   {
     pattern: /^\/api\/maker-po-events\/([^/]+)\//,
@@ -73,14 +73,14 @@ const RESOLVERS: ReadonlyArray<{ pattern: RegExp; query: (id: string) => ReturnT
       from maker_po_events e join maker_purchase_orders p on p.id = e.maker_purchase_order_id
       join film_supply_orders o on o.id = p.film_supply_order_id
       join projects project on project.id = o.project_id
-      where e.id = ${id} for update of project`
+      where e.id = ${id}`
   },
   {
     pattern: /^\/api\/artwork-revisions\/([^/]+)\//,
     query: (id) => sql`select o.project_id, project.status::text as project_status, project.deleted_at as project_deleted_at
       from artwork_revisions r join film_supply_orders o on o.id = r.film_supply_order_id
       join projects project on project.id = o.project_id
-      where r.id = ${id} for update of project`
+      where r.id = ${id}`
   },
   {
     pattern: /^\/api\/artwork-approval-events\/([^/]+)\//,
@@ -88,21 +88,21 @@ const RESOLVERS: ReadonlyArray<{ pattern: RegExp; query: (id: string) => ReturnT
       from artwork_approval_events a join artwork_revisions r on r.id = a.artwork_revision_id
       join film_supply_orders o on o.id = r.film_supply_order_id
       join projects project on project.id = o.project_id
-      where a.id = ${id} for update of project`
+      where a.id = ${id}`
   },
   {
     pattern: /^\/api\/film-deliveries\/([^/]+)\//,
     query: (id) => sql`select o.project_id, project.status::text as project_status, project.deleted_at as project_deleted_at
       from film_deliveries d join film_supply_orders o on o.id = d.film_supply_order_id
       join projects project on project.id = o.project_id
-      where d.id = ${id} for update of project`
+      where d.id = ${id}`
   },
   {
     pattern: /^\/api\/filling-deliveries\/([^/]+)\//,
     query: (id) => sql`select o.project_id, project.status::text as project_status, project.deleted_at as project_deleted_at
       from filling_deliveries d join filling_orders o on o.id = d.filling_order_id
       join projects project on project.id = o.project_id
-      where d.id = ${id} for update of project`
+      where d.id = ${id}`
   }
 ];
 

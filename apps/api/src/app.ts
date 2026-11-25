@@ -1476,6 +1476,7 @@ export function createApp({
     }
 
     const outcome = await db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${projectId}, 0))`);
       const [current] = await tx.select().from(projects)
         .where(eq(projects.id, projectId)).limit(1).for('update');
       if (!current || current.deletedAt) return null;
@@ -1529,6 +1530,7 @@ export function createApp({
 
     const wanted = body.isActive;
     const outcome = await db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${projectId}, 0))`);
       const [current] = await tx.select().from(projects)
         .where(eq(projects.id, projectId)).limit(1).for('update');
       if (!current || current.deletedAt) return null;
