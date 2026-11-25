@@ -336,6 +336,8 @@ describe('suspend, resume, sessions and assignments', () => {
   describe('password reset', () => {
   it('returns a one-time no-store password, revokes every live session, and does not clear login lockout history', async () => {
     const now = new Date();
+    await insertSession('staff', ids.target);
+    expect((await get('target', '/api/me')).status).toBe(200);
     const answer = await post('admin', `/api/users/${ids.target}/password-reset`, {});
     expect(answer.status).toBe(200);
     expect(answer.headers.get('cache-control')).toBe('private, no-store');
