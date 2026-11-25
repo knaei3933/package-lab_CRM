@@ -20,6 +20,7 @@
     "apps/web/next.config.mjs",
     "packages/*/src/**/*.ts",
     "tests/**/*.ts",
+    "scripts/**/*.ts",
     "drizzle.config.ts"
   ],
   "exclude": ["node_modules", ".next"]

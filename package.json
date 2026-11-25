@@ -13,6 +13,7 @@
     "dev:web": "npm run dev --workspace @kanei/web",
     "dev:api": "npm run dev --workspace @kanei/api",
     "db:up": "docker compose up -d db",
+    "db:bootstrap-admin": "tsx scripts/bootstrap-admin.ts",
     "db:migrate": "drizzle-kit migrate",
     "db:seed": "tsx packages/db/src/seed.ts",
     "test": "vitest run",
