@@ -77,6 +77,7 @@ import {
   toQuantityString,
   transitionFilmSupplyOrder,
   transitionMakerPurchaseOrder,
+  validateProjectCreateText,
   validateApprovalDecision,
   validateApprovalEvidenceSource,
   validateApprovalOrganization,
@@ -1306,6 +1307,11 @@ export function createApp({
       return context.json({ error: '必須項目が不足しています', code: 'PROJECT_FIELDS_REQUIRED' }, 422);
     }
 
+    const textCheck = validateProjectCreateText({ code: body.code, name: body.name });
+    if (!textCheck.ok) {
+      return context.json({ error: ERROR_MESSAGES_JA[textCheck.code]!, code: textCheck.code }, 422);
+    }
+
     const accountIds = Array.from(new Set([
       body.endCustomerAccountId,
       body.sevenAccountId,
@@ -1327,8 +1333,8 @@ export function createApp({
     const now = new Date();
     const project = {
       id: projectId,
-      code: body.code,
-      name: body.name,
+      code: textCheck.input.code,
+      name: textCheck.input.name,
       businessUnit: 'F1' as const,
       route: routeCheck.route,
       leadSource: 'KANEI',

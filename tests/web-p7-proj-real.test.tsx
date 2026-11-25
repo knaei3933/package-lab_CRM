@@ -318,6 +318,29 @@ describe('the registration (real API)', () => {
     expect(await projectCount()).toBe(before);
   });
 
+  it('the API applies the same route-code and project-name rules as the screen', async () => {
+    signIn('admin');
+    const before = await projectCount();
+    const post = async (code: unknown, name: unknown) => {
+      const response = await app.request('/api/projects', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: `${SESSION_COOKIE}=${tokens.admin}` },
+        body: JSON.stringify({ route: 'F1', code, name, endCustomerAccountId: acc.customer, sevenAccountId: acc.seven, makerAccountId: acc.maker })
+      });
+      return { status: response.status, body: (await response.json()) as { code?: string; name?: string; id?: string } };
+    };
+    expect(await post('A'.repeat(64), '名'.repeat(200))).toMatchObject({ status: 201 });
+    expect(await post('A'.repeat(65), 'valid name')).toMatchObject({ status: 422, body: { code: 'PROJECT_CODE_INVALID' } });
+    expect(await post('bad code', 'valid name')).toMatchObject({ status: 422, body: { code: 'PROJECT_CODE_INVALID' } });
+    expect(await post('a/b', 'valid name')).toMatchObject({ status: 422, body: { code: 'PROJECT_CODE_INVALID' } });
+    expect(await post(' spaced-code ', 'valid name')).toMatchObject({ status: 422, body: { code: 'PROJECT_CODE_INVALID' } });
+    expect(await post('valid-h1-api', '  trim both ends  ')).toMatchObject({ status: 201, body: { name: 'trim both ends' } });
+    expect(await post('valid-h1-api-2', '名'.repeat(201))).toMatchObject({ status: 422, body: { code: 'PROJECT_NAME_INVALID' } });
+    expect(await post('', 'valid name')).toMatchObject({ status: 422, body: { code: 'PROJECT_FIELDS_REQUIRED' } });
+    expect(await post('valid-h1-api-3', '   ')).toMatchObject({ status: 422, body: { code: 'PROJECT_FIELDS_REQUIRED' } });
+    expect(await projectCount()).toBe(before + 2);
+  });
+
   it('a lost session: SESSION_EXPIRED with nothing sent', async () => {
     jar.session = null;
     const result = await run(createProjectAction(null, form(input(`P7-${tag()}`))));

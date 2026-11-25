@@ -1,6 +1,7 @@
 import { loadMakerAccounts } from './maker-master';
 import { loadPartnerAccounts } from './partner-contacts';
 import { isRouteCode } from './project-route';
+import { PROJECT_CODE_MAX, PROJECT_NAME_MAX, validateProjectCreateText } from '@kanei/core';
 import type { Choice } from './types';
 
 /**
@@ -12,13 +13,11 @@ import type { Choice } from './types';
  * what the screen sends and the choice lists it draws.
  *
  * The code is typed by the representative (no rule numbers it: API and decisions are
- * silent). The API takes any non-empty text, but the project's address is /p/{code},
- * and only a route code (letters, digits, . _ -; 1–64) can stand in it — a project
- * with another code could never be opened from the screen, so the web refuses it first.
+ * silent). The shared core rule refuses any code that cannot stand in the project's
+ * address (/p/{code}); the API applies the same rule before it reads the database.
  */
 
-export const PROJECT_CODE_MAX = 64;
-export const PROJECT_NAME_MAX = 200;
+export { PROJECT_CODE_MAX, PROJECT_NAME_MAX };
 
 export const PROJECT_CREATE_TITLE = '案件の登録';
 export const PROJECT_CREATE_ONLY_NOTICE = 'この画面は代表者だけが使います。案件の登録は代表者に依頼してください。';
@@ -51,17 +50,23 @@ export function checkProjectInput(formData: FormData): ProjectInputCheck {
   const endCustomerAccountId = text(formData, 'endCustomerAccountId');
   const sevenAccountId = text(formData, 'sevenAccountId');
   const makerAccountId = text(formData, 'makerAccountId');
-  if (code.length === 0) return { ok: false, message: '案件コードを入力してください。', code: null };
-  if (!isRouteCode(code)) return { ok: false, message: PROJECT_CODE_INVALID_MESSAGE, code: null };
-  if (name.length === 0) return { ok: false, message: '案件名を入力してください。', code: null };
-  if (name.length > PROJECT_NAME_MAX) return { ok: false, message: PROJECT_NAME_INVALID_MESSAGE, code: null };
+  const textCheck = validateProjectCreateText({ code, name });
+  if (!textCheck.ok) {
+    if (textCheck.code === 'PROJECT_CODE_INVALID') return { ok: false, message: PROJECT_CODE_INVALID_MESSAGE, code: null };
+    if (textCheck.code === 'PROJECT_NAME_INVALID') return { ok: false, message: PROJECT_NAME_INVALID_MESSAGE, code: null };
+    return {
+      ok: false,
+      message: code.length === 0 ? '案件コードを入力してください。' : '案件名を入力してください。',
+      code: null
+    };
+  }
   if (!endCustomerAccountId) return { ok: false, message: '顧客を選択してください。', code: null };
   if (!sevenAccountId) return { ok: false, message: 'セブン化学を選択してください。', code: null };
   if (!makerAccountId) return { ok: false, message: 'メーカーを選択してください。', code: null };
   if (![endCustomerAccountId, sevenAccountId, makerAccountId].every((id) => UUID.test(id))) {
     return { ok: false, message: '取引先を読み取れませんでした。画面を再読み込みして選び直してください。', code: null };
   }
-  return { ok: true, input: { code, name, endCustomerAccountId, sevenAccountId, makerAccountId } };
+  return { ok: true, input: { ...textCheck.input, endCustomerAccountId, sevenAccountId, makerAccountId } };
 }
 
 export interface ProjectAccountChoices {
