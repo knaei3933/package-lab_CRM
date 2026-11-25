@@ -8,6 +8,7 @@ umask 077
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 source "$repo_root/scripts/nas-cutover-common.sh"
+clear_postgres_environment
 # Production uses repository scripts; a caller may prepend a test stub.
 PATH="$PATH:$repo_root/scripts"
 
@@ -99,7 +100,17 @@ migration_count=$(MIGRATIONS_DIR="$migrations_dir" node --input-type=module <<'J
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 const dir = process.env.MIGRATIONS_DIR ?? '';
-const journal = JSON.parse(readFileSync(join(dir, 'meta/_journal.json'), 'utf8'));
+let journal;
+try {
+  journal = JSON.parse(readFileSync(join(dir, 'meta/_journal.json'), 'utf8'));
+} catch {
+  console.error('migration journal is unreadable JSON');
+  process.exit(2);
+}
+if (!journal || !Array.isArray(journal.entries)) {
+  console.error('migration journal has no entries array');
+  process.exit(2);
+}
 const tags = journal.entries.map(entry => {
   if (!/^[0-9]{4}_[a-z0-9_]+$/.test(entry.tag ?? '')) throw new Error(`invalid journal tag: ${entry.tag}`);
   if (!existsSync(join(dir, `${entry.tag}.sql`))) throw new Error(`journal SQL missing: ${entry.tag}`);
@@ -114,6 +125,38 @@ if (files.length !== tags.length || extra.length > 0) {
 console.log(tags.length);
 JS
 )
+
+# One source of truth for both DRYRUN and apply stage order.
+readonly -a full_stage_order=(documents backup migration)
+readonly -a backup_stage_order=(backup)
+readonly -a preflight_stage_order=(preflight)
+readonly -a migrate_stage_order=(documents backup migration)
+readonly -a documents_stage_order=(documents)
+mode_stages=()
+set_mode_stages() {
+  case "$mode" in
+    full) mode_stages=("${full_stage_order[@]}") ;;
+    backup) mode_stages=("${backup_stage_order[@]}") ;;
+    preflight) mode_stages=("${preflight_stage_order[@]}") ;;
+    migrate) mode_stages=("${migrate_stage_order[@]}") ;;
+    documents) mode_stages=("${documents_stage_order[@]}") ;;
+  esac
+}
+set_mode_stages
+
+stage_plan() {
+  local stage=$1
+  echo "plan: stage=$stage"
+  case "$stage" in
+    documents) echo 'plan: action=document root validation' ;;
+    backup) echo 'plan: action=backup health' ;;
+    migration)
+      echo 'plan: action=database migration'
+      echo "plan: action=schema preflight journal_count=$migration_count"
+      ;;
+    preflight) echo 'plan: action=local destination validation only' ;;
+  esac
+}
 
 validate_documents() {
   local stats
@@ -138,17 +181,8 @@ JS
 
 plan() {
   echo "mode=$mode apply=false target_database=$target_database migrations=$migration_count"
-  if [[ "$mode" == full || "$mode" == backup || "$mode" == migrate ]]; then
-    echo 'plan: run scripts/backup-health-check.sh and require the pre-cutover backup to pass'
-  fi
-  if [[ "$mode" == full || "$mode" == migrate ]]; then
-    echo 'plan: run drizzle-kit migrate against the confirmed target database'
-    echo "plan: run scripts/run-schema-preflight.mjs and require the ledger to equal journal count $migration_count"
-  fi
-  if [[ "$mode" == full || "$mode" == documents ]]; then
-    echo 'plan: validate the empty private document root without creating it'
-    echo 'plan: no Docker, systemd, cron, network listener, or traffic change is made by this script'
-  fi
+  local stage
+  for stage in "${mode_stages[@]}"; do stage_plan "$stage"; done
   echo 'plan: remaining compose/start/TLS/traffic steps are operator-controlled in the runbook'
 }
 
@@ -165,14 +199,12 @@ check_path 'CUTOVER_REPORT_DIR' "$CUTOVER_REPORT_DIR"
 [[ -w "$CUTOVER_REPORT_DIR" ]] || die 'CUTOVER_REPORT_DIR is not writable'
 
 backup_health() {
-  echo 'stage: backup health'
   BACKUP_ROOT="$BACKUP_ROOT" BACKUP_SECONDARY_ROOT="$BACKUP_SECONDARY_ROOT" \
     BACKUP_STATE_DIR="$BACKUP_STATE_DIR" \
     backup-health-check.sh
 }
 
 run_migration() {
-  echo "stage: database migration target_database=$target_database"
   (cd "$repo_root" && npx drizzle-kit migrate)
   local report="$CUTOVER_REPORT_DIR/schema-preflight-$(date -u +%Y%m%dT%H%M%SZ).json"
   PGDATABASE="$target_database" DATABASE_URL="$DATABASE_URL" \
@@ -190,23 +222,17 @@ JS
   echo "stage: migration preflight report=$report"
 }
 
-case "$mode" in
-  full)
-    validate_documents
-    backup_health
-    run_migration
-    ;;
-  backup) backup_health ;;
-  preflight) echo 'preflight passed; no connection or write was made' ;;
-  migrate)
-    validate_documents
-    backup_health
-    run_migration
-    ;;
-  documents)
-    echo 'stage: document root validation'
-    validate_documents
-    ;;
-esac
+run_stage() {
+  local stage=$1
+  echo "stage: stage=$stage"
+  case "$stage" in
+    documents) validate_documents ;;
+    backup) backup_health ;;
+    migration) run_migration ;;
+    preflight) echo 'preflight passed; no connection or write was made' ;;
+  esac
+}
+
+for stage in "${mode_stages[@]}"; do run_stage "$stage"; done
 
 echo "cutover helper mode completed: $mode target_database=$target_database"

@@ -73,6 +73,18 @@ function addStubBin(root: string, name: string, body: string) {
   return bin;
 }
 
+function stagesFromPlan(output: string) {
+  return output.split('\n')
+    .map(line => /^plan: stage=([a-z]+)/.exec(line)?.[1])
+    .filter((stage): stage is string => Boolean(stage));
+}
+
+function stagesFromApply(output: string) {
+  return output.split('\n')
+    .map(line => /^stage: stage=([a-z]+)/.exec(line)?.[1])
+    .filter((stage): stage is string => Boolean(stage));
+}
+
 async function snapshot(root: string) {
   const values: Record<string, string> = {};
   const walk = (relative = '') => {
@@ -92,7 +104,7 @@ async function expectFailure(
   promise: Promise<{ stdout: string; stderr: string }>,
   messagePattern: RegExp,
   afterCatch?: (output: string, error: unknown) => void
-) {
+): Promise<{ code?: unknown; stdout?: string; stderr?: string }> {
   try {
     await promise;
   } catch (error) {
@@ -100,7 +112,7 @@ async function expectFailure(
     const output = `${failure.stdout ?? ''}\n${failure.stderr ?? ''}`;
     expect(output).toMatch(messagePattern);
     afterCatch?.(output, error);
-    return error;
+    return failure;
   }
   throw new Error(`expected command to fail with ${messagePattern.source}`);
 }
@@ -233,6 +245,104 @@ describe('NAS cutover scripts', () => {
     expect(await snapshot(work)).toEqual(before);
   }, 15_000);
 
+  it('plans each mode in the same stage order as apply', async () => {
+    for (const mode of ['full', 'backup', 'preflight', 'migrate', 'documents'] as const) {
+      const work = path.join(root, `stage-plan-${mode}`);
+      prepareFakeCutover(work);
+      const plan = await execFileAsync(cutover, [mode], { cwd: repo, env: baseEnv({ __root: work }) });
+      const plannedStages = stagesFromPlan(plan.stdout);
+
+      const bin = addStubBin(work, 'backup-health-check.sh', `echo stage=backup >> ${path.join(work, 'stage-calls.tsv')}\nexit 0\n`);
+      const migrationBin = addStubBin(work, 'npx', `echo stage=migration >> ${path.join(work, 'stage-calls.tsv')}\nexit 97\n`);
+      const applyCommand = execFileAsync(cutover, [mode, '--apply', '--confirm-db', scratchDb], {
+        cwd: repo,
+        env: baseEnv({
+          __root: work,
+          PATH: `${bin}:${migrationBin}:${process.env.PATH}`
+        })
+      });
+      let applyOutput: string;
+      if (mode === 'backup' || mode === 'preflight' || mode === 'documents') {
+        const applied = await applyCommand;
+        applyOutput = `${applied.stdout}\n${applied.stderr}`;
+      } else {
+        const applyError = await expectFailure(applyCommand, /backup health|database migration|document/);
+        applyOutput = `${applyError.stdout ?? ''}\n${applyError.stderr ?? ''}`;
+      }
+      const appliedStages = stagesFromApply(applyOutput);
+      expect(appliedStages).toEqual(plannedStages);
+      if (mode === 'backup') {
+        expect(readFileSync(path.join(work, 'stage-calls.tsv'), 'utf8')).toContain('stage=backup');
+      }
+      if (mode === 'full' || mode === 'migrate') {
+        expect(appliedStages).toEqual(['documents', 'backup', 'migration']);
+        expect(readFileSync(path.join(work, 'stage-calls.tsv'), 'utf8')).toContain('stage=backup');
+        expect(readFileSync(path.join(work, 'stage-calls.tsv'), 'utf8')).toContain('stage=migration');
+      }
+      if (mode === 'documents') {
+        expect(appliedStages).toEqual(['documents']);
+      }
+      if (mode === 'preflight') {
+        expect(appliedStages).toEqual(['preflight']);
+      }
+    }
+  }, 30_000);
+
+  it('does not inherit PostgreSQL process environment variables in helper commands', async () => {
+    const work = path.join(root, 'pg-env');
+    const bin = addStubBin(work, 'npx', `printf 'PGHOST_SET=%s PGPORT_SET=%s PGOPTIONS_SET=%s\\n' "\${PGHOST:+yes}" "\${PGPORT:+yes}" "\${PGOPTIONS:+yes}" >> ${path.join(work, 'env-calls.tsv')}\nexit 97\n`);
+    prepareFakeCutover(work);
+    const healthBin = addStubBin(work, 'backup-health-check.sh', 'echo "backup health: passed"\n');
+    await expectFailure(execFileAsync(cutover, ['migrate', '--apply', '--confirm-db', scratchDb], {
+      cwd: repo,
+      env: baseEnv({
+        __root: work,
+        PATH: `${healthBin}:${bin}:${process.env.PATH}`,
+        PGHOST: '127.0.0.1',
+        PGPORT: '3299',
+        PGOPTIONS: '-c statement_timeout=1'
+      })
+    }), /stage=|backup health|database migration/);
+    const observed = readFileSync(path.join(work, 'env-calls.tsv'), 'utf8');
+    expect(observed).toContain('PGHOST_SET= PGPORT_SET= PGOPTIONS_SET=');
+    expect(observed).not.toContain('PGHOST_SET=yes');
+    expect(observed).not.toContain('PGPORT_SET=yes');
+    expect(observed).not.toContain('PGOPTIONS_SET=yes');
+  });
+
+  it('fails a malformed migration journal briefly with rc=2', async () => {
+    const work = path.join(root, 'malformed-journal');
+    const migrations = path.join(work, 'drizzle');
+    mkdirSync(path.join(migrations, 'meta'), { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(migrations, 'meta/_journal.json'), '{ not json\n', { mode: 0o600 });
+    prepareFakeCutover(work);
+    const error = await expectFailure(execFileAsync(cutover, ['full'], {
+      cwd: repo,
+      env: baseEnv({ __root: work, CUTOVER_MIGRATIONS_DIR: migrations })
+    }), /migration journal is unreadable JSON/);
+    const failure = error as { code?: unknown; stdout?: string; stderr?: string };
+    expect(failure.code).toBe(2);
+    const output = `${failure.stdout ?? ''}\n${failure.stderr ?? ''}`;
+    expect(output).not.toMatch(/SyntaxError|at\s+/);
+    expect(output.split('\n').filter(line => line.trim().length > 0).length).toBeLessThanOrEqual(3);
+  });
+
+  it('documents the first-admin stage between migration and app startup', () => {
+    const text = readFileSync(path.join(repo, 'docs/reports/NAS_CUTOVER_RUNBOOK_20261125.md'), 'utf8');
+    const migration = text.indexOf('## 6. migration');
+    const bootstrap = text.indexOf('## 7. 最初のadmin作成');
+    const app = text.indexOf('## 8. アプリ起動');
+    expect(migration).toBeGreaterThanOrEqual(0);
+    expect(bootstrap).toBeGreaterThan(migration);
+    expect(app).toBeGreaterThan(bootstrap);
+    expect(text).toContain('p7/bootstrap/BOOTSTRAP_ADMIN.md` の最新手順');
+    expect(text).toContain('いつ: §6 migration成功のあと、§7アプリ起動と公開の前');
+    expect(text).toContain('| 最初の admin の作り方 |');
+    expect(text).toContain('| はじめのパスワードを変える手段 |');
+    expect(text).toContain('後続アプリ起動とtraffic切替を禁止');
+    expect(text).not.toContain('--confirm-database');
+  });
+
   it('rejects an inconsistent migration journal before DRYRUN', async () => {
     const work = path.join(root, 'migration-shape');
     const migrations = path.join(work, 'drizzle');
@@ -302,7 +412,7 @@ describe('NAS cutover scripts', () => {
       await expectFailure(execFileAsync(cutover, ['migrate', '--apply', '--confirm-db', database], {
         cwd: repo,
         env: baseEnv({ __root: work, PATH: combinedPath }, databaseUrl(database))
-      }), /refuses protected destination database|stage: database migration/);
+      }), /refuses protected destination database|stage: stage=migration/);
       expect(readFileSync(path.join(root, 'npx-calls.tsv'), 'utf8')).toContain('drizzle-kit migrate');
       rmSync(path.join(root, 'npx-calls.tsv'), { force: true });
     }

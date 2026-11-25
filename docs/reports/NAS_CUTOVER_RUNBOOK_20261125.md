@@ -27,6 +27,8 @@
 | NAS上文書ルート | `DOCUMENT_STORAGE_DIR` | 実行禁止 | 実在・空・非 symlink・0700前提 |
 | backup宛先・state・鍵 | `BACKUP_ROOT` 等 | 実行禁止 | primary/secondary/state、GPG公開鍵・検証keyring・manifest鍵を決める |
 | 初期admin作成 | `p7/bootstrap` の確定手順 | 本番開始禁止 | seed を本番で使わない |
+| 最初の admin の作り方 | `p7/bootstrap/BOOTSTRAP_ADMIN.md` の最新手順とオーナー決定 | admin作成・公開禁止 | 新規発行か既存account載せかえか、実行者・確認者、確認方法を決める |
+| はじめのパスワードを変える手段 | `p7/bootstrap` の確定手順とオーナー決定 | admin作成・公開禁止 | 代表自身が初回passwordを確実に変更できる経路と、変更完了判定を決める |
 | 監視間隔と継続期間 | メンテ記録 | 切りかえ禁止 | 既存tool手動確認のみ |
 | 本番DB rollback/promotion手順の承認 | 別承認記録 | rollback実行禁止 | restore drillは証明のみで本番に届かない。手順自体は本書では作らない |
 
@@ -114,7 +116,17 @@ set -a; . "$CUTOVER_ENV"; set +a
 
 失敗: APIを起動しない。終了コードとpreflight reportを残す。DBを手で直さない。DB状態が途中失敗でどうなるかは本番実測がないため、§4のbackupから承認済みrollback手順へ戻す判断が必要である。その手順自体は未定義であり、決まるまで実行禁止。
 
-## 7. アプリ起動
+## 7. 最初のadmin作成
+
+目的: migration済みの承認DBに、公開前に安全な最初のadminを用意する。
+
+いつ: §6 migration成功のあと、§7アプリ起動と公開の前に実行する。migrate前や公開後に作る順序にはしない。だれが実行するかは、オーナーが決めた `p7/bootstrap/BOOTSTRAP_ADMIN.md` の最新手順に従う。手順書が変わるため、本書では実行者名・CLI引数・確認クエリを複写しない。
+
+手順: `p7/bootstrap/BOOTSTRAP_ADMIN.md` の最新版に従う。実行時に `DATABASE_URL` は§6と同じ承認DBへ明示し、既定DBに倒れないようにする。このrunbookからbootstrapの細かい引数を作らない。
+
+確認: `BOOTSTRAP_ADMIN.md` の最新版が定義する成功条件・終了コード・確認手順をすべて満たす。少なくとも command rc=0、代表者承認の記録、admin login可能確認を残す。login可能確認には、このrunbookの後続health段の実ログイン確認を使わない（それは公開後traffic確認のため）。失敗したときは、後続アプリ起動とtraffic切替を禁止する。手でSQLを打ってaccountを修復しない。bootstrap手順書が失敗後の再実行・清掃・report保存を定義する場合、その手順に従い、結果を代表者に報告する。admin作成段の戻しは、手順書が定義する清掃と、migration失敗時と同じ承認済みbackup rollback判断に従う。本runbookは自動rollbackを行わない。
+
+## 8. アプリ起動
 
 目的: migration済みDBと検査済み文書rootの上で API → Web の順に起動する。
 
@@ -125,9 +137,9 @@ docker compose --env-file <COMPOSE_ENV> -f "$REPO_DIR/docker-compose.prod.yml" u
 # web healthy待ち
 ```
 
-成功: `compose ps` で db/api/web healthy、直近起動logの `error`/`exception` 0。失敗: 後続serviceとtrafficを止める。logと§8 healthを残す。appのみ旧成果物に戻すか、全体停止して§4 backupで承認rollbackするか代表判断。
+成功: `compose ps` で db/api/web healthy、直近起動logの `error`/`exception` 0。失敗: 後続serviceとtrafficを止める。logと§9 healthを残す。appのみ旧成果物に戻すか、全体停止して§4 backupで承認rollbackするか代表判断。
 
-## 8. health確認
+## 9. health確認
 
 ```bash
 HEALTH_ENV=<0600 env path>
@@ -139,13 +151,13 @@ set -a; . "$HEALTH_ENV"; set +a
 
 失敗: traffic切替禁止。既知のcompose API healthcheckは `status:"ok"`のみ見るため、このscriptの `db=ok` が別に必要である。
 
-## 9. traffic切替
+## 10. traffic切替
 
 承認された入口方式だけを実行する。既存Caddyへroute追加する場合は現行config backup、構文検査、reload、旧route無効化、新route有効化、certificate結果、戻しconfig場所を記録する。compose Caddyを使う場合は既存80/443 listenerと競合しないこと、`HTTP_BIND`/`HTTPS_BIND` がIP-only仕様であること、`caddy_data` 初回性を確認する。
 
 成功: public health、代表承認の実ログイン動作、audit進行。失敗: 検証済み旧入口へ戻し、public healthと旧業務確認で閉じる。
 
-## 10. 見まもり
+## 11. 見まもり
 
 既存toolと手動確認のみ。新しい監視service/cron/timerは導入しない。
 
@@ -157,13 +169,13 @@ set -a; . "$HEALTH_ENV"; set +a
 
 timer定義の install/enable は別承認。26時間はhealthの既定上限であり監視間隔やRPO承認値ではない。
 
-## 11. rollback
+## 12. rollback
 
-### 11.1 traffic/app
+### 12.1 traffic/app
 
 trafficのみ: 旧Caddy configへ戻し、検査後reload。appのみ: web/api停止、承認旧成果物/configで旧手順起動。必要なら新文書書き込みを業務採用しない判断を記録する。
 
-### 11.2 文書
+### 12.2 文書
 
 DRYRUNが全確認を先に表示する。applyは `--confirm-path` に現行文書pathを打つ。
 
@@ -176,7 +188,7 @@ set -a; . "$ROLLBACK_ENV"; set +a
 
 現行は `*.rollback-<timestamp>` に退避し、backup directoryを元pathへrenameする。2回のrename失敗では exit 18 と退避path・手動戻し案内を出す。退避削除は代表判断後。
 
-### 11.3 backup復元証明（本番DB変更はしない）
+### 12.3 backup復元証明（本番DB変更はしない）
 
 この段は「backupが復元できることの証明」までである。新しい `run-restore-drill.sh` は `kanei_restore_drill_*` DBを作り、成功でも失敗でも必ずDROPする。成功時に `DRILL_REPORT` を残さないことがある。`BACKUP_MANIFEST_GPG` 必須である。`RESTORE_TARGET_DB` と `RESTORED_STORAGE_DIR` は caller envではない。
 
@@ -190,11 +202,11 @@ set -a; . "$ROLLBACK_ENV"; set +a
 
 成功基準は command rc=0 と、作られた場合の drill出力/失敗時report。scratch DBはdrillが消す。本番DBは変わらない。`full --apply` は復元証明後に文書だけ旧へ戻る可能性があるため、DB新・文書旧の中間状態になる。これは代表者が明示に受理した場合だけ使う。両確認はdrill呼出前に検査する。
 
-### 11.4 本番DBを古い状態へ戻す
+### 12.4 本番DBを古い状態へ戻す
 
 手順は未定義であり、このbookでは実行しない。必要項目は「本番DB rollback/promotion手順の承認」である。drill証明だけでは本番は戻らない。書きこみ停止後の新DB書き込みを破棄する判断、停止・退避・promotion・接続切替・起動・health・trafficを含む手順を代表承認付きで別に確定するまで禁止。
 
-### 11.5 戻せない点
+### 12.5 戻せない点
 
 - backup後の新書き込みは復元時に失われる。
 - 0034は実値入力後の列削除で値を失う。部分rollbackを手で組まない。
@@ -202,7 +214,7 @@ set -a; . "$ROLLBACK_ENV"; set +a
 - 初回backup前の本番データは戻せない。
 - 本番DB promotion手順が未定のため、backup証明だけでは業務 DB を旧時点へ戻せない。
 
-## 12. 時間見積り
+## 13. 時間見積り
 
 本番NAS実測はない。以下は「分からない」を採用する。
 
@@ -214,7 +226,7 @@ set -a; . "$ROLLBACK_ENV"; set +a
 | health/traffic | 分からない | DNS/Tunnel/既存Caddy実構成未確認 |
 | NAS作業用空き容量 | 分からない | work・backup・image・DB volumeの実測未取得 |
 
-## 13. 要判断
+## 14. 要判断
 
 - 初期admin: `p7/bootstrap` の確定を待つ。
 - 入口方式と `HTTP_BIND` IP-only仕様: compose変更の要否を含めオーナー決定。

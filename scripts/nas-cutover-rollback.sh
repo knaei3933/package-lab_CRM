@@ -9,6 +9,7 @@ umask 077
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 source "$repo_root/scripts/nas-cutover-common.sh"
+clear_postgres_environment
 # Production uses repository scripts; a caller may prepend a test stub.
 PATH="$PATH:$repo_root/scripts"
 

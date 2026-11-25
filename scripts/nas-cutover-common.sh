@@ -1,5 +1,15 @@
 # Shared validation for NAS cutover helpers. Functions emit only non-credential
 # fields and exit 2 without echoing the URL.
+clear_postgres_environment() {
+  local variable
+  for variable in PGHOST PGHOSTADDR PGPORT PGSERVICE PGSERVICEFILE PGDATABASE \
+    PGUSER PGPASSWORD PGPASSFILE PGOPTIONS PGAPPNAME PGREQUIRESSL PGSSLMODE \
+    PGSSLCERT PGSSLKEY PGSSLROOTCERT PGSSLCRL PGSSLCRLDIR PGCONNECT_TIMEOUT \
+    PGTARGETSESSIONATTRS PGLOAD_BALANCE_HOSTS; do
+    unset "$variable"
+  done
+}
+
 validate_database_destination() {
   local url_name=${1:-DATABASE_URL}
   local expected_name=${2:-CUTOVER_TARGET_DB}

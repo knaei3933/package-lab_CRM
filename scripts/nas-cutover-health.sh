@@ -4,6 +4,9 @@
 set -euo pipefail
 umask 077
 
+source "$(cd "$(dirname "$0")" && pwd)/nas-cutover-common.sh"
+clear_postgres_environment
+
 for name in CUTOVER_API_HEALTH_URL CUTOVER_WEB_HEALTH_URL; do
   [[ -n "${!name:-}" ]] || { echo "missing environment variable: $name" >&2; exit 2; }
 done
