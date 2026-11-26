@@ -179,6 +179,97 @@ async function runInteractive(
   };
 }
 
+// Drives two or one real CLI processes under ptys: the "race" mode holds the first
+// run at the receipt prompt while a second run creates the admin; the signal modes
+// hang up / interrupt a run that is waiting for its receipt.
+const raceDriverSource = String.raw`
+import json, os, pty, re, select, sys, termios, time
+
+database, mode = sys.argv[1], sys.argv[2]
+script = os.path.join(os.getcwd(), "scripts/bootstrap-admin.ts")
+password_pattern = re.compile(rb"(?m)^([A-Za-z0-9_-]{24})\r?$")
+
+class Run:
+    def __init__(self, login):
+        self.out = b""
+        self.alive = True
+        pid, master = pty.fork()
+        if pid == 0:
+            os.execvp("node", ["node", "--import", "tsx", script, "--confirm-database", database,
+                               "--login-name", login, "--display-name", "scratch",
+                               "--confirm-timeout-seconds", "60"])
+        self.pid, self.master = pid, master
+    def pump(self, wait=0.2):
+        if not self.alive:
+            return
+        r, _, _ = select.select([self.master], [], [], wait)
+        if not r:
+            return
+        try:
+            data = os.read(self.master, 4096)
+        except OSError:
+            data = b""
+        if not data:
+            self.alive = False
+        else:
+            self.out += data
+    def echo(self):
+        try:
+            return bool(termios.tcgetattr(self.master)[3] & termios.ECHO)
+        except termios.error:
+            return None
+    def wait_prompt(self):
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            self.pump()
+            if password_pattern.search(self.out) and "残り時間".encode() in self.out and self.echo() is False:
+                return
+        raise RuntimeError("no prompt")
+    def receipt(self):
+        return password_pattern.search(self.out).group(1)[-4:]
+    def finish(self):
+        deadline = time.time() + 60
+        while self.alive and time.time() < deadline:
+            self.pump()
+        echo_after = self.echo()
+        _, status = os.waitpid(self.pid, 0)
+        os.close(self.master)
+        code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status)
+        return code, echo_after
+
+if mode == "race":
+    first = Run("race-first-" + str(os.getpid()))
+    first.wait_prompt()
+    second = Run("race-second-" + str(os.getpid()))
+    second.wait_prompt()
+    os.write(second.master, second.receipt() + b"\r")
+    second_code, _ = second.finish()
+    time.sleep(0.3)
+    os.write(first.master, first.receipt() + b"\r")
+    first_code, first_echo = first.finish()
+    text = first.out.decode("utf-8", "replace")
+    print(json.dumps({"firstStatus": first_code, "secondStatus": second_code, "echoAfter": first_echo,
+                      "firstSaysUnusable": "表示したパスワードは使えません（admin は作られていません）" in text,
+                      "firstSaysRefusal": "代表アカウントが既にあるため何も書きません" in text}))
+else:
+    run = Run("signal-" + str(os.getpid()))
+    run.wait_prompt()
+    time.sleep(0.3)
+    os.kill(run.pid, {"sighup": 1, "sigint": 2, "sigterm": 15}[mode])
+    code, echo_after = run.finish()
+    print(json.dumps({"status": code, "echoAfter": echo_after}))
+`;
+
+async function runRaceDriver(database: string, mode: 'race' | 'sighup' | 'sigint' | 'sigterm') {
+  const answer = await execFileAsync('python3', ['-I', '-c', raceDriverSource, database, mode], {
+    cwd: repo,
+    encoding: 'utf8',
+    env: cliEnv(scratchUrl(database)),
+    timeout: 120_000
+  });
+  return JSON.parse(answer.stdout) as Record<string, number | boolean | null>;
+}
+
 async function runCliWithUrl(database: string, databaseUrl: string, env: Record<string, string | undefined> = {}) {
   return execFileAsync(`${repo}/node_modules/.bin/tsx`, cliArguments(database), {
     cwd: repo,
@@ -246,6 +337,27 @@ describe('bootstrap admin against isolated scratch databases', () => {
       `あて先 host=127.0.0.1 port=5434 database=${migratedDb} password=***`
     );
     expect(await cliCounts(migratedDb)).toEqual({ users: 1, audits: 1 });
+  });
+
+  it('tells the first run its displayed password is unusable when another run created the admin meanwhile', { timeout: 150_000 }, async () => {
+    await resetCliRows(migratedDb);
+    const answer = await runRaceDriver(migratedDb, 'race');
+    expect(answer.secondStatus).toBe(0);
+    expect(answer.firstStatus).toBe(3);
+    expect(answer.firstSaysRefusal).toBe(true);
+    expect(answer.firstSaysUnusable).toBe(true);
+    expect(answer.echoAfter).toBe(true);
+    expect(await cliCounts(migratedDb)).toEqual({ users: 1, audits: 1 });
+  });
+
+  it('restores terminal echo and writes nothing on SIGHUP, SIGINT and SIGTERM during the receipt wait', { timeout: 150_000 }, async () => {
+    for (const mode of ['sighup', 'sigint', 'sigterm'] as const) {
+      await resetCliRows(migratedDb);
+      const answer = await runRaceDriver(migratedDb, mode);
+      expect(answer.echoAfter, mode).toBe(true);
+      expect(answer.status, mode).toBe(128 + { sighup: 1, sigint: 2, sigterm: 15 }[mode]);
+      expect(await cliCounts(migratedDb), mode).toEqual({ users: 0, audits: 0 });
+    }
   });
 
   it('creates nothing when PTY receipt is wrong, ends, or times out', async () => {

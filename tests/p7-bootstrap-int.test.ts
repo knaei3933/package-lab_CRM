@@ -1,3 +1,6 @@
+import { PassThrough } from 'node:stream';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { sql } from 'drizzle-orm';
 import { createDatabase as createDatabaseClient, users, uuidv7, type DatabaseConnection } from '@kanei/db';
@@ -7,11 +10,14 @@ import { requiredMigrations } from '../apps/api/src/schema-preflight.js';
 import { hashPassword } from '../apps/api/src/password.js';
 import {
   parseBootstrapAdminArgs,
+  readDisplayedPasswordConfirmationFromTty,
   runBootstrapAdmin,
   type BootstrapAdminDependencies,
   type BootstrapAdminHooks,
   type BootstrapAdminIo,
   type BootstrapAdminOutput,
+  type HiddenInputStream,
+  type HiddenTtyReaderDependencies,
   type ParsedBootstrapArgs
 } from '../scripts/bootstrap-admin.js';
 
@@ -24,6 +30,98 @@ const { db, pool } = createDatabaseClient(databaseUrl);
 let app: ReturnType<typeof createApp>;
 let counter = 0;
 const loginName = () => `bootstrap-${Date.now().toString(36)}-${++counter}`;
+const execFileAsync = promisify(execFile);
+const receiptPtyDriverSource = String.raw`
+import json, os, pty, select, sys, termios, time
+
+SUFFIX = "aB3d"
+harness = os.path.join(os.getcwd(), "tests/helpers/p7-bootstrap-receipt-harness.ts")
+
+def echo_flag(fd):
+    try:
+        return bool(termios.tcgetattr(fd)[3] & termios.ECHO)
+    except termios.error:
+        return None
+
+def read_available(master, out, wait):
+    r, _, _ = select.select([master], [], [], wait)
+    if not r:
+        return out, True
+    try:
+        data = os.read(master, 4096)
+    except OSError:
+        return out, False
+    if not data:
+        return out, False
+    return out + data, True
+
+def wait_for_prompt(master, out, count, deadline):
+    while out.count(b"PROMPT") < count:
+        if time.time() > deadline:
+            raise RuntimeError("prompt did not appear")
+        out, alive = read_available(master, out, 0.1)
+        if not alive:
+            raise RuntimeError("child ended before prompt")
+    # The reader turns echo off right after announcing the prompt.
+    while echo_flag(master) is not False:
+        if time.time() > deadline:
+            raise RuntimeError("echo was never turned off")
+        out, _ = read_available(master, out, 0.02)
+    return out
+
+def run(name):
+    timeout_ms = "2000" if name == "timeout" else "30000"
+    stdin_r, stdin_w = os.pipe()
+    if name == "stdin-only":
+        os.write(stdin_w, (SUFFIX + "\n").encode())
+    pid, master = pty.fork()
+    if pid == 0:
+        os.dup2(stdin_r, 0)
+        os.execvp("node", ["node", "--import", "tsx", harness, SUFFIX, timeout_ms])
+    os.close(stdin_r)
+    deadline = time.time() + 60
+    out = b""
+    echo_wait = None
+    typed = {"accept": [SUFFIX], "wrong": ["zzzz", "yyyy", "xxxx"]}.get(name, [])
+    out = wait_for_prompt(master, out, 1, deadline)
+    echo_wait = echo_flag(master)
+    time.sleep(0.3)
+    if typed:
+        for index, answer in enumerate(typed):
+            if index:
+                out = wait_for_prompt(master, out, index + 1, deadline)
+                time.sleep(0.2)
+            os.write(master, (answer + "\r").encode())
+            time.sleep(0.2)
+    elif name == "eof":
+        os.write(master, b"\x04")
+    elif name in ("sighup", "sigint", "sigterm"):
+        os.kill(pid, {"sighup": 1, "sigint": 2, "sigterm": 15}[name])
+    alive = True
+    while alive and time.time() < deadline:
+        out, alive = read_available(master, out, 0.2)
+    echo_after = echo_flag(master)
+    try:
+        _, status = os.waitpid(pid, 0)
+    except ChildProcessError:
+        status = 0
+    code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status)
+    text = out.decode("utf-8", "replace")
+    result = "none"
+    prompts = None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("RESULT:"):
+            parts = line.split(":")
+            result = parts[1]
+            prompts = int(parts[2].split("=")[1])
+    typed_echoed = SUFFIX in text or any(a in text for a in ["zzzz", "yyyy", "xxxx"])
+    os.close(master)
+    return {"result": result, "status": code, "echoDuringWait": echo_wait,
+            "echoAfter": echo_after, "typedEchoed": typed_echoed, "prompts": prompts}
+
+print(json.dumps(run(sys.argv[1])))
+`;
 const wait = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
 function io(
@@ -51,6 +149,89 @@ function io(
     stdout,
     stderr,
     confirmations
+  };
+}
+
+type Step = { line: string } | 'eof' | 'silence';
+
+/**
+ * Drives the production receipt reader with an in-memory stream. Each prompt
+ * written to stderr consumes one step: a typed line, a closed stream (EOF),
+ * or silence (only the timeout can end the wait).
+ */
+async function runReceiptReader(steps: Step[], options: { expectedSuffix?: string; timeoutMs?: number } = {}) {
+  const expectedSuffix = options.expectedSuffix ?? 'aB3d';
+  const timeoutMs = options.timeoutMs ?? 300;
+  const echoCalls: boolean[] = [];
+  const rawCalls: boolean[] = [];
+  const echoAtData: Array<boolean | undefined> = [];
+  const openedFds: number[] = [];
+  const streamFds: number[] = [];
+  let destroyed = 0;
+  let stream: HiddenInputStream | undefined;
+  let prompts = 0;
+  const stdinData: Buffer[] = [];
+  const onStdin = (chunk: Buffer) => stdinData.push(chunk);
+  const dependencies: HiddenTtyReaderDependencies = {
+    openTty: () => {
+      openedFds.push(42);
+      return 42;
+    },
+    configureEcho: (enabled) => {
+      echoCalls.push(enabled);
+    },
+    createInputStream: (fd) => {
+      streamFds.push(fd);
+      const fake = new PassThrough() as unknown as HiddenInputStream;
+      fake.setRawMode = (enabled: boolean) => {
+        rawCalls.push(enabled);
+        return fake;
+      };
+      const originalDestroy = fake.destroy.bind(fake);
+      fake.destroy = () => {
+        destroyed += 1;
+        return originalDestroy() as unknown as HiddenInputStream;
+      };
+      stream = fake;
+      return fake;
+    }
+  };
+  const startedAt = Date.now();
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  const guard = new Promise<'hung'>((resolve) => {
+    timeoutHandle = setTimeout(() => resolve('hung'), timeoutMs + 1_500);
+  });
+  // Anything on process.stdin must never be consulted for the receipt.
+  process.stdin.on('data', onStdin);
+  const reader = readDisplayedPasswordConfirmationFromTty(
+    expectedSuffix,
+    timeoutMs,
+    () => {
+      prompts += 1;
+      const step = steps.at(prompts - 1) ?? 'silence';
+      setTimeout(() => {
+        if (step === 'silence') return;
+        echoAtData.push(echoCalls.at(-1));
+        if (step === 'eof') stream?.emit('close');
+        else stream?.emit('data', Buffer.from(`${step.line}\r`, 'ascii'));
+      }, 5);
+    },
+    dependencies
+  );
+  const outcome = await Promise.race([reader, guard]);
+  clearTimeout(timeoutHandle);
+  process.stdin.off('data', onStdin);
+  return {
+    outcome,
+    elapsedMs: Date.now() - startedAt,
+    prompts,
+    echoCalls,
+    rawCalls,
+    echoAtData,
+    openedFds,
+    streamFds,
+    destroyed,
+    stdinChunks: stdinData.length
   };
 }
 
@@ -357,6 +538,110 @@ describe('bootstrap admin real database behavior', () => {
     expect(await auditRows()).toHaveLength(0);
   });
 
+  it('accepts only the exact receipt from the hidden TTY reader', async () => {
+    const accepted = await runReceiptReader([{ line: 'aB3d' }]);
+    expect(accepted.outcome).toBe(true);
+    expect(accepted.prompts).toBe(1);
+    expect(accepted.streamFds).toEqual(accepted.openedFds);
+    expect(accepted.stdinChunks).toBe(0);
+
+    // The case of the receipt matters: the password alphabet is case-sensitive.
+    const wrongCase = await runReceiptReader([{ line: 'AB3D' }, { line: 'ab3d' }, { line: 'Ab3D' }]);
+    expect(wrongCase.outcome).toBe(false);
+    expect(wrongCase.prompts).toBe(3);
+
+    const wrong = await runReceiptReader([{ line: 'zzzz' }, { line: 'yyyy' }, { line: 'xxxx' }]);
+    expect(wrong.outcome).toBe(false);
+  });
+
+  it('allows a corrected answer within the attempt budget and no more than three prompts', async () => {
+    const second = await runReceiptReader([{ line: 'zzzz' }, { line: 'aB3d' }]);
+    expect(second.outcome).toBe(true);
+    expect(second.prompts).toBe(2);
+
+    const third = await runReceiptReader([{ line: 'zzzz' }, { line: 'yyyy' }, { line: 'aB3d' }]);
+    expect(third.outcome).toBe(true);
+    expect(third.prompts).toBe(3);
+
+    // A correct fourth answer must never be asked for.
+    const exhausted = await runReceiptReader([
+      { line: 'zzzz' }, { line: 'yyyy' }, { line: 'xxxx' }, { line: 'aB3d' }
+    ]);
+    expect(exhausted.outcome).toBe(false);
+    expect(exhausted.prompts).toBe(3);
+  });
+
+  it('treats EOF as a failure after one prompt and a silent terminal as a timeout', async () => {
+    const eof = await runReceiptReader(['eof'], { timeoutMs: 1_000 });
+    expect(eof.outcome).toBe(false);
+    expect(eof.prompts).toBe(1);
+    expect(eof.elapsedMs).toBeLessThan(900);
+
+    const timeout = await runReceiptReader(['silence'], { timeoutMs: 120 });
+    expect(timeout.outcome).toBe(false);
+    expect(timeout.prompts).toBe(1);
+    expect(timeout.elapsedMs).toBeGreaterThanOrEqual(100);
+
+    const eofAfterWrong = await runReceiptReader([{ line: 'zzzz' }, 'eof'], { timeoutMs: 1_000 });
+    expect(eofAfterWrong.outcome).toBe(false);
+    expect(eofAfterWrong.prompts).toBe(2);
+  });
+
+  it('keeps echo off while the receipt is typed and restores it after every outcome', async () => {
+    const outcomes: Array<{ name: string; steps: Step[]; timeoutMs: number; expected: boolean }> = [
+      { name: 'success', steps: [{ line: 'aB3d' }], timeoutMs: 500, expected: true },
+      { name: 'wrong receipt', steps: [{ line: 'zzzz' }, { line: 'zzzz' }, { line: 'zzzz' }], timeoutMs: 500, expected: false },
+      { name: 'EOF', steps: ['eof'], timeoutMs: 500, expected: false },
+      { name: 'timeout', steps: ['silence'], timeoutMs: 80, expected: false }
+    ];
+    for (const item of outcomes) {
+      const run = await runReceiptReader(item.steps, { timeoutMs: item.timeoutMs });
+      expect(run.outcome, item.name).toBe(item.expected);
+      expect(run.echoCalls.at(0), `${item.name}: echo off first`).toBe(false);
+      expect(run.echoCalls.at(-1), `${item.name}: echo restored last`).toBe(true);
+      expect(run.echoCalls.filter((value) => value === false).length, item.name).toBe(run.prompts);
+      expect(run.echoCalls.filter((value) => value === true).length, item.name).toBe(run.prompts);
+      for (const state of run.echoAtData) expect(state, `${item.name}: echo off while typing`).toBe(false);
+      expect(run.rawCalls.at(-1), `${item.name}: raw mode restored`).toBe(false);
+      expect(run.destroyed, item.name).toBe(run.prompts);
+    }
+  });
+
+  it('reads the receipt from the controlling terminal and never from stdin, under a real pty', async () => {
+    const cases = ['accept', 'wrong', 'eof', 'timeout', 'stdin-only', 'sighup', 'sigint', 'sigterm'] as const;
+    type PtyRow = {
+      result: string;
+      status: number;
+      echoDuringWait: boolean | null;
+      echoAfter: boolean | null;
+      typedEchoed: boolean;
+      prompts: number | null;
+    };
+    const rows: Record<string, PtyRow> = {};
+    await Promise.all(cases.map(async (name) => {
+      const answer = await execFileAsync('python3', ['-I', '-c', receiptPtyDriverSource, name], {
+        cwd: process.cwd(),
+        encoding: 'utf8',
+        timeout: 100_000
+      });
+      rows[name] = JSON.parse(answer.stdout) as PtyRow;
+    }));
+    for (const name of cases) {
+      expect(rows[name]?.echoDuringWait, `${name}: echo off while waiting`).toBe(false);
+      expect(rows[name]?.echoAfter, `${name}: echo restored at the end`).toBe(true);
+      expect(rows[name]?.typedEchoed, `${name}: typed receipt not echoed`).toBe(false);
+    }
+    expect(rows.accept).toMatchObject({ result: 'true', status: 0, prompts: 1 });
+    expect(rows.wrong).toMatchObject({ result: 'false', status: 7, prompts: 3 });
+    expect(rows.eof).toMatchObject({ result: 'false', status: 7, prompts: 1 });
+    expect(rows.timeout).toMatchObject({ result: 'false', status: 7, prompts: 1 });
+    // The correct suffix is waiting on stdin, but only the terminal counts.
+    expect(rows['stdin-only']).toMatchObject({ result: 'false', status: 7, prompts: 1 });
+    expect(rows.sighup?.status).toBe(128 + 1);
+    expect(rows.sigint?.status).toBe(128 + 2);
+    expect(rows.sigterm?.status).toBe(128 + 15);
+  }, 130_000);
+
   it('rolls back when displayed-password receipt is wrong, ends, or times out', async () => {
     for (const confirmationResult of ['reject'] as const) {
       for (const name of ['wrong receipt', 'EOF', 'timeout']) {
@@ -442,7 +727,10 @@ describe('bootstrap admin real database behavior', () => {
     const refused = results.filter((result) => result.kind === 'refused');
     expect(created).toHaveLength(1);
     expect(refused).toHaveLength(1);
-    expect(refused[0]).toMatchObject({ message: '代表アカウントが既にあるため何も書きません' });
+    expect(refused.at(0)).toEqual({
+      kind: 'refused',
+      message: '代表アカウントが既にあるため何も書きません。表示したパスワードは使えません（admin は作られていません）。破棄してください'
+    });
     expect((await adminRows()).rows).toHaveLength(1);
     expect(await auditRows()).toHaveLength(1);
   });
@@ -455,8 +743,12 @@ describe('bootstrap admin real database behavior', () => {
     const refused = results.filter((result) => result.kind === 'refused');
     expect(created).toHaveLength(1);
     expect(refused).toHaveLength(9);
+    expect(refused.at(0)).toEqual({
+      kind: 'refused',
+      message: '代表アカウントが既にあるため何も書きません。表示したパスワードは使えません（admin は作られていません）。破棄してください'
+    });
     expect(new Set(refused.map((result) => result.message))).toEqual(
-      new Set(['代表アカウントが既にあるため何も書きません'])
+      new Set([refused.at(0)?.message])
     );
     expect((await adminRows()).rows).toHaveLength(1);
     expect(await auditRows()).toHaveLength(1);

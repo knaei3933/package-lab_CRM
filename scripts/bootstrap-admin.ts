@@ -1,5 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { openSync, writeSync } from 'node:fs';
 import tty from 'node:tty';
 import { generateInitialPassword, hashPassword } from '../apps/api/src/password.js';
@@ -73,6 +74,28 @@ type RunOutcome =
   | { kind: 'db-failure'; message: string };
 
 class DisplayedPasswordConfirmationError extends Error {}
+
+/**
+ * Minimal surface used by the hidden TTY reader. The real TTY stream satisfies
+ * it; tests provide a deterministic in-memory stream without mocks of the
+ * confirmation algorithm itself.
+ */
+export interface HiddenInputStream extends EventEmitter {
+  setRawMode(enabled: boolean): this;
+  destroy(): this;
+}
+
+type HiddenInputStreamConstructor = EventEmitter & {
+  setRawMode(enabled: boolean): HiddenInputStream;
+  destroy(): HiddenInputStream;
+};
+
+export interface HiddenTtyReaderDependencies {
+  openTty?: () => number;
+  configureEcho?: (enabled: boolean) => void;
+  createInputStream?: (fd: number) => HiddenInputStream;
+  scheduleTimeout?: (callback: () => void, milliseconds: number) => ReturnType<typeof setTimeout>;
+}
 
 export function findBlockedPgEnvironment(env: Record<string, string | undefined>): string[] {
   return Object.keys(env)
@@ -210,19 +233,28 @@ function configureTtyEcho(enabled: boolean): void {
   spawnSync('stty', ['-F', '/dev/tty', enabled ? 'echo' : '-echo'], { stdio: 'ignore' });
 }
 
-async function readHiddenLineFromTty(timeoutMs: number): Promise<string> {
+async function readHiddenLineFromTty(
+  timeoutMs: number,
+  dependencies: HiddenTtyReaderDependencies = {},
+): Promise<string> {
+  const configureEcho = dependencies.configureEcho ?? configureTtyEcho;
+  const openTty = dependencies.openTty ?? (() => openSync('/dev/tty', 'r+'));
+  const createInputStream = dependencies.createInputStream ?? ((fd: number) => new tty.ReadStream(fd) as HiddenInputStream);
+  const scheduleTimeout = dependencies.scheduleTimeout ?? setTimeout;
   return new Promise<string>((resolve, reject) => {
-    let input: tty.ReadStream | null = null;
+    let input: HiddenInputStream | null = null;
     let rawMode = false;
     let settled = false;
     let answer = '';
     let timer: ReturnType<typeof setTimeout> | undefined;
-    configureTtyEcho(false);
+    const signalHandlers = new Map<NodeJS.Signals, () => void>();
+    configureEcho(false);
 
     const finish = (kind: 'ok' | 'eof' | 'timeout' | 'tty' | 'shape', value?: string) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      for (const [signal, handler] of signalHandlers) process.off(signal, handler);
       if (input) {
         if (rawMode) {
           try {
@@ -233,17 +265,27 @@ async function readHiddenLineFromTty(timeoutMs: number): Promise<string> {
         }
         input.destroy();
       }
-      configureTtyEcho(true);
+      configureEcho(true);
       if (kind === 'ok' && value !== undefined) resolve(value);
       else reject(new DisplayedPasswordConfirmationError(kind));
     };
 
+    // A signal while echo is off must not leave the operator's terminal silent.
+    // Nothing is written at this point, so restoring echo and re-raising is enough.
+    for (const signal of ['SIGHUP', 'SIGINT', 'SIGTERM'] as const) {
+      const handler = () => {
+        configureEcho(true);
+        process.kill(process.pid, signal);
+      };
+      signalHandlers.set(signal, handler);
+      process.once(signal, handler);
+    }
     try {
-      const fd = openSync('/dev/tty', 'r+');
-      input = new tty.ReadStream(fd);
+      const fd = openTty();
+      input = createInputStream(fd);
       input.setRawMode(true);
       rawMode = true;
-      timer = setTimeout(() => finish('timeout'), timeoutMs);
+      timer = scheduleTimeout(() => finish('timeout'), timeoutMs);
       input.on('data', (chunk: Buffer | string) => {
         const text = typeof chunk === 'string' ? chunk : chunk.toString('latin1');
         for (const character of text) {
@@ -266,6 +308,7 @@ export async function readDisplayedPasswordConfirmationFromTty(
   expectedSuffix: string,
   timeoutMs: number,
   stderr: (line: string) => void,
+  dependencies: HiddenTtyReaderDependencies = {},
 ): Promise<boolean> {
   const expected = Buffer.from(expectedSuffix, 'ascii');
   const deadline = Date.now() + timeoutMs;
@@ -278,7 +321,7 @@ export async function readDisplayedPasswordConfirmationFromTty(
     );
     let answer: string;
     try {
-      answer = await readHiddenLineFromTty(remaining);
+      answer = await readHiddenLineFromTty(remaining, dependencies);
     } catch {
       return false;
     }
@@ -409,7 +452,14 @@ export async function runBootstrapAdmin(
       return { kind: 'created' as const, userId };
     });
     transactionWasCommitted = true;
-    if (result.kind === 'refused') return { kind: 'refused', message: result.message };
+    if (result.kind === 'refused') {
+      return {
+        kind: 'refused',
+        message: passwordWasWritten
+          ? `${result.message}。表示したパスワードは使えません（admin は作られていません）。破棄してください`
+          : result.message
+      };
+    }
     return { kind: 'created', password, userId: result.userId };
   } catch (error) {
     const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
