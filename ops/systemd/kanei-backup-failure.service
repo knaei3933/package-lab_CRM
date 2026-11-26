@@ -3,9 +3,9 @@ Description=Notify the configured Kanei operations channel about a failed unit
 
 [Service]
 Type=oneshot
-# Install a root-owned executable outside this repository. systemd supplies
-# MONITOR_* environment variables; the operator-owned bridge must never place
-# secrets in this repository.
+# PLACEHOLDER: install a root-owned operator-owned bridge outside this
+# repository before enabling this unit. It is not implemented here. systemd
+# supplies MONITOR_* variables; the bridge must never place secrets here.
 ExecStart=/usr/local/sbin/kanei-backup-systemd-failure
 User=kanei-backup
 Group=kanei-backup

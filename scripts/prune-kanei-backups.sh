@@ -98,10 +98,23 @@ for (const [kind, prefix, suffix] of kinds) {
   currentSecondary[kind] = secondaryPath;
 }
 const names = new Set();
+const secondaryNames = new Set();
 for (const entry of await readdir(root, { withFileTypes: true })) {
   if (!entry.isFile()) continue;
   const match = entry.name.match(/^kanei-database-([0-9]{14})\.dump\.gpg$/);
   if (match) names.add(match[1]);
+}
+for (const entry of await readdir(secondaryRoot, { withFileTypes: true })) {
+  if (!entry.isFile()) continue;
+  const match = entry.name.match(/^kanei-database-([0-9]{14})\.dump\.gpg$/);
+  if (match) secondaryNames.add(match[1]);
+}
+for (const timestamp of [...new Set([...names, ...secondaryNames])].filter(value => value !== state.timestamp).sort()) {
+  const primaryPresent = names.has(timestamp);
+  const secondaryPresent = secondaryNames.has(timestamp);
+  if (primaryPresent !== secondaryPresent) {
+    console.error(`warning: old backup set ${timestamp} exists only on ${primaryPresent ? 'primary' : 'secondary'}; retention will not delete incomplete sets`);
+  }
 }
 const candidates = [];
 for (const timestamp of [...names].filter(value => value !== state.timestamp).sort().reverse()) {

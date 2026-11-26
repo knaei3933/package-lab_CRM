@@ -18,7 +18,14 @@
 #   BACKUP_ALERT_CMD               command reading "<subject>\n<body>" on stdin
 #   BACKUP_DF_CMD                  df-compatible command; test injection only
 #   BACKUP_PRUNE_ENABLED           default: true
-# Credentials stay in libpq environment/pgpass and are never printed or passed as argv.
+#   TMPDIR                         private work area for encrypted intermediates; free space is
+#                                  checked against BACKUP_MIN_FREE_MB before any work folder is made
+#   BACKUP_PGCONNECT_TIMEOUT       libpq connect timeout in seconds; default: 10
+#   BACKUP_SNAPSHOT_TIMEOUT        seconds to wait for the exported snapshot; default: 120
+# Exit codes: 2 = refused or failed before/during publication, 3 = backup published
+#   but retention cleanup failed (the published set is kept).
+# Credentials stay only in child-process environments and are never written to
+# disk, printed, or passed as argv.
 set -euo pipefail
 umask 077
 
@@ -31,6 +38,11 @@ for name in DATABASE_URL DOCUMENT_STORAGE_DIR BACKUP_ROOT BACKUP_SECONDARY_ROOT 
   require_env "$name"
 done
 
+# A passwordless URL (CI form) takes its password from PGPASSWORD. Capture it once, before the
+# first URL is parsed, so the isolated verification URL sees the same value.
+inherited_password=${PGPASSWORD:-}
+unset PGPASSWORD
+
 mkdir -p "$BACKUP_ROOT"
 chmod 0700 "$BACKUP_ROOT"
 state_dir=${BACKUP_STATE_DIR:-$BACKUP_ROOT/state}
@@ -40,15 +52,8 @@ restore_home=$(pwd)
 
 started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 timestamp=$(date -u +%Y%m%d%H%M%S)
-work=$(mktemp -d "${TMPDIR:-/tmp}/kanei-backup-work-${timestamp}.XXXXXX")
-chmod 0700 "$work"
-restored_docs="$work/restored-documents"
-mkdir -p "$restored_docs"
-pgpass="$work/pgpass"
-verify_pgpass="$work/verify-pgpass"
-state_tmp="$work/state.json"
-success_tmp="$work/success.json"
-failure_tmp="$work/failure.json"
+work=
+failure_tmp="$state_dir/.last-attempt.$$.tmp"
 failure_reason='backup failed'
 published=false
 success_marker_published=false
@@ -56,6 +61,9 @@ verify_database_created=false
 verify_database=
 alert_sent=false
 cleanup_status=0
+snapshot_pid=
+snapshot_in=
+refused_quietly=false
 
 protected_name() {
   case "$1" in
@@ -95,25 +103,44 @@ send_alert() {
 
 cleanup_verify_database() {
   [[ -n "$verify_database" && "$verify_database_created" == true ]] || return 0
-  local pgpass_args=(env PGHOST="$verify_host" PGPORT="$verify_port")
-  [[ "${verify_has_password:-false}" == true ]] && pgpass_args+=(PGPASSFILE="$verify_pgpass.admin")
-  env "${pgpass_args[@]}" \
+  env PGHOST="$verify_host" PGPORT="$verify_port" \
     PGUSER="$verify_user" PGDATABASE="${BACKUP_VERIFY_ADMIN_DATABASE:-postgres}" \
+    PGPASSWORD="$verify_password" \
     PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
     dropdb -w --force --if-exists "$verify_database" \
       >/dev/null 2>&1 || echo 'isolated verification database cleanup failed; inspect PostgreSQL' >&2
 }
 
+stop_children() {
+  # Direct children only: the pipeline members, the snapshot holder, the decrypt job.
+  pkill -TERM -P "$$" 2>/dev/null || true
+}
+
 on_signal() {
   local code=$1 signal=$2
   failure_reason="terminated by ${signal}"
-  kill "$(jobs -p)" 2>/dev/null || true
+  stop_children
   exit "$code"
+}
+
+close_snapshot() {
+  # Closing the holder's stdin makes it ROLLBACK and disconnect; no idle-in-transaction session stays.
+  if [[ -n "$snapshot_in" ]]; then
+    eval "exec ${snapshot_in}>&-" 2>/dev/null
+    snapshot_in=
+  fi
+  if [[ -n "$snapshot_pid" ]]; then
+    wait "$snapshot_pid" 2>/dev/null
+    snapshot_pid=
+  fi
 }
 
 cleanup() {
   cleanup_status=$?
   set +e
+  # A run refused because another run owns the shared TMPDIR changes nothing: no state, no artifacts, no alert.
+  [[ "$refused_quietly" == true ]] && exit "$cleanup_status"
+  close_snapshot
   cleanup_verify_database
   if (( cleanup_status != 0 )); then
     if [[ "$published" == false ]]; then
@@ -135,7 +162,8 @@ cleanup() {
       write_failure_state "$failure_reason" publication_cleanup_failed
     fi
   fi
-  rm -rf -- "$work"
+  [[ -z "$work" ]] || rm -rf -- "$work"
+  rm -f -- "$failure_tmp"
   if (( cleanup_status != 0 )) && [[ "$alert_sent" == false ]]; then
     if [[ "$published" == true && "$success_marker_published" == true ]]; then
       send_alert "KANEI backup RETENTION FAILED ${timestamp}" \
@@ -148,31 +176,53 @@ cleanup() {
   cd "$restore_home"
   exit "$cleanup_status"
 }
+# Prevent overlapping daily runs. The lock is taken before anything else is
+# touched: a refused run changes no state file, work folder, or destination.
+exec 9>"$state_dir/backup.lock"
+if ! flock -n 9; then
+  echo 'another backup is already running' >&2
+  exit 2
+fi
+
 trap cleanup EXIT
 trap 'on_signal 143 SIGTERM' TERM
 trap 'on_signal 130 SIGINT' INT
+
+# TMPDIR must be an existing, writable directory (create it once: install -d -m 0700 <dir>).
+tmp_root=${TMPDIR:-/tmp}
+if [[ ! -d "$tmp_root" || ! -w "$tmp_root" ]]; then
+  failure_reason="TMPDIR is not a usable directory: $tmp_root"
+  { echo "$failure_reason" >&2; exit 2; }
+fi
+# The schema preflight (tsx) opens a unix socket under TMPDIR; refuse a path that cannot fit before any work.
+preflight_tmp=${KANEI_PREFLIGHT_TMPDIR:-$tmp_root}
+if (( ${#preflight_tmp} > 60 )); then
+  failure_reason='TMPDIR is too long for the schema preflight tool (unix socket limit); use a shorter existing directory in TMPDIR or KANEI_PREFLIGHT_TMPDIR'
+  { echo "$failure_reason" >&2; exit 2; }
+fi
+# The sweep below removes stale work folders in TMPDIR, so TMPDIR needs its own lock: two runs with
+# different state folders but the same TMPDIR must not delete each other's work folders.
+exec 8>"$tmp_root/.kanei-backup-tmp.lock"
+if ! flock -n 8; then
+  refused_quietly=true
+  echo 'another backup is using this TMPDIR' >&2
+  exit 2
+fi
 
 if ! mkdir -p "$BACKUP_SECONDARY_ROOT" || ! chmod 0700 "$BACKUP_SECONDARY_ROOT"; then
   failure_reason='secondary backup destination is unavailable'
   { echo "$failure_reason" >&2; exit 2; }
 fi
 
-# SIGKILL cannot run a trap. Remove only this operator's stale work directories
-# whose exact backup-generated names validate, before creating new credentials.
+# Only the lock holder may clean SIGKILL residue. Remove only this operator's
+# stale work directories whose exact backup-generated names validate.
 for stale_dir in "${TMPDIR:-/tmp}"/kanei-backup-work-*.??????; do
   [[ -d "$stale_dir" ]] || continue
   stale_name=$(basename "$stale_dir")
   [[ "$stale_name" =~ ^kanei-backup-work-[0-9]{14}\.[A-Za-z0-9]{6}$ ]] || continue
   [[ $(stat -c %u "$stale_dir") == "$(id -u)" ]] || continue
-  [[ "$stale_dir" != "$work" ]] && rm -rf -- "$stale_dir"
+  rm -rf -- "$stale_dir"
 done
-
-# Prevent overlapping daily runs and stale concurrent drills.
-exec 9>"$state_dir/backup.lock"
-if ! flock -n 9; then
-  failure_reason='another backup is already running'
-  { echo "$failure_reason" >&2; exit 2; }
-fi
 
 [[ -d "$DOCUMENT_STORAGE_DIR" ]] || { failure_reason='DOCUMENT_STORAGE_DIR is not a directory'; { echo "$failure_reason" >&2; exit 2; }; }
 [[ -r "$BACKUP_GPG_PUBLIC_KEY" ]] || { failure_reason='BACKUP_GPG_PUBLIC_KEY is not readable'; { echo "$failure_reason" >&2; exit 2; }; }
@@ -204,15 +254,25 @@ check_space() {
 }
 check_space "$BACKUP_ROOT"
 check_space "$BACKUP_SECONDARY_ROOT"
+# The work area holds the encrypted intermediates: check it before creating anything in it.
+check_space "${TMPDIR:-/tmp}"
+
+if ! work=$(mktemp -d "${TMPDIR:-/tmp}/kanei-backup-work-${timestamp}.XXXXXX"); then
+  work=
+  failure_reason='work directory could not be created under TMPDIR'
+  { echo "$failure_reason" >&2; exit 2; }
+fi
+chmod 0700 "$work"
+restored_docs="$work/restored-documents"
+mkdir -p "$restored_docs"
+state_tmp="$work/state.json"
+success_tmp="$work/success.json"
 
 # Parse the primary database connection without exposing the URL or password.
-parse_database_url="$work/connection.tsv"
 parse_url() {
-  local url_name=$1 output=$2
-  local pgpass_path=${3:-$pgpass}
-  if ! DATABASE_URL_NAME="$url_name" node --input-type=module - "$pgpass_path" "$output" <<'JS'
-import { writeFile } from 'node:fs/promises';
-const [pgpassPath, connectionPath] = process.argv.slice(2);
+  local url_name=$1
+  local output_var=$2 output
+  output=$(DATABASE_URL_NAME="$url_name" node --input-type=module <<'JS'
 let url;
 try {
   url = new URL(process.env[process.env.DATABASE_URL_NAME ?? '']);
@@ -221,69 +281,43 @@ try {
   console.error('DATABASE_URL is invalid; connection details were not printed');
   process.exit(2);
 }
-const escapePgpass = (value) => value.replaceAll('\\', '\\\\').replaceAll(':', '\\:');
-const pgpass = [
-  escapePgpass(url.hostname), url.port || '5432',
-  escapePgpass(decodeURIComponent(url.pathname.slice(1))),
-  escapePgpass(decodeURIComponent(url.username || '')),
-  escapePgpass(decodeURIComponent(url.password || ''))
-].join(':') + '\n';
 const connection = [
   url.hostname, url.port || '5432', decodeURIComponent(url.pathname.slice(1)),
-  decodeURIComponent(url.username || ''), Boolean(url.password)
+  decodeURIComponent(url.username || ''), Boolean(url.password), decodeURIComponent(url.password || '')
 ].join('\t') + '\n';
-await writeFile(pgpassPath, pgpass, { mode: 0o600, flag: 'w' });
-if (url.password) {
-  const adminPgpass = [
-    escapePgpass(url.hostname), url.port || '5432', '*',
-    escapePgpass(decodeURIComponent(url.username || '')),
-    escapePgpass(decodeURIComponent(url.password || ''))
-  ].join(':') + '\n';
-  await writeFile(`${pgpassPath}.admin`, adminPgpass, { mode: 0o600, flag: 'w' });
-}
-await writeFile(connectionPath, connection, { mode: 0o600, flag: 'w' });
+process.stdout.write(connection);
 JS
-  then
+) || {
     failure_reason='database URL is invalid'
     { echo "$failure_reason" >&2; exit 2; }
-  fi
+  }
+  printf -v "$output_var" '%s' "$output"
 }
-parse_url DATABASE_URL "$parse_database_url"
-IFS=$'\t' read -r connection_host connection_port connection_database connection_user connection_has_password < "$parse_database_url"
-export PGPASSFILE="$pgpass"
-export PGHOST="$connection_host"
-export PGPORT="$connection_port"
-export PGDATABASE="$connection_database"
-export PGUSER="$connection_user"
-export PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}"
-# Preserve an inherited PGPASSWORD for CI-shaped URLs without an embedded
-# password; a URL password stays only in the private pgpass file.
+parse_url DATABASE_URL primary_connection
+IFS=$'\t' read -r connection_host connection_port connection_database connection_user connection_has_password connection_password <<< "$primary_connection"
 if [[ "${connection_has_password:-false}" != true ]]; then
-  export PGPASSWORD="${PGPASSWORD:-}"
+  connection_password=$inherited_password
 fi
-chmod 0600 "$PGPASSFILE"
 
 # Recreate only an explicitly configured isolated verification database.
-verify_connection="$work/verify-connection.tsv"
-parse_url BACKUP_VERIFY_DATABASE_URL "$verify_connection" "$verify_pgpass"
-IFS=$'\t' read -r verify_host verify_port verify_database verify_user verify_has_password < "$verify_connection"
-export VERIFY_PGHOST="$verify_host" VERIFY_PGPORT="$verify_port" VERIFY_PGUSER="$verify_user" VERIFY_PGDATABASE="$verify_database" VERIFY_PGPASSFILE="$verify_pgpass"
-chmod 0600 "$verify_pgpass"
+parse_url BACKUP_VERIFY_DATABASE_URL verify_connection
+IFS=$'\t' read -r verify_host verify_port verify_database verify_user verify_has_password verify_password <<< "$verify_connection"
+if [[ "${verify_has_password:-false}" != true ]]; then
+  verify_password=$inherited_password
+fi
 if protected_name "$verify_database" || [[ "$verify_database" != kanei_backup_verify_* ]]; then
   failure_reason='restore verification target must be a kanei_backup_verify_ scratch database'
   { echo "$failure_reason" >&2; exit 2; }
 fi
-verify_pgpass_args=(env PGHOST="$verify_host" PGPORT="$verify_port")
-[[ "${verify_has_password:-false}" == true ]] && verify_pgpass_args+=(PGPASSFILE="$verify_pgpass.admin")
-if ! env "${verify_pgpass_args[@]}" \
-  PGUSER="$verify_user" PGDATABASE="${BACKUP_VERIFY_ADMIN_DATABASE:-postgres}" \
+if ! env PGHOST="$verify_host" PGPORT="$verify_port" \
+  PGUSER="$verify_user" PGPASSWORD="$verify_password" PGDATABASE="${BACKUP_VERIFY_ADMIN_DATABASE:-postgres}" \
   PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
   dropdb -w --force --if-exists "$verify_database"; then
   failure_reason='could not reset isolated restore verification database'
   { echo "$failure_reason" >&2; exit 2; }
 fi
-if ! env "${verify_pgpass_args[@]}" \
-  PGUSER="$verify_user" PGDATABASE="${BACKUP_VERIFY_ADMIN_DATABASE:-postgres}" \
+if ! env PGHOST="$verify_host" PGPORT="$verify_port" \
+  PGUSER="$verify_user" PGPASSWORD="$verify_password" PGDATABASE="${BACKUP_VERIFY_ADMIN_DATABASE:-postgres}" \
   PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
   createdb -w --template=template0 --encoding=UTF8 "$verify_database"; then
   failure_reason='could not create isolated restore verification database'
@@ -301,47 +335,96 @@ if ! client_version_output=$("$pg_dump_cmd" --version); then
   { echo "$failure_reason" >&2; exit 2; }
 fi
 client_major=$(printf '%s\n' "$client_version_output" | awk '{split($3, version, "."); print version[1]}')
-server_major=$(psql --tuples-only --no-align -c 'show server_version_num' | awk '{printf "%d\n", int($1/10000)}')
+server_major=$(env PGHOST="$connection_host" PGPORT="$connection_port" PGDATABASE="$connection_database" \
+  PGUSER="$connection_user" PGPASSWORD="$connection_password" \
+  PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
+  psql -w --tuples-only --no-align -c 'show server_version_num' | awk '{printf "%d\n", int($1/10000)}')
 if [[ ! "$client_major" =~ ^[0-9]+$ || ! "$server_major" =~ ^[0-9]+$ || "$client_major" -lt "$server_major" ]]; then
   failure_reason='pg_dump client is older than PostgreSQL server'
   { echo "$failure_reason" >&2; exit 2; }
 fi
-db_gpg="$work/database.dump.gpg"
-docs_gpg="$work/documents.tar.gpg"
-manifest="$work/MANIFEST.json"
-expected_rows_file="$work/expected-table-rows.json"
-if ! node --input-type=module - "$expected_rows_file" <<'JS'
+echo 'backup stage: database snapshot'
+# One REPEATABLE READ transaction exports a snapshot, counts every table inside
+# it, and stays open (stdin held by this script) until pg_dump has used the same
+# snapshot. Counts and dump therefore describe the same instant. EOF on stdin,
+# SIGTERM, or this script dying all end with ROLLBACK and a closed connection.
+snapshot_js=$(cat <<'JS'
 import { writeFile } from 'node:fs/promises';
 import pg from 'pg';
 const client = new pg.Client();
-await client.connect();
+let finished = false;
+const finish = async (code) => {
+  if (finished) return;
+  finished = true;
+  try { await client.query('ROLLBACK'); } catch { /* connection may already be gone */ }
+  try { await client.end(); } catch { /* ignore */ }
+  process.exit(code);
+};
+process.on('SIGTERM', () => finish(143));
+process.on('SIGINT', () => finish(130));
+client.on('error', () => process.exit(1));
 try {
+  await client.connect();
+  await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+  const snapshot = (await client.query('select pg_export_snapshot() as id')).rows[0].id;
   const names = (await client.query("select quote_ident(table_name) as quoted_name, table_name from information_schema.tables where table_schema='public' order by table_name")).rows;
   const rows = {};
   for (const name of names) {
     rows[name.table_name] = Number((await client.query(`select count(*)::bigint as value from ${name.quoted_name}`)).rows[0].value);
   }
-  await writeFile(process.argv[2], JSON.stringify(rows, null, 2) + '\n', { mode: 0o600 });
-} finally {
-  await client.end();
+  await writeFile(process.argv[1], JSON.stringify(rows, null, 2) + '\n', { mode: 0o600 });
+  process.stdout.write(`snapshot ${snapshot}\n`);
+} catch {
+  console.error('source snapshot or row counting failed');
+  await finish(1);
 }
+process.stdin.resume();
+await new Promise(resolve => process.stdin.once('end', resolve));
+await finish(0);
 JS
-then
-  failure_reason='source table row counts could not be recorded'
+)
+db_gpg="$work/database.dump.gpg"
+docs_gpg="$work/documents.tar.gpg"
+manifest="$work/MANIFEST.json"
+expected_rows_file="$work/expected-table-rows.json"
+coproc SNAPSHOT {
+  env PGHOST="$connection_host" PGPORT="$connection_port" PGDATABASE="$connection_database" \
+    PGUSER="$connection_user" PGPASSWORD="$connection_password" \
+    PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
+    node --input-type=module -e "$snapshot_js" "$expected_rows_file"
+}
+snapshot_pid=$SNAPSHOT_PID
+snapshot_in=${SNAPSHOT[1]}
+snapshot_line=
+if ! IFS= read -r -t "${BACKUP_SNAPSHOT_TIMEOUT:-120}" -u "${SNAPSHOT[0]}" snapshot_line \
+  || [[ ! "$snapshot_line" =~ ^snapshot\ [0-9A-Fa-f-]+$ ]]; then
+  failure_reason='source snapshot or row counting failed'
   { echo "$failure_reason" >&2; exit 2; }
 fi
+snapshot_id=${snapshot_line#snapshot }
 echo 'backup stage: database dump and encryption'
-if ! "$pg_dump_cmd" --format=custom "$PGDATABASE" \
+env PGHOST="$connection_host" PGPORT="$connection_port" \
+  PGUSER="$connection_user" PGPASSWORD="$connection_password" \
+  PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
+  "$pg_dump_cmd" -w --format=custom --snapshot="$snapshot_id" "$connection_database" \
   | gpg --batch --yes --trust-model always --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
-    --output "$db_gpg" --encrypt; then
+    --output "$db_gpg" --encrypt &
+dump_pipeline_pid=$!
+if ! wait "$dump_pipeline_pid"; then
+  stop_children
   failure_reason='pg_dump or database encryption failed'
   { echo "$failure_reason" >&2; exit 2; }
 fi
+close_snapshot
 [[ -s "$db_gpg" ]] || { failure_reason='encrypted database segment is empty'; { echo "$failure_reason" >&2; exit 2; }; }
+
 echo 'backup stage: document archive and encryption'
-if ! tar --create --directory="$DOCUMENT_STORAGE_DIR" --numeric-owner . \
+tar --create --directory="$DOCUMENT_STORAGE_DIR" --numeric-owner . \
   | gpg --batch --yes --trust-model always --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
-    --output "$docs_gpg" --encrypt; then
+    --output "$docs_gpg" --encrypt &
+docs_pipeline_pid=$!
+if ! wait "$docs_pipeline_pid"; then
+  stop_children
   failure_reason='document archive or encryption failed'
   { echo "$failure_reason" >&2; exit 2; }
 fi
@@ -384,18 +467,22 @@ if ! RESTORE_DATABASE_URL="$BACKUP_VERIFY_DATABASE_URL" \
   RESTORED_STORAGE_DIR="$restored_docs" RESTORE_SOURCE_STORAGE_DIR="$DOCUMENT_STORAGE_DIR" \
   RESTORE_REPORT="$restore_report" RESTORE_SCHEMA_REPORT="$schema_report" \
   BACKUP_MANIFEST_GPG="$work/manifest.json.gpg" \
-  PGPASSFILE="$verify_pgpass" PGHOST="$verify_host" PGPORT="$verify_port" \
+  PGPASSWORD="$verify_password" PGHOST="$verify_host" PGPORT="$verify_port" \
   PGDATABASE="$verify_database" PGUSER="$verify_user" \
   "$restore_script"; then
   failure_reason='isolated restore verification failed'
   { echo "$failure_reason" >&2; exit 2; }
 fi
 # fail-closed if schema-preflight verification did not produce a passing report
-node --input-type=module - "$schema_report" <<'JS'
+if ! node --input-type=module - "$schema_report" <<'JS'
 import { readFile } from 'node:fs/promises';
 const report = JSON.parse(await readFile(process.argv[2], 'utf8'));
 if (report.ok !== true) process.exit(1);
 JS
+then
+  failure_reason='schema preflight report did not pass'
+  { echo "$failure_reason" >&2; exit 2; }
+fi
 
 # Stage in the secondary first, verify byte hashes, then publish both sides.
 secondary_db="$BACKUP_SECONDARY_ROOT/.kanei-database-${timestamp}.dump.gpg.partial"
@@ -466,7 +553,7 @@ if [[ "${BACKUP_PRUNE_ENABLED:-true}" == true ]]; then
     BACKUP_RETENTION_DAYS="$retention_days" \
     "$script_dir/prune-kanei-backups.sh" --execute --timestamp "$timestamp"; then
     failure_reason='verified retention cleanup failed'
-    { echo "$failure_reason" >&2; exit 2; }
+    { echo "$failure_reason" >&2; exit 3; }
   fi
 fi
 

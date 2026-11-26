@@ -33,7 +33,7 @@ NAS 上で Docker を使う場合でも、バックアップは host 側の syst
 | 日次世代の保持 | 7 世代 |
 | 週次世代の保持 | 4 週分 |
 | 完全に古い暗号物の削除 | 35 日経過後、ただし保持ルール優先 |
-| 空き容量下限 | 両宛先それぞれ 1024 MB |
+| 空き容量下限 | 一次・二次・work `TMPDIR` それぞれ 1024 MB |
 | 異常判定 | 最後の完全成功から 26 時間超 |
 
 頻度・保持数・宛先・通知は環境変数で変える。RPO は代表者の決めごとであるため、26 時間は「毎日 + 2 時間の猶予」にすぎない。
@@ -43,6 +43,7 @@ NAS 上で Docker を使う場合でも、バックアップは host 側の syst
 1. リポジトリを `/opt/kanei-crm` に配置し、`scripts/` と `ops/` を同じツリーに置く。
 2. 操作ユーザーを作り、`DATABASE_URL` に対応する Postgres 接続、文書、一次/二次保存先、鍵 ring への最小権限を与える。
 3. `/etc/kanei/backup.env` を root 0600 で作る。
+3a. `/etc/kanei/backup.env` の `TMPDIR` のフォルダを、操作ユーザーのものとして先に作る（権限 0700）。例: `sudo install -d -m 0700 -o kanei-backup -g kanei-backup /var/lib/kanei/backup-tmp`。フォルダがない・書けないと、`TMPDIR is not a usable directory: <パス>`・終了コード 2 で止まる。パスは 60 文字以内にする（スキーマ preflight の tsx がソケットを作るため。超えると実行の最初に断る）。
 4. `ops/systemd/kanei-backup.service` の `ReadWritePaths` を実設定に合わせて狭める。既定の `/var/lib/kanei` は例である。
 5. unit と timer を `/etc/systemd/system/` に copy する。
    ```
@@ -135,7 +136,7 @@ BACKUP_ROOT=/... BACKUP_SECONDARY_ROOT=/... BACKUP_STATE_DIR=/... \
 5. 本番規模に近づけるには、まず drill DB を migrate してから `scripts/create-synthetic-restore-data.mjs` を使う。`--projects --documents-per-project --bytes` で大きさを決め、文書を一時 source root に作る。その集合を `backup-kanei.sh` で暗号化し、上記訓練を走らせる。
 6. レポートの `rto_seconds` は実行機械の参考値である。本番 NAS の値としては報告しない。本番値を出すには、本番同等の CPU・I/O・データ量・ネットワーク分離で別の承認付き訓練が必要である。
 
-`schema-preflight` は API の実装関数 `checkSchemaPreflight` を経由して確認する。元 manifest の表ごと行数と実際の行数が一致しなければ不合格になる。文書 hash も `DRILL_REPORT` に記録する。
+`schema-preflight` は API の実装関数 `checkSchemaPreflight` を経由して確認する。元 manifest の表ごと行数と実際の行数が一致しなければ不合格になる。文書 hash も `DRILL_REPORT` に記録する。旧形式の manifest に `table_rows` がない場合、新しい drill は不合格になる。運用前に、その集合は取りなおす。
 
 ## 9. 失敗入れこみ訓練
 
@@ -147,8 +148,23 @@ BACKUP_ROOT=/... BACKUP_SECONDARY_ROOT=/... BACKUP_STATE_DIR=/... \
 - 二次保存先の書き込み拒否。
 - `BACKUP_DF_CMD` wrapper による空き不足の模擬。
 - 同時実行で flock により後着が失敗する。
+- 一次だけ / 二次だけの不完全な旧集合は削除しない。prune が警告を出す。
 
 自動テストも同じ結果を検査する。ただし通知先・本番 NAS・本番 DB は使わない。
+
+## 11. 同時実行・スナップショット・停止
+
+- `backup.lock`（`BACKUP_STATE_DIR` 内）を最初に取る。続けて `TMPDIR` 内の `.kanei-backup-tmp.lock` も取る。掃除は `TMPDIR` を単位に作業フォルダを消すため、ロックも同じ単位で持つ（掃除の側を「pid が生きていない・年齢」で絞る案より、実装が単純で、2 つの実行が互いの作業フォルダに触れない保証が強い）。`BACKUP_STATE_DIR` がちがっても `TMPDIR` が同じ後着は、`another backup is using this TMPDIR`・終了コード 2 で断られ、状態・保存先・作業フォルダに何もしない。別の `TMPDIR` を使えば並行できる。
+- ロックを取れなかった後着の説明（以下、同じ `backup.lock` の場合）:ロックを取れなかった後着は、メッセージ `another backup is already running`・終了コード 2 で終わり、他の実行の作業フォルダ・`last-attempt.json`・保存先を何も変えない（作業フォルダも作らない）。SIGKILL 残渣の exact 名の work directory は、ロックを取れた実行だけが消す。
+- 行数の記録と `pg_dump` は同じ時点で行う。1 本の `REPEATABLE READ` トランザクションが `pg_export_snapshot()` を取り、その中で表ごとの行数を数え、`pg_dump --snapshot=<id>` が同じ時点を dump する。dump 中も書き込みは止まらず、数えたあとに入った行で不合格にならない。保持用の接続は成功・失敗・SIGTERM/SIGINT・親の SIGKILL（stdin の EOF）のいずれでも ROLLBACK して閉じ、`idle in transaction` を残さない。
+- パスワードはファイルに書かない。子プロセスの環境変数（`PGPASSWORD`）だけで渡し、argv にも出さない。`restore-verification.sh` と `run-restore-drill.sh` も同じで、`pgpass` 系のファイルは作らない（`PGPASSFILE` を呼び出し側が渡した場合だけ、そのファイルを使う）。
+- `TMPDIR`（作業フォルダの場所）は、一次・二次と同じく `BACKUP_MIN_FREE_MB` で空きを見る。足りなければ、作業フォルダを作る前に `insufficient free space at <TMPDIR>`・終了コード 2 で止まる。`ops/kanei-backup.env.example` に `TMPDIR` を載せた。
+- 終了コード: 2 = 設定・前提・公開前の失敗、3 = バックアップは公開済みで、保持（retention）の削除だけ失敗（公開済みの集合は残る。`last-attempt.json` は `retention_cleanup_failed`）。
+- dump/document の stream pipe は背景 job として `wait` する。SIGTERM/SIGINT は pipe 完了を待たずに trap に入り、このスクリプトの直下の子プロセス（pipeline・スナップショット保持・decrypt）を止める。
+- DB client は `pg_dump`・`pg_restore`・`psql`・`createdb`・`dropdb` のすべてで `-w` と接続 timeout を使い、入力待ちにならない。
+- 一次だけ・二次だけにある古い集合は削除しない。prune が警告を出す。health は `retention_cleanup_failed`・`publication_cleanup_failed` を警告として表示する。
+- `MemoryDenyWriteExecute` は省略している。この機械の Node v20.20.2 で、`PR_SET_MDWE` を子プロセスにだけかけて確かめた結果、`node -e 'console.log(1+1)'` も `import('pg')` も V8 の致命的エラー（rc=133）で落ちた。`node --jitless` は MDWE の下で動くが、`import pg` のあと undici が `WebAssembly is not defined` で終了コード 1 になり（MDWE なしでも同じ）、3e7 回の単純ループは約 10 倍遅い（30 ms → 317 ms）。Node 22 と実 systemd では確かめていない。外すか `--jitless` で残すかは代表者判断である。
+- `kanei-backup-failure.service` の `ExecStart` は placeholder であり、リポジトリ実装ではない。operator が別途用意する。backup unit と health unit の両方が `OnFailure` を持つため、1 回の障害で通知が複数来る可能性がある。
 
 ## 10. CI
 

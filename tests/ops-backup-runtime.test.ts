@@ -11,8 +11,15 @@ import pg from 'pg';
 const execFileAsync = promisify(execFile);
 const repo = process.cwd();
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test(\?|$)/.test(databaseUrl)) {
-  throw new Error('runtime backup tests require the isolated local PostgreSQL test connection');
+const expectedDatabaseName = process.env.BACKUP_TEST_DB_NAME ?? 'kanei_crm_mvp_test';
+// The override exists only so a scratch database can stand in for the shared test database.
+// It can never name the demo/production databases or anything that looks like them.
+if (!/^kanei_crm_[a-z0-9_]+$/.test(expectedDatabaseName) || /prod|demo/.test(expectedDatabaseName)
+  || expectedDatabaseName === 'kanei_crm_mvp') {
+  throw new Error('BACKUP_TEST_DB_NAME must be a kanei_crm_* scratch/test database, never the demo or production database');
+}
+if (!new RegExp(`@127\\.0\\.0\\.1:5434\\/${expectedDatabaseName}(\\?|$)`).test(databaseUrl)) {
+  throw new Error(`runtime backup tests require isolated local database ${expectedDatabaseName}`);
 }
 const runId = `${process.pid}${Date.now()}`;
 const sourceDb = `kanei_backup_runtime_${runId}`;
@@ -46,8 +53,34 @@ const corruptUrl = (() => {
   url.pathname = `/${corruptDb}`;
   return url.toString();
 })();
-const runtimeRoot = path.resolve(repo, '../work');
-const gpgHome = `/tmp/k7opsfix-gpg-${runId}`;
+// Test work areas never depend on the checkout location. RUNTIME_ROOT / RUNTIME_GPG_ROOT
+// choose the parents; without them the OS temp dir (TMPDIR) is used. Every run gets a fresh
+// mkdtemp folder, removed on success and failure.
+const runtimeParent = process.env.RUNTIME_ROOT ? path.resolve(process.env.RUNTIME_ROOT) : tmpdir();
+const gpgParent = process.env.RUNTIME_GPG_ROOT ? path.resolve(process.env.RUNTIME_GPG_ROOT) : tmpdir();
+process.env.KANEI_PREFLIGHT_TMPDIR ??= gpgParent; // every spawned script inherits a short socket directory
+const GPG_HOME_MAX = 80; // gpg-agent socket paths are limited to 107 bytes including the socket name
+let gpgHome = '';
+const gpgHomes: string[] = [];
+async function makeGpgHome(prefix: string) {
+  const parentOk = gpgParent.length + 1 + prefix.length + 6 <= GPG_HOME_MAX;
+  if (!parentOk) {
+    throw new Error(
+      `gpg home would exceed ${GPG_HOME_MAX} characters (gpg-agent socket limit). Set RUNTIME_GPG_ROOT to a short existing directory such as /var/tmp/kg.`
+    );
+  }
+  await mkdir(gpgParent, { recursive: true, mode: 0o700 });
+  const home = await mkdtemp(path.join(gpgParent, prefix));
+  await chmod(home, 0o700);
+  gpgHomes.push(home);
+  return home;
+}
+async function removeGpgHomes() {
+  for (const home of gpgHomes.splice(0)) {
+    await execFileAsync('gpgconf', ['--homedir', home, '--kill', 'gpg-agent'], { timeout: 10_000 }).catch(() => undefined);
+    await rm(home, { recursive: true, force: true });
+  }
+}
 let root = '';
 let primaryKey = '';
 let documents = '';
@@ -82,6 +115,17 @@ async function dropDatabase(name: string) {
     await client.end();
   }
 }
+async function queryScalar(database: string, sql: string) {
+  const url = new URL(databaseUrl);
+  url.pathname = `/${database}`;
+  const client = new pg.Client({ connectionString: url.toString() });
+  await client.connect();
+  try {
+    return String((await client.query(sql)).rows[0].count);
+  } finally {
+    await client.end();
+  }
+}
 async function databaseExists(name: string) {
   const client = new pg.Client({ connectionString: adminUrl });
   await client.connect();
@@ -95,7 +139,8 @@ async function databaseExists(name: string) {
 async function migrateDatabase(url: string) {
   await execFileAsync('npx', ['drizzle-kit', 'migrate'], {
     cwd: repo,
-    env: { ...process.env, DATABASE_URL: url },
+    // tsx (inside drizzle-kit) puts a unix socket under TMPDIR, so give this child a short, validated TMPDIR.
+    env: { ...process.env, DATABASE_URL: url, TMPDIR: gpgParent },
     timeout: 60_000
   });
 }
@@ -117,6 +162,7 @@ async function runBackup(extra: Record<string, string> = {}) {
       BACKUP_DAILY_KEEP: '7',
       BACKUP_WEEKLY_KEEP: '4',
       BACKUP_MIN_FREE_MB: '1',
+      KANEI_PREFLIGHT_TMPDIR: gpgParent, // short directory: tsx's unix socket must fit in 107 bytes
       PATH: process.env.PATH!,
       ...extra
       },
@@ -147,7 +193,9 @@ async function expectNoSuccess() {
 }
 
 beforeAll(async () => {
-  root = await mkdtemp(path.join(runtimeRoot, 'kanei-backup-runtime-'));
+  gpgHome = await makeGpgHome('kg-');
+  await mkdir(runtimeParent, { recursive: true, mode: 0o700 });
+  root = await mkdtemp(path.join(runtimeParent, 'kanei-backup-runtime-'));
   documents = path.join(root, 'documents');
   primary = path.join(root, 'primary');
   secondary = path.join(root, 'secondary');
@@ -155,9 +203,7 @@ beforeAll(async () => {
   alertFile = path.join(root, 'alerts.txt');
   alertCommand = path.join(root, 'alert.sh');
   primaryKey = path.join(root, 'public.asc');
-  await rm(gpgHome, { recursive: true, force: true });
-  for (const directory of [gpgHome, documents, primary, secondary, state]) await mkdir(directory, { mode: 0o700 });
-  await chmod(gpgHome, 0o700);
+  for (const directory of [documents, primary, secondary, state]) await mkdir(directory, { mode: 0o700 });
   await execFileAsync('gpg', [
     '--batch', '--homedir', gpgHome, '--passphrase', '', '--quick-generate-key',
     'Kanei Backup Test <backup@test.invalid>', 'rsa3072', 'sign,cert,encr', '0'
@@ -187,7 +233,7 @@ afterAll(async () => {
   ]);
   await Promise.allSettled([
     root ? rm(root, { recursive: true, force: true }) : Promise.resolve(),
-    rm(gpgHome, { recursive: true, force: true })
+    removeGpgHomes()
   ]);
 }, 60_000);
 
@@ -237,7 +283,7 @@ describe('backup and restore runtime operations', () => {
       await writeFile(path.join(destination, `kanei-documents-${oldTimestamp}.tar.gpg`), Buffer.from('old documents'), { mode: 0o600 });
       await writeFile(path.join(destination, `kanei-manifest-${oldTimestamp}.json.gpg`), Buffer.from('old manifest'), { mode: 0o600 });
     }
-    await expect(runBackup({ BACKUP_PRUNE_MAX_DELETE: '0' })).rejects.toMatchObject({ code: 2 });
+    await expect(runBackup({ BACKUP_PRUNE_MAX_DELETE: '0' })).rejects.toMatchObject({ code: 3 });
     const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
     const publishedArtifacts: { database: string; documents: string; manifest: string } = success.primary;
     for (const artifact of Object.values(publishedArtifacts)) {
@@ -248,6 +294,16 @@ describe('backup and restore runtime operations', () => {
     expect((await lastAttempt()).status).not.toBe('success');
     expect((await lastAttempt()).status).toBe('retention_cleanup_failed');
     expect((await lastAttempt()).backup_succeeded).toBe(true);
+    // N-7: health surfaces the cleanup failure as a warning without changing pass/exit.
+    const health = await execFileAsync(path.join(repo, 'scripts/backup-health-check.sh'), [], {
+      cwd: repo,
+      env: { ...process.env, BACKUP_ROOT: primary, BACKUP_STATE_DIR: state, BACKUP_MAX_AGE_HOURS: '24' },
+      timeout: 30_000
+    });
+    expect(health.stderr).toContain('warning: latest backup cleanup failed (retention_cleanup_failed)');
+    const healthReport = JSON.parse(await readFile(path.join(state, 'last-health.json'), 'utf8'));
+    expect(healthReport.passed).toBe(true);
+    expect(healthReport.warnings.join(' ')).toContain('retention_cleanup_failed');
     expect(await databaseExists(verifyDb)).toBe(false);
     expect((await readdir(path.dirname(root))).filter(name => name === path.basename(root))).toHaveLength(1);
     successTimestamp = success.timestamp;
@@ -607,12 +663,18 @@ describe('backup and restore runtime operations', () => {
     await expectNoSuccess();
   }, 60_000);
 
-  it('rejects simulated free-space exhaustion on either destination', async () => {
+  it('rejects a real free-space shortage (df with its header) on the primary destination', async () => {
     const alertsBefore = await failedAlertCount();
     const lowDisk = path.join(root, 'low-df.sh');
-    await writeFile(lowDisk, '#!/bin/sh\necho "/dev 1024 512 512 1% /"\n', { mode: 0o700 });
-    await expect(runBackup({ BACKUP_DF_CMD: lowDisk })).rejects.toMatchObject({ code: 2 });
+    await writeFile(lowDisk, [
+      '#!/bin/sh',
+      `if [ "$2" = ${JSON.stringify(primary)} ]; then printf "Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev 1024 1000 24 99%% /\\n"; else printf "Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev 1000000 1 900000 1%% /\\n"; fi`
+    ].join('\n'), { mode: 0o700 });
+    const refused = await runBackup({ BACKUP_DF_CMD: lowDisk }).then(() => null, (error: { code?: number; stderr?: string }) => error);
+    expect(refused?.code).toBe(2);
+    expect(refused?.stderr).toContain(`insufficient free space at ${primary}`);
     expect((await lastAttempt()).status).toBe('failed');
+    expect((await lastAttempt()).reason).toContain('insufficient free space');
     expect(await failedAlertCount()).toBe(alertsBefore + 1);
     await expectNoSuccess();
   }, 60_000);
@@ -658,8 +720,7 @@ describe('backup and restore runtime operations', () => {
       },
       timeout: 60_000
     })).rejects.toBeTruthy();
-    const wrongHome = path.join(fixtures, 'wrong-gpg');
-    await mkdir(wrongHome, { mode: 0o700 });
+    const wrongHome = await makeGpgHome('kw-');
     await execFileAsync('gpg', ['--batch', '--homedir', wrongHome, '--passphrase', '', '--quick-generate-key', 'Wrong <wrong@test.invalid>', 'rsa3072', 'sign,cert,encr', '0'], {});
     await expect(execFileAsync(path.join(repo, 'scripts/restore-verification.sh'), [], {
       cwd: repo,
@@ -673,4 +734,365 @@ describe('backup and restore runtime operations', () => {
     })).rejects.toBeTruthy();
     expect(existsSync(path.join(fixtures, 'report.json'))).toBe(false);
   }, 180_000);
+
+  describe('concurrency, snapshot, credentials, and work-area behavior', () => {
+    const dbPassword = decodeURIComponent(new URL(databaseUrl).password);
+    const realPgDump = () => execFileAsync('sh', ['-c', 'command -v pg_dump']).then(value => value.stdout.trim());
+    async function workDirs() {
+      return (await readdir(root)).filter(name => /^kanei-backup-work-/.test(name));
+    }
+    async function scanForPassword(directory: string): Promise<string[]> {
+      const hits: string[] = [];
+      for (const entry of await readdir(directory, { withFileTypes: true })) {
+        const full = path.join(directory, entry.name);
+        if (entry.isDirectory()) { hits.push(...await scanForPassword(full)); continue; }
+        if (!entry.isFile()) continue;
+        if (/pgpass/i.test(entry.name)) hits.push(`${entry.name} (name)`);
+        if (!entry.name.endsWith('.gpg') && (await readFile(full)).includes(dbPassword)) hits.push(entry.name);
+      }
+      return hits;
+    }
+    async function sleepingDump(name: string, seconds: number, beforeDump = '') {
+      const wrapper = path.join(root, name);
+      const real = await realPgDump();
+      await writeFile(wrapper, [
+        '#!/bin/sh',
+        'if [ "$1" = "--version" ]; then exec ' + JSON.stringify(real) + ' --version; fi',
+        beforeDump,
+        // The sleep is a background job so SIGTERM ends the wrapper and its sleep together.
+        `trap 'kill $pause 2>/dev/null; exit 143' TERM`,
+        `sleep ${seconds} & pause=$!`,
+        'wait $pause',
+        'trap - TERM',
+        'exec ' + JSON.stringify(real) + ' "$@"'
+      ].join('\n'), { mode: 0o700 });
+      return wrapper;
+    }
+    async function waitFor(check: () => Promise<boolean>, what: string) {
+      for (let i = 0; i < 150; i += 1) {
+        if (await check()) return;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      throw new Error(`timed out waiting for ${what}`);
+    }
+    function spawnBackup(extra: Record<string, string>) {
+      return spawn(path.join(repo, 'scripts/backup-kanei.sh'), [], {
+        cwd: repo,
+        env: {
+          ...process.env, DATABASE_URL: sourceUrl, TMPDIR: root, BACKUP_ROOT: primary,
+          BACKUP_SECONDARY_ROOT: secondary, BACKUP_STATE_DIR: state, DOCUMENT_STORAGE_DIR: documents,
+          BACKUP_GPG_PUBLIC_KEY: primaryKey, BACKUP_GPG_HOMEDIR: gpgHome, BACKUP_VERIFY_DATABASE_URL: verifyUrl,
+          BACKUP_ALERT_CMD: alertCommand, BACKUP_MIN_FREE_MB: '1', KANEI_PREFLIGHT_TMPDIR: gpgParent, ...extra
+        },
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+    }
+    function exitOf(child: ReturnType<typeof spawn>) {
+      return new Promise<{ code: number | null; signal: NodeJS.Signals | null; stderr: string }>(resolve => {
+        let stderr = '';
+        child.stderr?.on('data', chunk => { stderr += chunk; });
+        child.stdout?.on('data', () => undefined);
+        child.once('exit', (code, signal) => resolve({ code, signal, stderr }));
+      });
+    }
+
+    it('refuses a second run without touching the first run work folder or state', async () => {
+      const slow = await sleepingDump('slow-lock-dump.sh', 6);
+      const first = spawnBackup({ PG_DUMP_CMD: slow });
+      const firstExit = exitOf(first);
+      await waitFor(async () => (await workDirs()).length === 1 && await databaseExists(verifyDb), 'first run work folder');
+      const workName = (await workDirs())[0]!;
+      const stateBefore = existsSync(path.join(state, 'last-attempt.json'))
+        ? await readFile(path.join(state, 'last-attempt.json'), 'utf8') : null;
+      const second = await runBackup({ TMPDIR: root, PG_DUMP_CMD: slow }).then(() => null, (error: { code?: number; stderr?: string }) => error);
+      expect(second?.code).toBe(2);
+      expect(second?.stderr).toContain('another backup is already running');
+      expect(await workDirs()).toEqual([workName]);
+      expect(await readdir(path.join(root, workName))).not.toHaveLength(0);
+      expect(existsSync(path.join(state, 'last-attempt.json')) ? await readFile(path.join(state, 'last-attempt.json'), 'utf8') : null).toBe(stateBefore);
+      expect(await databaseExists(verifyDb)).toBe(true);
+      const result = await firstExit;
+      expect(result.code).toBe(0);
+      const attempt = await lastAttempt();
+      expect(attempt.status).toBe('success');
+      expect(await workDirs()).toHaveLength(0);
+    }, 120_000);
+
+    it('passes when a row is written after counting and before pg_dump, and holds no open transaction afterwards', async () => {
+      const insert = `psql -w -q -d ${JSON.stringify(sourceDb)} -c "insert into audit_events (id, action, entity_type, entity_id) values (gen_random_uuid(), 'race', 'ops', 'snapshot')" >/dev/null`;
+      const racing = await sleepingDump('racing-dump.sh', 0, insert);
+      const before = Number((await queryScalar(sourceDb, 'select count(*) from audit_events')));
+      await runBackup({ PG_DUMP_CMD: racing, TMPDIR: root });
+      const after = Number((await queryScalar(sourceDb, 'select count(*) from audit_events')));
+      expect(after).toBe(before + 1);
+      expect((await lastAttempt()).status).toBe('success');
+      expect(Number(await queryScalar('postgres', `select count(*) from pg_stat_activity where datname = '${sourceDb}' and state like 'idle in transaction%'`))).toBe(0);
+      const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
+      successTimestamp = success.timestamp;
+      successArtifacts = { database: success.primary.database, documents: success.primary.documents, manifest: success.primary.manifest };
+    }, 120_000);
+
+    it('leaves no snapshot session after a failed dump or a SIGTERM', async () => {
+      const dumpFail = path.join(root, 'snapshot-dump-fail.sh');
+      const real = await realPgDump();
+      await writeFile(dumpFail, ['#!/bin/sh', 'if [ "$1" = "--version" ]; then exec ' + JSON.stringify(real) + ' --version; fi', 'exit 9'].join('\n'), { mode: 0o700 });
+      await expect(runBackup({ PG_DUMP_CMD: dumpFail, TMPDIR: root })).rejects.toBeTruthy();
+      expect(Number(await queryScalar('postgres', `select count(*) from pg_stat_activity where datname = '${sourceDb}' and state like 'idle in transaction%'`))).toBe(0);
+      const slow = await sleepingDump('slow-snapshot-dump.sh', 20);
+      const child = spawnBackup({ PG_DUMP_CMD: slow });
+      const done = exitOf(child);
+      await waitFor(async () => Number(await queryScalar('postgres', `select count(*) from pg_stat_activity where datname = '${sourceDb}' and state like 'idle in transaction%'`)) === 1, 'snapshot holder');
+      const killedAt = Date.now();
+      child.kill('SIGTERM');
+      await done;
+      expect(Date.now() - killedAt).toBeLessThan(5000); // not held until the 20 s dump wrapper ends
+      await new Promise(resolve => setTimeout(resolve, 500));
+      expect((await execFileAsync('ps', ['-eo', 'args'])).stdout.includes(slow)).toBe(false); // the dump wrapper was stopped too
+      await waitFor(async () => Number(await queryScalar('postgres', `select count(*) from pg_stat_activity where datname = '${sourceDb}' and state like 'idle in transaction%'`)) === 0, 'snapshot holder to close');
+      await waitFor(async () => !(await databaseExists(verifyDb)), 'verification database cleanup');
+    }, 120_000);
+
+    it('keeps the password out of every file, the process list, and SIGKILL residue', async () => {
+      const slow = await sleepingDump('slow-cred-dump.sh', 5);
+      const child = spawnBackup({ PG_DUMP_CMD: slow });
+      const done = exitOf(child);
+      await waitFor(async () => (await workDirs()).length === 1 && await databaseExists(verifyDb), 'running backup');
+      await new Promise(resolve => setTimeout(resolve, 800));
+      expect(await scanForPassword(root)).toEqual([]);
+      // Only this run's process tree: other workers on the machine may share the dev password in their own argv.
+      const tree = new Set<number>([child.pid!]);
+      const rows = (await execFileAsync('ps', ['-eo', 'pid=,ppid=,args='])).stdout.split('\n').filter(Boolean).map(line => {
+        const match = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line)!;
+        return { pid: Number(match[1]), ppid: Number(match[2]), args: match[3] ?? '' };
+      });
+      for (let changed = true; changed;) {
+        changed = false;
+        for (const row of rows) if (tree.has(row.ppid) && !tree.has(row.pid)) { tree.add(row.pid); changed = true; }
+      }
+      expect(tree.size).toBeGreaterThan(2);
+      expect(rows.filter(row => tree.has(row.pid) && row.args.includes(dbPassword))).toEqual([]);
+      child.kill('SIGKILL');
+      await done;
+      expect((await workDirs()).length).toBe(1);
+      expect(await scanForPassword(root)).toEqual([]);
+      // Orphaned dump children hold the lock until their sleep ends; the next run then sweeps the residue.
+      await new Promise(resolve => setTimeout(resolve, 6000));
+      await runBackup({ TMPDIR: root });
+      expect(await workDirs()).toHaveLength(0);
+      const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
+      successTimestamp = success.timestamp;
+      successArtifacts = { database: success.primary.database, documents: success.primary.documents, manifest: success.primary.manifest };
+    }, 120_000);
+
+    it('stops before creating anything when the work area lacks free space, and checks it when it has enough', async () => {
+      const calls = path.join(root, 'df-calls.txt');
+      const df = path.join(root, 'tmp-aware-df.sh');
+      await writeFile(df, [
+        '#!/bin/sh',
+        `echo "$2" >> ${JSON.stringify(calls)}`,
+        `if [ "$2" = ${JSON.stringify(root)} ] && [ -f ${JSON.stringify(path.join(root, 'tmp-low'))} ]; then printf "Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev 1024 1000 24 99%% /\\n"; else printf "Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev 1000000 1 900000 1%% /\\n"; fi`
+      ].join('\n'), { mode: 0o700 });
+      await writeFile(path.join(root, 'tmp-low'), '');
+      const alertsBefore = await failedAlertCount();
+      const refused = await runBackup({ TMPDIR: root, BACKUP_DF_CMD: df }).then(() => null, (error: { code?: number; stderr?: string }) => error);
+      expect(refused?.code).toBe(2);
+      expect(refused?.stderr).toContain(`insufficient free space at ${root}`);
+      expect(await workDirs()).toHaveLength(0);
+      expect((await lastAttempt()).status).toBe('failed');
+      expect(await failedAlertCount()).toBe(alertsBefore + 1);
+      await rm(path.join(root, 'tmp-low'));
+      await rm(calls, { force: true });
+      await runBackup({ TMPDIR: root, BACKUP_DF_CMD: df });
+      expect((await readFile(calls, 'utf8')).split('\n')).toContain(root);
+      const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
+      successTimestamp = success.timestamp;
+      successArtifacts = { database: success.primary.database, documents: success.primary.documents, manifest: success.primary.manifest };
+    }, 120_000);
+
+    it('warns about an old set that exists on only one destination and keeps it', async () => {
+      const lonely = '20250101000000';
+      const lonelyFiles = [`kanei-database-${lonely}.dump.gpg`, `kanei-documents-${lonely}.tar.gpg`, `kanei-manifest-${lonely}.json.gpg`];
+      for (const name of lonelyFiles) await writeFile(path.join(primary, name), 'old', { mode: 0o600 });
+      const result = await execFileAsync(path.join(repo, 'scripts/prune-kanei-backups.sh'), ['--timestamp', successTimestamp], {
+        cwd: repo,
+        env: { ...process.env, BACKUP_ROOT: primary, BACKUP_SECONDARY_ROOT: secondary, BACKUP_STATE_DIR: state, BACKUP_DAILY_KEEP: '1', BACKUP_WEEKLY_KEEP: '1' },
+        timeout: 30_000
+      });
+      expect(result.stderr).toContain(`old backup set ${lonely} exists only on primary`);
+      for (const name of lonelyFiles) { expect(existsSync(path.join(primary, name))).toBe(true); await rm(path.join(primary, name)); }
+    }, 60_000);
+
+    const withDatabase = (database: string) => {
+      const url = new URL(databaseUrl);
+      url.pathname = `/${database}`;
+      return url;
+    };
+    const dfWrapper = async (name: string, lowPath: string) => {
+      const wrapper = path.join(root, name);
+      await writeFile(wrapper, [
+        '#!/bin/sh',
+        `if [ "$2" = ${JSON.stringify(lowPath)} ]; then printf "Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev 1024 1000 24 99%% /\\n"; else printf "Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev 1000000 1 900000 1%% /\\n"; fi`
+      ].join('\n'), { mode: 0o700 });
+      return wrapper;
+    };
+    async function recordSuccess() {
+      const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
+      successTimestamp = success.timestamp;
+      successArtifacts = { database: success.primary.database, documents: success.primary.documents, manifest: success.primary.manifest };
+    }
+
+    it('accepts the CI form where neither URL carries a password and PGPASSWORD supplies it', async () => {
+      const mainUrl = withDatabase(sourceDb);
+      mainUrl.password = '';
+      const checkUrl = withDatabase(verifyDb);
+      checkUrl.password = '';
+      await runBackup({
+        TMPDIR: root, DATABASE_URL: mainUrl.toString(), BACKUP_VERIFY_DATABASE_URL: checkUrl.toString(), PGPASSWORD: dbPassword
+      });
+      expect((await lastAttempt()).status).toBe('success');
+      expect(await databaseExists(verifyDb)).toBe(false);
+      await recordSuccess();
+    }, 120_000);
+
+    it('lets two runs with different state folders share a TMPDIR only by refusing the second one', async () => {
+      const stateB = path.join(root, 'state-b');
+      const verifyB = `${verifyDb}_b`;
+      await mkdir(stateB, { mode: 0o700, recursive: true });
+      const slow = await sleepingDump('slow-shared-tmp-dump.sh', 6);
+      const first = spawnBackup({ PG_DUMP_CMD: slow });
+      const firstExit = exitOf(first);
+      await waitFor(async () => (await workDirs()).length === 1 && await databaseExists(verifyDb), 'first run work folder');
+      const workName = (await workDirs())[0]!;
+      const second = await runBackup({
+        TMPDIR: root, BACKUP_STATE_DIR: stateB, BACKUP_VERIFY_DATABASE_URL: withDatabase(verifyB).toString()
+      }).then(() => null, (error: { code?: number; stderr?: string }) => error);
+      expect(second?.code).toBe(2);
+      expect(second?.stderr).toContain('another backup is using this TMPDIR');
+      expect(await workDirs()).toEqual([workName]);
+      expect(await databaseExists(verifyB)).toBe(false);
+      const result = await firstExit;
+      expect(result.code).toBe(0);
+      expect((await lastAttempt()).status).toBe('success');
+      await recordSuccess();
+    }, 120_000);
+
+    it('never writes the password to any file while the restore stage runs', async () => {
+      const hits = new Set<string>();
+      let watching = true;
+      const watcher = (async () => {
+        while (watching) {
+          for (const hit of await scanForPassword(root).catch(() => [])) hits.add(hit);
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      })();
+      const slowRestore = path.join(root, 'slow-restore-cmd.sh');
+      const real = (await execFileAsync('sh', ['-c', 'command -v pg_restore'])).stdout.trim();
+      // Holding pg_restore open for a moment keeps the restore stage (its own work folder) observable.
+      await writeFile(slowRestore, ['#!/bin/sh', 'sleep 1', `exec ${JSON.stringify(real)} "$@"`].join('\n'), { mode: 0o700 });
+      try {
+        await runBackup({ TMPDIR: root, PG_RESTORE_CMD: slowRestore });
+      } finally {
+        watching = false;
+        await watcher;
+      }
+      expect([...hits]).toEqual([]);
+      await recordSuccess();
+    }, 120_000);
+
+    it('counts from the same snapshot even when a row commits while the count waits on a lock', async () => {
+      const url = withDatabase(sourceDb);
+      const locker = new pg.Client({ connectionString: url.toString() });
+      await locker.connect();
+      let child: ReturnType<typeof spawnBackup> | undefined;
+      try {
+        const real = await realPgDump();
+        const plain = path.join(root, 'plain-dump.sh');
+        await writeFile(plain, ['#!/bin/sh', `exec ${JSON.stringify(real)} "$@"`].join('\n'), { mode: 0o700 });
+        await locker.query('BEGIN');
+        await locker.query('LOCK TABLE audit_events IN ACCESS EXCLUSIVE MODE');
+        child = spawnBackup({ PG_DUMP_CMD: plain });
+        const done = exitOf(child);
+        await waitFor(async () => Number(await queryScalar('postgres', `select count(*) from pg_stat_activity where datname = '${sourceDb}' and wait_event_type = 'Lock'`)) >= 1, 'count waiting on the lock');
+        await locker.query("insert into audit_events (id, action, entity_type, entity_id) values (gen_random_uuid(), 'race', 'ops', 'lock-wait')");
+        await locker.query('COMMIT');
+        expect((await done).code).toBe(0);
+      } finally {
+        await locker.query('ROLLBACK').catch(() => undefined);
+        await locker.end();
+        if (child && child.exitCode === null) child.kill('SIGKILL');
+      }
+      expect((await lastAttempt()).status).toBe('success');
+      await recordSuccess();
+    }, 120_000);
+
+    for (const kind of ['database', 'documents', 'manifest'] as const) {
+      it(`refuses a secondary ${kind} copy that differs by one byte`, async () => {
+        const shim = path.join(root, `shim-install-${kind}`);
+        await mkdir(shim, { recursive: true });
+        const realInstall = (await execFileAsync('sh', ['-c', 'command -v install'])).stdout.trim();
+        await writeFile(path.join(shim, 'install'), [
+          '#!/bin/sh',
+          `${JSON.stringify(realInstall)} "$@" || exit $?`,
+          'for last; do :; done',
+          `case "$last" in ${JSON.stringify(secondary)}/*kanei-${kind}-*) printf x >> "$last";; esac`
+        ].join('\n'), { mode: 0o700 });
+        const before = (await readdir(primary)).filter(name => name.endsWith('.gpg')).sort();
+        const error = await runBackup({ TMPDIR: root, PATH: `${shim}:${process.env.PATH}` }).then(() => null, (value: { stderr?: string }) => value);
+        expect(error?.stderr).toContain('secondary backup copy hash mismatch');
+        expect((await readdir(primary)).filter(name => name.endsWith('.gpg')).sort()).toEqual(before);
+        await expectNoSuccess();
+      }, 120_000);
+    }
+
+    for (const place of ['primary', 'secondary', 'tmp'] as const) {
+      it(`stops on a real free-space shortage at the ${place} location before creating anything`, async () => {
+        const low = { primary, secondary, tmp: root }[place];
+        const df = await dfWrapper(`df-low-${place}.sh`, low);
+        const refused = await runBackup({ TMPDIR: root, BACKUP_DF_CMD: df }).then(() => null, (error: { code?: number; stderr?: string }) => error);
+        expect(refused?.code).toBe(2);
+        expect(refused?.stderr).toContain(`insufficient free space at ${low}`);
+        expect(await workDirs()).toHaveLength(0);
+        expect((await lastAttempt()).status).toBe('failed');
+        await expectNoSuccess();
+      }, 60_000);
+    }
+
+    it('names the missing TMPDIR folder instead of only saying the backup failed', async () => {
+      const missing = path.join(root, 'no-such-work-area');
+      const refused = await runBackup({ TMPDIR: missing }).then(() => null, (error: { code?: number; stderr?: string }) => error);
+      expect(refused?.code).toBe(2);
+      expect(refused?.stderr).toContain(`TMPDIR is not a usable directory: ${missing}`);
+      expect((await lastAttempt()).reason).toContain('TMPDIR is not a usable directory');
+      expect(await databaseExists(verifyDb)).toBe(false);
+    }, 60_000);
+
+    it('rejects a too-long preflight directory before any database work', async () => {
+      const longName = path.join(root, 'x'.repeat(70));
+      await mkdir(longName, { recursive: true });
+      const started = Date.now();
+      const refused = await runBackup({ TMPDIR: root, KANEI_PREFLIGHT_TMPDIR: longName }).then(() => null, (error: { code?: number; stderr?: string; stdout?: string }) => error);
+      expect(refused?.code).toBe(2);
+      expect(refused?.stderr).toContain('too long for the schema preflight tool');
+      expect(refused?.stdout ?? '').not.toContain('backup stage');
+      expect(await workDirs()).toHaveLength(0);
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(await databaseExists(verifyDb)).toBe(false);
+    }, 60_000);
+
+    it('stops when the schema preflight report does not pass', async () => {
+      const wrapper = path.join(root, 'failing-preflight-restore.sh');
+      await writeFile(wrapper, [
+        '#!/bin/sh',
+        `${JSON.stringify(path.join(repo, 'scripts/restore-verification.sh'))} "$@" || exit $?`,
+        'printf \'{"ok":false}\' > "$RESTORE_SCHEMA_REPORT"'
+      ].join('\n'), { mode: 0o700 });
+      const before = (await readdir(primary)).filter(name => name.endsWith('.gpg')).sort();
+      const error = await runBackup({ TMPDIR: root, BACKUP_RESTORE_SCRIPT: wrapper }).then(() => null, (value: { stderr?: string }) => value);
+      expect(error).not.toBeNull();
+      expect(error?.stderr).toContain('schema preflight report did not pass');
+      expect((await lastAttempt()).status).toBe('failed');
+      expect((await readdir(primary)).filter(name => name.endsWith('.gpg')).sort()).toEqual(before);
+      await expectNoSuccess();
+    }, 120_000);
+  });
 });

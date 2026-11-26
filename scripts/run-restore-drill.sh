@@ -23,56 +23,39 @@ work=$(mktemp -d "$work_root/kanei-restore-drill-XXXXXX")
 chmod 0700 "$work"
 restored_storage="$work/restored-documents"
 mkdir -p "$restored_storage"
-connection="$work/connection.tsv"
-pgpass="$work/pgpass"
+target_password=
 target_database_created=false
 target_database=
 cleanup_status=0
 
 parse_target_url() {
-  if ! node --input-type=module - "$pgpass" "$connection" <<'NODE'
-import { writeFile } from 'node:fs/promises';
+  local parsed
+  if ! parsed=$(node --input-type=module <<'NODE'
 let url;
 try { url = new URL(process.env.RESTORE_DATABASE_URL); } catch { url = null; }
 if (!url || !url.hostname || !url.pathname.slice(1)) {
   console.error('RESTORE_DATABASE_URL is invalid; connection details were not printed');
   process.exit(2);
 }
-const escape = value => value.replaceAll('\\', '\\\\').replaceAll(':', '\\:');
-const pgpassLine = [
-  escape(url.hostname), url.port || '5432',
-  escape(decodeURIComponent(url.pathname.slice(1))),
-  escape(decodeURIComponent(url.username || '')),
-  escape(decodeURIComponent(url.password || ''))
-].join(':') + '\n';
-const connectionLine = [
+process.stdout.write([
   url.hostname, url.port || '5432', decodeURIComponent(url.pathname.slice(1)),
-  decodeURIComponent(url.username || ''), Boolean(url.password)
-].join('\t') + '\n';
-await writeFile(process.argv[2], pgpassLine, { mode: 0o600 });
-await writeFile(process.argv[3], connectionLine, { mode: 0o600 });
-if (url.password) {
-  const adminPgpassLine = [
-    escape(url.hostname), url.port || '5432', '*',
-    escape(decodeURIComponent(url.username || '')),
-    escape(decodeURIComponent(url.password || ''))
-  ].join(':') + '\n';
-  await writeFile(`${process.argv[2]}.admin`, adminPgpassLine, { mode: 0o600 });
-}
+  decodeURIComponent(url.username || ''), Boolean(url.password), decodeURIComponent(url.password || '')
+].join('\t') + '\n');
 NODE
-  then
+  ); then
     echo 'RESTORE_DATABASE_URL is invalid' >&2
     exit 2
   fi
+  IFS=$'\t' read -r target_host target_port target_database target_user target_has_password target_password <<< "$parsed"
 }
 
 cleanup() {
   cleanup_status=$?
   set +e
   if [[ "$target_database_created" == true && -n "$target_database" ]]; then
-    admin_pgpass_args=(env PGHOST="$target_host" PGPORT="$target_port")
-    [[ "${target_has_password:-false}" == true ]] && admin_pgpass_args+=(PGPASSFILE="$pgpass.admin")
-    env "${admin_pgpass_args[@]}" PGUSER="$target_user" \
+    admin_env_args=(env PGHOST="$target_host" PGPORT="$target_port")
+    [[ "${target_has_password:-false}" == true ]] && admin_env_args+=(PGPASSWORD="$target_password")
+    env "${admin_env_args[@]}" PGUSER="$target_user" \
       PGDATABASE="${RESTORE_DB_ADMIN_DATABASE:-postgres}" PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
       dropdb -w --force --if-exists "$target_database" >/dev/null 2>&1 \
       || echo 'restore drill database cleanup failed; inspect PostgreSQL' >&2
@@ -85,7 +68,8 @@ trap 'cleanup_status=143; kill "$(jobs -p)" 2>/dev/null || true; exit 143' TERM
 trap 'cleanup_status=130; kill "$(jobs -p)" 2>/dev/null || true; exit 130' INT
 
 parse_target_url
-IFS=$'\t' read -r target_host target_port target_database target_user target_has_password < "$connection"
+# The password lives only in this process environment and its children; no file is written.
+[[ "${target_has_password:-false}" == true ]] && export PGPASSWORD="$target_password"
 case "$target_database" in
   kanei_restore_drill_*) ;;
   *) echo 'restore drill target must use kanei_restore_drill_' >&2; exit 2 ;;
@@ -95,14 +79,14 @@ esac
 }
 mkdir -p "$(dirname "$DRILL_REPORT")"
 chmod 0700 "$(dirname "$DRILL_REPORT")"
-admin_pgpass_args=(env PGHOST="$target_host" PGPORT="$target_port")
-[[ "${target_has_password:-false}" == true ]] && admin_pgpass_args+=(PGPASSFILE="$pgpass.admin")
-if ! env "${admin_pgpass_args[@]}" PGUSER="$target_user" \
+admin_env_args=(env PGHOST="$target_host" PGPORT="$target_port")
+[[ "${target_has_password:-false}" == true ]] && admin_env_args+=(PGPASSWORD="$target_password")
+if ! env "${admin_env_args[@]}" PGUSER="$target_user" \
   PGDATABASE="${RESTORE_DB_ADMIN_DATABASE:-postgres}" PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
   dropdb -w --force --if-exists "$target_database"; then
   echo 'could not reset restore drill database' >&2; exit 2;
 fi
-if ! env "${admin_pgpass_args[@]}" PGUSER="$target_user" \
+if ! env "${admin_env_args[@]}" PGUSER="$target_user" \
   PGDATABASE="${RESTORE_DB_ADMIN_DATABASE:-postgres}" PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
   createdb -w --template=template0 --encoding=UTF8 "$target_database"; then
   echo 'could not create restore drill database' >&2; exit 2;
@@ -118,7 +102,7 @@ if ! RESTORE_DATABASE_URL="$RESTORE_DATABASE_URL" \
   RESTORED_STORAGE_DIR="$restored_storage" \
   RESTORE_SOURCE_STORAGE_DIR="$RESTORE_SOURCE_STORAGE_DIR" \
   RESTORE_REPORT="$DRILL_REPORT" \
-  PGPASSFILE="$pgpass" PGHOST="$target_host" PGPORT="$target_port" \
+  PGHOST="$target_host" PGPORT="$target_port" \
   PGDATABASE="$target_database" PGUSER="$target_user" \
   "$script_dir/restore-verification.sh"; then
   echo 'restore drill failed; report remains for diagnosis' >&2
