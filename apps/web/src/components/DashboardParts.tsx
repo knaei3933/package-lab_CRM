@@ -8,7 +8,7 @@ import { isRouteCode, orderPath, scopeHref } from '../lib/project-route';
  */
 
 /** The flow strip: open orders per step of the film order flow, and the one next action. */
-export function DashboardFlow({ view, projectCode, orderLinks = true }: { view: DashboardView; projectCode?: string | null | undefined; orderLinks?: boolean }) {
+export function DashboardFlow({ view, projectCode, orderLinks = true, forceNoLinks = false }: { view: DashboardView; projectCode?: string | null | undefined; orderLinks?: boolean; forceNoLinks?: boolean | undefined }) {
   const outside = [
     view.exceptionCount > 0 ? `止まっている ${view.exceptionCount}件` : null,
     view.completedCount > 0 ? `完了 ${view.completedCount}件` : null,
@@ -42,7 +42,7 @@ export function DashboardFlow({ view, projectCode, orderLinks = true }: { view: 
           {view.nextAction.text}
           {view.nextAction.owner ? <span className="dash-next-owner">（担当: {view.nextAction.owner}）</span> : null}
         </p>
-        {view.nextAction.href && view.nextAction.linkLabel && (orderLinks || !isOrderScreenHref(scopeHref(projectCode, view.nextAction.href))) ? (
+        {view.nextAction.href && view.nextAction.linkLabel && orderLinks ? (
           <Link href={scopeHref(projectCode, view.nextAction.href)} className="dash-next-link">{view.nextAction.linkLabel}</Link>
         ) : null}
       </div>
@@ -81,7 +81,8 @@ export function DashboardItemList({
   label,
   empty,
   projectCode,
-  orderLinks = true
+  orderLinks = true,
+  forceNoLinks = false
 }: {
   items: readonly DashboardItem[];
   label: string;
@@ -89,6 +90,8 @@ export function DashboardItemList({
   projectCode?: string | null | undefined;
   /** p6/rc (a): false for a role refused the order screen — an item that would open it is read without a link. */
   orderLinks?: boolean;
+  /** Archived project: even a list screen can carry write forms, so all action entries go static. */
+  forceNoLinks?: boolean | undefined;
 }) {
   if (items.length === 0) return <p className="dash-empty">{empty}</p>;
   return (
@@ -107,7 +110,7 @@ export function DashboardItemList({
         );
         return (
           <li key={item.key}>
-            {orderLinks || !isOrderScreenHref(href) ? (
+            {!forceNoLinks && (orderLinks || !isOrderScreenHref(href)) ? (
               <Link href={href} className="dash-item">
                 {body}
                 <span className="dash-item-go">{projectCode && isRouteCode(item.orderCode) ? ORDER_LINK_LABEL : item.linkLabel}</span>
@@ -122,7 +125,7 @@ export function DashboardItemList({
   );
 }
 
-export function DashboardActivity({ view, projectCode, orderLinks = true }: { view: DashboardView; projectCode?: string | null | undefined; orderLinks?: boolean }) {
+export function DashboardActivity({ view, projectCode, orderLinks = true, forceNoLinks = false }: { view: DashboardView; projectCode?: string | null | undefined; orderLinks?: boolean; forceNoLinks?: boolean | undefined }) {
   return (
     <>
       {view.activity.length > 0 ? (
@@ -131,7 +134,7 @@ export function DashboardActivity({ view, projectCode, orderLinks = true }: { vi
             <li key={row.key}>
               <span className="dash-activity-at">{row.at}</span>
               <span className="dash-activity-text">
-                {row.href && (orderLinks || !isOrderScreenHref(row.href)) ? <Link href={scopeHref(projectCode, row.href)}>{row.text}</Link> : row.text}
+                {row.href && !forceNoLinks && (orderLinks || !isOrderScreenHref(row.href)) ? <Link href={scopeHref(projectCode, row.href)}>{row.text}</Link> : row.text}
                 <span className="dash-activity-actor">{row.actor}</span>
               </span>
             </li>

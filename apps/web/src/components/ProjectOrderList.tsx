@@ -15,8 +15,8 @@ import { orderScreenRefused } from '../lib/order-lookup';
  * p6/rc (a): a role refused the order screen (viewer — H10 is the code and the stage only) reads the
  * same row without the link and without 「開く」, so it is never sent to the permission page.
  */
-export function ProjectOrderList({ workspace, projectCode, loadFailed, role }: { workspace: Workspace; projectCode: string; loadFailed: boolean; role: string | null | undefined }) {
-  const linked = !orderScreenRefused(role);
+export function ProjectOrderList({ workspace, projectCode, loadFailed, role, allowLinks = true }: { workspace: Workspace; projectCode: string; loadFailed: boolean; role: string | null | undefined; allowLinks?: boolean | undefined }) {
+  const linked = allowLinks && !orderScreenRefused(role);
   const stateLabel = labelLookup(workspace.labels, 'filmSupplyOrderStates');
   if (workspace.filmOrders.length === 0) {
     return <p className="p1-muted">{loadFailed ? '発注を読み込めませんでした。画面上部の案内を確認してください。' : 'フィルム発注はまだありません。'}</p>;

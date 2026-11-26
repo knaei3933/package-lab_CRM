@@ -35,7 +35,7 @@ export default async function ProjectLayout({
   const display = await displayLanguage(user);
   return (
     <RenderedContextProvider
-      value={{ projectId: route.project.id, showKorean: display.showKorean, lang: display.lang }}
+      value={{ projectId: route.project.id, projectArchived: route.project.status === 'ARCHIVED', showKorean: display.showKorean, lang: display.lang }}
     >
       {children}
     </RenderedContextProvider>

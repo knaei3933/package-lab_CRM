@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import { ApprovalsScreen } from '../../../../screens/ApprovalsScreen';
+import { ProjectOverviewScreen } from '../../../../screens/ProjectOverviewScreen';
 import { resolveRouteProject } from '../../../../lib/project-route-server';
 import { RouteGate } from '../../../../components/RouteGate';
 
@@ -11,5 +12,6 @@ export const metadata: Metadata = { title: '承認' };
 export default async function Page({ params }: { params: Promise<{ project: string }> }) {
   const route = await resolveRouteProject((await params).project);
   if (route.kind !== 'open') return <RouteGate route={route} />;
+  if (route.project.status === 'ARCHIVED') return <ProjectOverviewScreen projectId={route.project.id} projectCode={route.project.code} projectStatus={route.project.status} />;
   return <ApprovalsScreen projectId={route.project.id} projectCode={route.project.code} />;
 }

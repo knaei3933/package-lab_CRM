@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import { OrderDetailScreen } from '../../../../../screens/OrderDetailScreen';
+import { ProjectOverviewScreen } from '../../../../../screens/ProjectOverviewScreen';
 import { resolveRouteProject } from '../../../../../lib/project-route-server';
 import { decodeRouteCode } from '../../../../../lib/project-route';
 import { RouteGate } from '../../../../../components/RouteGate';
@@ -22,6 +23,7 @@ export default async function Page({
   const { project, order } = await params;
   const route = await resolveRouteProject(project);
   if (route.kind !== 'open') return <RouteGate route={route} />;
+  if (route.project.status === 'ARCHIVED') return <ProjectOverviewScreen projectId={route.project.id} projectCode={route.project.code} projectStatus={route.project.status} />;
   const orderCode = decodeRouteCode(order);
   const query = await searchParams;
   return (

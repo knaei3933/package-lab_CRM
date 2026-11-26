@@ -1048,8 +1048,8 @@ export const ERROR_DICTIONARY: Readonly<Record<string, ErrorDictionaryEntry>> = 
     ko: '안건을 찾을 수 없습니다. 화면 위 「案件」에서 다시 선택하세요.'
   },
   PROJECT_UPDATE_INVALID: {
-    ja: '案件名を入力してください。',
-    ko: '안건 이름을 입력하세요.'
+    ja: '案件名か、使用停止・再開の指定が正しくありません。入力し直してください。',
+    ko: '안건 이름이나 사용 정지·재개 지정이 올바르지 않습니다. 다시 입력하세요.'
   },
   RECEIPT_ASSUMPTION_ACKNOWLEDGMENT_REQUIRED: {
     ja: '証跡なしで受領を確認する操作です。「証跡がないことを了解した」にチェックしてから記録してください。',
@@ -1099,6 +1099,10 @@ export const ERROR_DICTIONARY: Readonly<Record<string, ErrorDictionaryEntry>> = 
   ROLE_FORBIDDEN: {
     ja: 'この操作の権限がありません。',
     ko: '이 작업을 할 권한이 없습니다.'
+  },
+  PROJECT_ARCHIVED: {
+    ja: '使用停止中の案件には書きこめません。代表者が使用を再開してから操作してください。',
+    ko: '사용 정지 중인 안건에는 기록할 수 없습니다. 대표자가 사용을 다시 시작한 후 작업하세요.'
   },
   ROUTE_IMMUTABLE: {
     ja: '案件の取引ルートは変更できません。変更せずに、ほかの項目だけを更新してください。',

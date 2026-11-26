@@ -55,7 +55,7 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
   FILLING_ORDER_LINE_NOT_FOUND: '充填発注の明細が見つかりません',
 
   // ---- project
-  PROJECT_UPDATE_INVALID: '案件名を入力してください',
+  PROJECT_UPDATE_INVALID: '案件名か、使用停止・再開の指定が正しくありません。入力し直してください',
   PROJECT_FIELDS_REQUIRED: '案件コード・案件名・取引先（顧客・セブン化学・メーカー）を入力してください',
   PROJECT_CODE_INVALID: '案件コードは、英数字・日本語と、半角の句点・下線・ハイフンだけの64文字以内で入力してください（空白や斜線は使えません）',
   PROJECT_NAME_INVALID: '案件名は前後の空白を除いて200文字以内で入力してください',
@@ -64,6 +64,7 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
   PROJECT_ACCOUNTS_REQUIRED: '顧客・セブン化学・メーカーの3社を別々に選んでください',
   UNSUPPORTED_ROUTE: 'この案件の種類はまだ作成できません（作成できるのはF1案件だけです）',
   ROUTE_IMMUTABLE: '案件の種類はあとから変更できません',
+  PROJECT_ARCHIVED: '使用停止中の案件には書きこめません。代表者が使用を再開してから操作してください',
 
   // ---- R01: payment terms
   PAYMENT_TERMS_REQUIRED: '支払条件を選んでください（前払い・納品後払い・未定）',

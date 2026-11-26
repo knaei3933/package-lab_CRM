@@ -72,7 +72,8 @@ vi.mock('../apps/web/src/lib/api.js', () => ({
 vi.mock('next/cache', () => ({ revalidatePath: () => undefined, refresh: () => undefined }));
 vi.mock('next/headers', () => ({ cookies: async () => ({ get: () => undefined, set: () => undefined }) }));
 
-const { default: DashboardPage } = await import('../apps/web/src/app/dashboard/page.js');
+const { default: DashboardPageBase } = await import('../apps/web/src/app/dashboard/page.js');
+const DashboardPageForTest = () => DashboardPageBase({});
 // P1 R20: the dashboard of an open project is its overview at /p/{code}.
 const ProjectPage = projectScreen((await import('../apps/web/src/screens/ProjectOverviewScreen.js')).ProjectOverviewScreen);
 const { default: GuidePage } = await import('../apps/web/src/app/guide/page.js');
@@ -346,7 +347,7 @@ describe('dashboard by role on the real API', () => {
     // ui/fix-project-select: one project — no choice to make, the route opens it
     // (the cards for several projects: web-fix-project-select-parity).
     signIn('staff', false);
-    const target = await render(DashboardPage).then(() => null, (error: { digest?: string }) => error.digest ?? String(error));
+    const target = await render(DashboardPageForTest).then(() => null, (error: { digest?: string }) => error.digest ?? String(error));
     expect(target).toContain(';/p/TEST-ND-PROJECT;');
   });
 

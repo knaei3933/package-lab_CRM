@@ -34,7 +34,7 @@ export default async function Page({ params, searchParams }: { params: Promise<{
   return (
     <>
       {created ? <ProjectCreatedNotice code={route.project.code} /> : null}
-      <ProjectOverviewScreen projectId={route.project.id} projectCode={route.project.code} />
+      <ProjectOverviewScreen projectId={route.project.id} projectCode={route.project.code} projectStatus={route.project.status} />
     </>
   );
 }

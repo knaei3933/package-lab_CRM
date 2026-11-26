@@ -1,6 +1,9 @@
 import type { ProjectSummary } from '../lib/project-data';
 import type { ProjectSelection } from '../lib/project-selection';
 import { projectPath } from '../lib/project-route';
+import { Bilingual } from './Bilingual';
+import { ActionForm } from './ActionForm';
+import { updateProjectActivationAction } from '../app/project-actions';
 import { AssignmentRequest } from './AssignmentRequest';
 import type { AssignmentRequester } from './AssignmentRequest';
 
@@ -45,18 +48,26 @@ export const LIST_FAILED_NEXT = '少し待ってから、この画面を再読�
 export function ProjectChooser({
   selection,
   role,
-  requester
+  requester,
+  showArchivedToggle = false,
+  showArchived = false,
+  archivedError = null
 }: {
   selection: Exclude<ProjectSelection, { kind: 'open' }>;
   role: string;
   /** P4 N1: who is asking — an assignable role with no project gets 「代表者に割り当てを依頼」. */
   requester?: AssignmentRequester | undefined;
+  /** p7/projedit: the toggle is display-only permission; the API refuses widening for non-admin. */
+  showArchivedToggle?: boolean | undefined;
+  showArchived?: boolean | undefined;
+  archivedError?: string | null | undefined;
 }) {
   if (selection.kind === 'choose') {
     return (
       <section className="project-chooser" aria-labelledby="project-chooser-title">
         <h2 id="project-chooser-title" className="project-chooser-title">{CHOOSE_TITLE}</h2>
         <p className="project-chooser-lead">{chooseLead(selection.projects.length)}</p>
+        {showArchived && archivedError ? <p className="p1-banner p1-banner--error" role="alert">{archivedError}</p> : null}
         <ul className="project-choice-list">
           {selection.projects.map((project: ProjectSummary) => (
             <li key={project.id}>
@@ -64,11 +75,24 @@ export function ProjectChooser({
               <a className="project-choice" href={projectPath(project.code)}>
                 <span className="project-choice-name">{project.name}</span>
                 <span className="project-choice-code" translate="no">{project.code}</span>
+                {project.status === 'ARCHIVED' ? <span className="p2-maker-tag p2-maker-tag--off">使用停止</span> : null}
                 <span className="project-choice-cta" aria-hidden="true">{OPEN_PROJECT_LABEL}</span>
               </a>
+              {showArchived && project.status === 'ARCHIVED' && role === 'admin' ? (
+                <ActionForm action={updateProjectActivationAction} submitLabel="使用を再開する" submitLabelKo="사용 재개" submitContext={project.name} quiet draft={false}>
+                  <input type="hidden" readOnly name="projectId" value={project.id} />
+                  <input type="hidden" readOnly name="code" value={project.code} />
+                  <input type="hidden" readOnly name="activation" value="restart" />
+                </ActionForm>
+              ) : null}
             </li>
           ))}
         </ul>
+        {showArchivedToggle ? (
+          <p><a className="dash-next-link p7-open-create" href={showArchived ? '/dashboard' : '/dashboard?archived=1'}>
+            <Bilingual ja={showArchived ? '停止中を隠す' : '停止中も見る'} ko={showArchived ? '정지 항목 숨기기' : '정지 항목도 보기'} />
+          </a></p>
+        ) : null}
         {role === 'admin' ? <p><a className="dash-next-link p7-open-create" href="/projects/new">新しい案件を登録する</a></p> : null}
       </section>
     );

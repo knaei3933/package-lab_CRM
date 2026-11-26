@@ -5,9 +5,11 @@ import { Heading } from '@astryxdesign/core/Heading';
 import { Text } from '@astryxdesign/core/Text';
 import { VStack } from '@astryxdesign/core/VStack';
 import { AstryxIsland } from '../components/AstryxIsland';
+import { ProjectArchivedBanner, ProjectLifecyclePanel, canSeeProjectLifecycle } from '../components/ProjectLifecycle';
 import { ProjectAssignmentsPanel } from '../components/ProjectAssignmentsPanel';
 import { ProjectUnavailable } from '../components/ProjectUnavailable';
 import { RepresentativeQueuePanel } from '../components/RepresentativeQueue';
+import { ProjectProgress } from '../components/ProjectProgress';
 import { DashboardFlow, DashboardItemList, DashboardActivity } from '../components/DashboardParts';
 import { ProjectOrderList } from '../components/ProjectOrderList';
 import { loadSessionUser } from '../lib/api';
@@ -46,7 +48,7 @@ async function assignmentsFor(projectId: string) {
  * order's own screen (R21), then what is waiting, what is stuck and the latest
  * records. Every item opens the order (or the list) inside this project.
  */
-export async function ProjectOverviewScreen({ projectId, projectCode }: ProjectScreenProps) {
+export async function ProjectOverviewScreen({ projectId, projectCode, projectStatus }: ProjectScreenProps & { projectStatus?: string | undefined }) {
   const user = await loadSessionUser();
   if (!user) return null;
   const role = normalizeRole(user.role);
@@ -60,32 +62,46 @@ export async function ProjectOverviewScreen({ projectId, projectCode }: ProjectS
   if (workspace.projectRefused) return <ProjectUnavailable title="案件" reason={workspace.error} returnTo="/dashboard" />;
 
   // p6/rc (a): the viewer reads codes and stages (H10) but is refused the order screen — no link points there.
-  const orderLinks = !orderScreenRefused(user.role);
   const view = buildDashboard({ role: user.role, workspace, boards, activity: data.activity, now: new Date(), projectCode });
   const projectName = workspace.project ? `${workspace.project.code}（${workspace.project.name}）` : null;
+  const archived = projectStatus === 'ARCHIVED';
+  const orderLinks = !orderScreenRefused(user.role) && !archived;
+  const lifecycleVisible = canSeeProjectLifecycle(user.role);
 
   return (
     <AstryxIsland>
       <VStack as="section" gap={5}>
         <VStack gap={2}>
           <Heading level={1}>{projectName ?? projectCode}</Heading>
+          {archived ? <ProjectArchivedBanner /> : null}
           {workspace.error ? <Banner status="error" title={workspace.error} /> : null}
         </VStack>
+
+        {lifecycleVisible && projectStatus ? (
+          <ProjectLifecyclePanel
+            projectId={projectId}
+            code={projectCode}
+            name={workspace.project?.name ?? projectCode}
+            status={projectStatus}
+            orderCount={workspace.filmOrders.length
+              + workspace.sevenPurchaseOrders.filter((po) => !workspace.filmOrders.some((order) => order.sevenPurchaseOrderId === po.id)).length}
+          />
+        ) : null}
 
         <section aria-labelledby="project-orders-title" className="p1-panel p1-orders">
           <div className="p1-orders-head">
             <h2 id="project-orders-title" className="p1-section-title">フィルム発注</h2>
-            {canRoleOperate(user.role, 'film_order:create') ? (
+            {!archived && canRoleOperate(user.role, 'film_order:create') ? (
               <Link className="p1-button p1-button--primary" href={newOrderPath(projectCode)}>新しいフィルム発注</Link>
             ) : null}
           </div>
           {role !== 'viewer' || isAuditorRole(user.role) ? (
             <p className="p1-order-links"><Link className="p4w3-target" href={projectPath(projectCode, 'evidence')}>証跡の一覧</Link></p>
           ) : null}
-          <ProjectOrderList workspace={workspace} projectCode={projectCode} loadFailed={Boolean(workspace.error)} role={user.role} />
+          <ProjectOrderList workspace={workspace} projectCode={projectCode} loadFailed={Boolean(workspace.error)} role={user.role} allowLinks={!archived} />
         </section>
 
-        <DashboardFlow view={view} projectCode={projectCode} orderLinks={orderLinks} />
+        <ProjectProgress workspace={workspace} role={user.role} currentPath={null} projectCode={projectCode} allowLinks={!archived} archived={archived} />
 
         <div className="dash-columns">
           <Card>
@@ -93,7 +109,7 @@ export async function ProjectOverviewScreen({ projectId, projectCode }: ProjectS
               <Heading level={2}>{TODO_TITLE}</Heading>
               <Text as="p" type="supporting">{TODO_SCOPE[role]}</Text>
               {role === 'viewer' ? null : (
-                <DashboardItemList orderLinks={orderLinks}
+                <DashboardItemList orderLinks={orderLinks} forceNoLinks={archived}
                   projectCode={projectCode}
                   items={view.todo}
                   label={TODO_TITLE}
@@ -110,7 +126,7 @@ export async function ProjectOverviewScreen({ projectId, projectCode }: ProjectS
             <VStack gap={3}>
               <Heading level={2}>止まっている発注</Heading>
               <Text as="p" type="supporting">保留・変更確認・取消確認中のもの、明細やセブン化学発注書の紐付けがないもの、支払条件が「未定」のものや送信確認で進めないもの。</Text>
-              <DashboardItemList orderLinks={orderLinks}
+              <DashboardItemList orderLinks={orderLinks} forceNoLinks={archived}
                 projectCode={projectCode}
                 items={view.blocked}
                 label="止まっている発注"
@@ -127,7 +143,7 @@ export async function ProjectOverviewScreen({ projectId, projectCode }: ProjectS
             {view.stalledNote ? (
               <p className="dash-empty">{view.stalledNote}</p>
             ) : (
-              <DashboardItemList orderLinks={orderLinks} projectCode={projectCode} items={view.stalled} label={STALLED_TITLE} empty={`${STALE_AFTER_DAYS}日以上更新が止まっている発注はありません。`} />
+              <DashboardItemList orderLinks={orderLinks} forceNoLinks={archived} projectCode={projectCode} items={view.stalled} label={STALLED_TITLE} empty={`${STALE_AFTER_DAYS}日以上更新が止まっている発注はありません。`} />
             )}
           </VStack>
         </Card>
@@ -135,13 +151,13 @@ export async function ProjectOverviewScreen({ projectId, projectCode }: ProjectS
         <Card>
           <VStack gap={3}>
             <Heading level={2}>{OTHERS_TITLE[role]}</Heading>
-            <DashboardItemList orderLinks={orderLinks} projectCode={projectCode} items={view.others} label={OTHERS_TITLE[role]} empty="ほかの人の作業待ちはありません。" />
+            <DashboardItemList orderLinks={orderLinks} forceNoLinks={archived} projectCode={projectCode} items={view.others} label={OTHERS_TITLE[role]} empty="ほかの人の作業待ちはありません。" />
           </VStack>
         </Card>
 
-        {assignments ? <ProjectAssignmentsPanel view={assignments.view} directory={assignments.directory} notice={assignments.notice} /> : null}
+        {!archived && assignments ? <ProjectAssignmentsPanel view={assignments.view} directory={assignments.directory} notice={assignments.notice} /> : null}
 
-        {queue ? (
+        {!archived && queue ? (
           <Card>
             <VStack gap={3}>
               <Heading level={2}>代表者の対応待ち（ほかの案件）</Heading>
@@ -153,7 +169,7 @@ export async function ProjectOverviewScreen({ projectId, projectCode }: ProjectS
         <Card>
           <VStack gap={3}>
             <Heading level={2}>最近の記録</Heading>
-            <DashboardActivity view={view} projectCode={projectCode} orderLinks={orderLinks} />
+            <DashboardActivity view={view} projectCode={projectCode} orderLinks={orderLinks} forceNoLinks={archived} />
           </VStack>
         </Card>
       </VStack>

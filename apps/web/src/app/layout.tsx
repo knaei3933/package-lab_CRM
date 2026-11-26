@@ -18,6 +18,7 @@ import { loadSelectableProjects } from '../lib/project-data';
 import type { ProjectSummary } from '../lib/project-data';
 import { GUIDE_PATH, HOME_PATH, navGroupsForRole, navRole, navRoleNote } from '../lib/navigation';
 import { parseProjectPath } from '../lib/project-route';
+import { resolveRouteProject } from '../lib/project-route-server';
 import { displayLanguage } from '../lib/locale-server';
 import { selectProjectAction } from './actions';
 // Astryx trial: the layer order first, then the stylesheets (layer-order.css).
@@ -69,6 +70,11 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
   const display = await displayLanguage(user);
   const scoped = parseProjectPath(path);
   const projectId = scoped ? selectableProjects.find((project) => project.code === scoped.projectCode)?.id ?? null : null;
+  const routeProject = scoped && user
+    ? await resolveRouteProject(scoped.projectCode)
+    : null;
+  const routeProjectSummary = routeProject?.kind === 'open' ? routeProject.project : null;
+  const projectArchived = routeProjectSummary?.status === 'ARCHIVED';
   const projectChoices = selectableProjects.map((project) => ({
     value: project.id,
     label: `${project.code}（${project.name}）`
@@ -121,7 +127,18 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
           <div className={user ? 'app-body app-body--signed-in' : 'app-body'}>
             {user ? <SideNav groups={navGroupsForRole(user.role)} roleNote={navRoleNote(user.role)} korean={display.showKorean} role={navRole(user.role)} /> : null}
             <main id="main" tabIndex={-1} className="app-main">
-              {user ? <ScreenGuideLine role={user.role} /> : null}
+              {user ? (
+                <RenderedContextProvider
+                  value={{
+                    projectId: routeProjectSummary?.id ?? '',
+                    projectArchived,
+                    showKorean: display.showKorean,
+                    lang: display.lang
+                  }}
+                >
+                  <ScreenGuideLine role={user.role} />
+                </RenderedContextProvider>
+              ) : null}
               {gate === 'screen' ? (
                 <RenderedContextProvider
                   // P1 R20: outside /p/{code}/… no project is rendered ('' — a write is refused);

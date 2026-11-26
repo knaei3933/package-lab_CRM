@@ -125,6 +125,9 @@ const P2_ADMIN_ONLY_OPERATIONS: readonly Operation[] = [
   'partner_contact:manage',
   // P7: customer master (create, address, telephone) is company information — the representative's.
   'partner_account:manage',
+  // 2026-11-25 owner decision: a project's name and lifecycle are also the
+  // representative's master-data decisions, not delegated project work.
+  'project:update',
   // P7 users: account lifecycle changes decide who can sign in and what a
   // signed-in person may do, so they stay with the representative.
   'user_account:manage'

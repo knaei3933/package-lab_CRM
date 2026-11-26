@@ -1,5 +1,6 @@
 import { cookies } from 'next/headers';
-import { loadSession, PROJECT_COOKIE } from './api';
+import { cache } from 'react';
+import { callApi, loadSession, PROJECT_COOKIE } from './api';
 import type { SessionState } from './api';
 import { loadSelectableProjectList } from './project-data';
 import type { ProjectSummary } from './project-data';
@@ -18,18 +19,33 @@ export type RouteProject =
   | { kind: 'list-failed'; error: string }
   | { kind: 'no-session'; session: Exclude<SessionState, { kind: 'user' }> };
 
-export async function resolveRouteProject(segment: string): Promise<RouteProject> {
+export const resolveRouteProject = cache(async (segment: string): Promise<RouteProject> => {
   // P0 R04 (B4): without a usable session the layout shows its notice; no list read.
   const session = await loadSession();
   if (session.kind !== 'user') return { kind: 'no-session', session };
   const code = decodeRouteCode(segment);
-  const list = await loadSelectableProjectList();
+  // A formerly open project must remain readable at its old address. Admin asks
+  // the list to include stopped rows; other roles keep their default list, and
+  // the API's per-project permission still decides the read.
+  const list = await loadSelectableProjectList(session.user.role === 'admin');
   if (list.error) return { kind: 'list-failed', error: list.error };
-  const project = code ? list.projects.find((candidate) => candidate.code === code) : undefined;
+  let project = code ? list.projects.find((candidate) => candidate.code === code) : undefined;
+  if (code && !project) {
+    // A stopped project is absent from the default chooser list, but a formerly
+    // open address can still resolve through the same project:read permission.
+    const direct = await callApi<{ id?: unknown; code?: unknown; name?: unknown; status?: unknown }>(
+      `/api/projects/by-code/${encodeURIComponent(code)}`
+    );
+    const row = direct.data;
+    if (direct.ok && row && typeof row.id === 'string' && typeof row.code === 'string'
+      && typeof row.name === 'string' && typeof row.status === 'string') {
+      project = { id: row.id, code: row.code, name: row.name, status: row.status };
+    }
+  }
   return project
     ? { kind: 'open', project, projects: list.projects }
     : { kind: 'not-found', code, projects: list.projects };
-}
+});
 
 /** Pure: which project an old address (/orders …) opens, from the remembered values and the list. */
 export function pickLegacyProject(

@@ -174,9 +174,18 @@ describe('M0 foundation contracts', () => {
     });
     expect(f2Response.status).toBe(422);
 
-    const patchResponse = await app.request(`/api/projects/${seededProjectId}`, {
+    const staffPatch = await app.request(`/api/projects/${seededProjectId}`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json', ...cookieHeader(staffToken) },
+      body: JSON.stringify({ route: 'F2', name: '許可されていない変更' })
+    });
+    expect(staffPatch.status).toBe(403);
+
+    // 2026-11-25: the route itself is representative-only, so only admin reaches
+    // the immutable-field validation (422) after the role gate.
+    const patchResponse = await app.request(`/api/projects/${seededProjectId}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', ...cookieHeader(adminToken) },
       body: JSON.stringify({ route: 'F2', name: '許可されていない変更' })
     });
     expect(patchResponse.status).toBe(422);

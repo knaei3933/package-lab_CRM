@@ -275,7 +275,7 @@ async function everyGetUrl() {
   const papers = await q('select m.id from maker_purchase_orders m join film_supply_orders o on o.id = m.film_supply_order_id where o.project_id = $1');
   const sevens = await q('select id from seven_purchase_orders where project_id = $1');
   const versions = await q('select v.id from document_versions v join documents d on d.id = v.document_id where d.project_id = $1');
-  const urls = ['/api/me', '/api/projects', `/api/projects/${P}`, `/api/projects/${P}/assignments`, `/api/projects/${P}/audit-history`,
+  const urls = ['/api/me', '/api/projects', '/api/projects/by-code/P6-A', `/api/projects/${P}`, `/api/projects/${P}/assignments`, `/api/projects/${P}/audit-history`,
     `/api/projects/${P}/audit-history?limit=500&order=desc`, `/api/projects/${P}/evidence-metadata`, `/api/projects/${P}/film-supply-orders`,
     `/api/projects/${P}/film-supply-orders?attention=true`, `/api/projects/${P}/maker-recipient-addresses`, '/api/representative-queue',
     '/api/assignable-users', '/api/maker-accounts', '/api/partner-accounts', '/api/partner-accounts/history', '/api/status-labels', '/api/health'];
@@ -363,7 +363,7 @@ describe('H-1: GET …/delivery-status answers the closure note to the represent
 /** The route templates everyGetUrl covers (kept beside it so the route-list test pins both). */
 async function everyGetUrlTemplates() {
   return [
-    '/api/health', '/api/me', '/api/projects', '/api/projects/:projectId', '/api/projects/:projectId/assignments', '/api/projects/:projectId/audit-history',
+    '/api/health', '/api/me', '/api/projects', '/api/projects/by-code/:projectCode', '/api/projects/:projectId', '/api/projects/:projectId/assignments', '/api/projects/:projectId/audit-history',
     '/api/projects/:projectId/evidence-metadata', '/api/projects/:projectId/film-supply-orders', '/api/projects/:projectId/maker-recipient-addresses',
     '/api/representative-queue', '/api/assignable-users', '/api/maker-accounts', '/api/partner-accounts', '/api/partner-accounts/history', '/api/status-labels',
     '/api/film-supply-orders/:orderId/approval-gate', '/api/film-supply-orders/:orderId/delivery-status', '/api/film-supply-orders/:orderId/maker-purchase-orders',
