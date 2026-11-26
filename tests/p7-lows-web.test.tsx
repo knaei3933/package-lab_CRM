@@ -56,6 +56,11 @@ describe('p7 remaining low fixes (web)', () => {
       expect(screenGuideFor(href, 'auditor')?.doHere).toContain('監査のため記録・変更はできません');
     }
     expect(screenGuideFor('/deliveries', 'viewer')?.doHere).toContain('発注の画面は閲覧権限では開けません');
+    // Earlier review N-1: the auditor's /deliveries guide used to fall back to the operator wording.
+    const auditorDeliveries = screenGuideFor('/deliveries', 'auditor');
+    expect(auditorDeliveries?.doHere).toContain('発注の画面は開けますが');
+    expect(auditorDeliveries?.doHere).toContain('監査のため記録・変更はできません');
+    expect(auditorDeliveries?.doHereKo).toContain('감사를 위해 기록·변경은 할 수 없습니다');
 
     for (const role of ['admin', 'staff'] as const) {
       expect(screenGuideFor('/orders', role)).toEqual(SCREEN_GUIDES['/orders']);
