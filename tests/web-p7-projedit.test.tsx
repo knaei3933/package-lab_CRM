@@ -206,16 +206,16 @@ describe('open /new route', () => {
   it('renders NewOrderScreen once for both DRAFT and ACTIVE projects', async () => {
     signIn('admin');
     const { default: NewOrderPage } = await import('../apps/web/src/app/p/[project]/new/page.js');
-    await db.update(projects).set({ status: 'DRAFT' }).where(eq(projects.id, ids.project));
+    await db.update(projects).set({ status: 'DRAFT', code: 'PE-WEB-DRAFT' }).where(eq(projects.id, ids.project));
     newOrderScreenCalls.count = 0;
-    await NewOrderPage({ params: Promise.resolve({ project: 'PE-WEB' }) });
+    await html(await NewOrderPage({ params: Promise.resolve({ project: 'PE-WEB-DRAFT' }) }));
     expect(newOrderScreenCalls.count).toBe(1);
 
-    await db.update(projects).set({ status: 'ACTIVE' }).where(eq(projects.id, ids.project));
+    await db.update(projects).set({ status: 'ACTIVE', code: 'PE-WEB-ACTIVE' }).where(eq(projects.id, ids.project));
     newOrderScreenCalls.count = 0;
-    await NewOrderPage({ params: Promise.resolve({ project: 'PE-WEB' }) });
+    await html(await NewOrderPage({ params: Promise.resolve({ project: 'PE-WEB-ACTIVE' }) }));
     expect(newOrderScreenCalls.count).toBe(1);
-    await db.update(projects).set({ status: 'DRAFT' }).where(eq(projects.id, ids.project));
+    await db.update(projects).set({ status: 'DRAFT', code: 'PE-WEB' }).where(eq(projects.id, ids.project));
   });
 });
 
