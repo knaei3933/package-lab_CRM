@@ -1,5 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type SpawnSyncOptions } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { closeSync, openSync, writeSync } from 'node:fs';
 import tty from 'node:tty';
@@ -243,8 +243,10 @@ function configureTtyEcho(enabled: boolean): void {
     }
   }
   const flag = enabled ? 'echo' : '-echo';
-  // detached: stty leaves our process group, so a repeated group signal cannot kill it mid-restore.
-  if (echoDescriptor !== null) spawnSync('stty', [flag], { stdio: [echoDescriptor, 'ignore', 'ignore'], detached: true });
+  // detached: stty leaves our process group, so a repeated group signal (npm forwards the one
+  // it received) cannot kill it mid-restore. Node honours it for spawnSync; its typings omit it.
+  const restoreOptions: SpawnSyncOptions & { detached: boolean } = { stdio: [echoDescriptor ?? 'ignore', 'ignore', 'ignore'], detached: true };
+  if (echoDescriptor !== null) spawnSync('stty', [flag], restoreOptions);
   else spawnSync('stty', ['-F', '/dev/tty', flag], { stdio: 'ignore' });
   if (enabled && echoDescriptor !== null) {
     try {
