@@ -505,6 +505,25 @@ describe('archived project write guard', () => {
     }
   });
 
+  it('a held lock that rolls back lets the production app write continue', async () => {
+    await pool.query("update projects set status = 'DRAFT' where id = $1", [ids.project]);
+    await pool.query('delete from seven_purchase_orders where project_id = $1', [ids.project]);
+    const holder = await holdProjectLock();
+    const promise = post('admin', `/api/projects/${ids.project}/seven-purchase-orders`, { poNumber: `APP-ROLLBACK-${tag()}` });
+    try {
+      await waitForAdvisoryWaiter(holder);
+      await holder.release('rollback');
+      const answer = await promise;
+      expect(answer.status).toBe(201);
+      const stored = await pool.query('select count(*)::int as n from seven_purchase_orders where project_id = $1', [ids.project]);
+      expect(stored.rows[0].n).toBe(1);
+    } finally {
+      await holder.release('rollback');
+      await pool.query('delete from seven_purchase_orders where project_id = $1', [ids.project]);
+      await pool.query("update projects set status = 'DRAFT' where id = $1", [ids.project]);
+    }
+  });
+
   it('film-delivery target resolution reaches PROJECT_ARCHIVED before its confirmation handler', async () => {
     const orderId = uuidv7();
     const lineId = uuidv7();
