@@ -154,9 +154,9 @@ set -a; . "$HEALTH_ENV"; set +a
 "$REPO_DIR/scripts/nas-cutover-health.sh"
 ```
 
-必須: `CUTOVER_API_HEALTH_URL`、`CUTOVER_WEB_HEALTH_URL`。任意: `CUTOVER_PUBLIC_HEALTH_URL`、timeout、report。APIは HTTP200 + `status=ok` + `db=ok`、Web/publicは200 + `status=ok`。redirectは不合格。
+必須: `CUTOVER_API_HEALTH_URL`、`CUTOVER_WEB_HEALTH_URL`。任意: `CUTOVER_PUBLIC_HEALTH_URL`、timeout、report。APIは HTTP200 + `status=ok` + `db=ok`、Web/publicは200 + `status=ok`。redirectは不合格。API `/api/health` は、DBが落ちている・2秒以内に答えないときは HTTP 503 + `status=error` + `db=down` を返す（ログイン不要。答えは固定の項目だけで、接続文字列・エラー文は含まない）。DBが戻っても、最大5秒は前の答えが残る。
 
-失敗: traffic切替禁止。既知のcompose API healthcheckは `status:"ok"`のみ見るため、このscriptの `db=ok` が別に必要である。
+失敗: traffic切替禁止。compose の API healthcheck（`docker-compose.prod.yml`）は、イメージ内の node で同じ `/api/health` を引き、200 + `status=ok` + `db=ok` のときだけ healthy とする。Web の healthcheck は Web の `/api/health`（Web 自身の生存だけ）。このscriptはその外側からの確認で、`compose ps` の healthy と両方を満たすこと。api が healthy にならない間は web・caddy は起動待ちになる（`depends_on: service_healthy`、`start_period` 30秒）。
 
 ## 10. traffic切替
 
@@ -239,7 +239,7 @@ set -a; . "$ROLLBACK_ENV"; set +a
 - 入口方式と `HTTP_BIND` IP-only仕様: compose変更の要否を含めオーナー決定。
 - 書きこみ停止方法と backup新しさ基準。
 - rollback/promotion手順と、新書き込み廃棄判断の時間枠。
-- API healthとcompose healthの乖離: `p7/health` の確定を待つ。
+- API healthとcompose healthの乖離: `p7/health` で解消（API は DB down で 503、compose の API healthcheck は `db=ok` も必須）。caddy の healthcheck と入口方式は未決のまま。
 - 監視間隔・継続期間・当番。
 - 本番DB名とcompose `POSTGRES_DB=kanei_crm_mvp` 固定、volume初期化方針。
 - `p7/ops` 89543e5との統合後結合試験（このbranchには実物新版がない）。

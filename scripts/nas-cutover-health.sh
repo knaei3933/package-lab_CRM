@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Check API, internal Web, and optional public health endpoints. The database
 # field is mandatory for the API answer; an HTTP 200 alone is not success.
+# The API answers 503 (status=error, db=down) when its database is unreachable;
+# the compose api healthcheck applies the same rule (200 + status ok + db ok).
 set -euo pipefail
 umask 077
 
