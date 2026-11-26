@@ -1,7 +1,7 @@
 import Link from 'next/link';
 import type { ReactNode } from 'react';
-import { newOrderPath, orderPath, scopeHref } from '../lib/project-route';
-import { READ_ONLY_LISTS } from '../lib/navigation';
+import { newOrderPath, orderPath, projectPath, scopeHref } from '../lib/project-route';
+import { READ_ONLY_LISTS, openableHrefsForRole } from '../lib/navigation';
 import { STEP_COUNT, stepForStatus } from '../lib/order-flow';
 import { Banner } from '@astryxdesign/core/Banner';
 import { Card } from '@astryxdesign/core/Card';
@@ -39,6 +39,7 @@ import { holdSummaryText, paymentTermsText } from '../lib/decision-facts';
 import { HIDDEN_BY_ROLE_LABEL, HIDDEN_BY_ROLE_SHORT } from '../lib/redaction';
 import { formatTimestamp, unitChoices, VERIFICATION_STATUS_LABELS } from '../lib/vocabulary';
 import { formatQuantityWithUnit } from '../lib/number-format';
+import { Bilingual } from '../components/Bilingual';
 
 
 /** UI batch A: per-screen tab title (layout template adds 「｜KANEI CRM」). */
@@ -54,12 +55,12 @@ async function representativeQueueFor(openProjectId: string | null) {
   return loadRepresentativeQueue(list.projects.filter((project) => project.id !== openProjectId), { server: true });
 }
 
-export async function OrdersScreen({ projectId, projectCode }: ProjectScreenProps) {
+export async function OrdersScreen({ projectId, projectCode, filmOrderCursor }: ProjectScreenProps) {
   // UI batch E (F-23, review M3): the other projects' waiting decisions (this project's are in
   // 「次にやること」 below), read alongside the workspace, admin only.
   const [user, workspace, representativeQueue] = await Promise.all([
     loadSessionUser(),
-    loadWorkspace(projectId),
+    loadWorkspace(projectId, { filmOrderCursor }),
     loadSessionUser().then((who) => (who?.role === 'admin' ? representativeQueueFor(projectId) : null))
   ]);
   // UI batch E (F-12): a remembered project the API no longer opens — no forms, only the way out.
@@ -99,7 +100,8 @@ export async function OrdersScreen({ projectId, projectCode }: ProjectScreenProp
         {workspace.error ? <Banner status="error" title={workspace.error} /> : null}
         {/* P4 §0: the other read-only lists (not in the menu any more). */}
         <nav className="p4w2-lists" aria-label="ほかの一覧（閲覧）">
-          {READ_ONLY_LISTS.map((list) => <Link key={list.href} href={scopeHref(projectCode, list.href)}>{list.label}</Link>)}
+          {READ_ONLY_LISTS.filter((list) => openableHrefsForRole(role).includes(list.href))
+            .map((list) => <Link key={list.href} href={scopeHref(projectCode, list.href)}>{list.label}</Link>)}
         </nav>
         {representativeQueue && (representativeQueue.tasks.length > 0 || representativeQueue.listError) ? (
           <details className="progress-completed sx-9c9cee2">
@@ -125,9 +127,10 @@ export async function OrdersScreen({ projectId, projectCode }: ProjectScreenProp
         <Text as="p" type="supporting">
           この一覧は閲覧用です。記録・状態の変更・保留や取消は、行の「発注の画面」で行います。
         </Text>
-        {workspace.filmOrders.length === 0 ? (
+        {workspace.filmOrderPage.length === 0 ? (
           loadFailed ? <EmptyNote title={LOAD_FAILED_NOTE} next={null} /> : <EmptyNote title="フィルム発注はまだありません" next={canCreateFilmOrder ? '下の「新しいフィルム発注を登録する」で登録します。' : null} />
         ) : (
+          <>
           <DataTable caption="フィルム発注の一覧" captionHidden cards>
             <thead>
               <tr>
@@ -142,7 +145,7 @@ export async function OrdersScreen({ projectId, projectCode }: ProjectScreenProp
               </tr>
             </thead>
             <tbody>
-              {workspace.filmOrders.map((order) => {
+              {workspace.filmOrderPage.map((order) => {
                 const status = knownStatus(order);
                 return (
                   // UI nav-dashboard: the dashboard links to this row (#order-<id>).
@@ -192,6 +195,19 @@ export async function OrdersScreen({ projectId, projectCode }: ProjectScreenProp
               })}
             </tbody>
           </DataTable>
+          <nav className="p7-list-pagination" aria-label="発注一覧のページ送り">
+            {filmOrderCursor ? (
+              <Link href={projectPath(projectCode, 'orders')}>
+                <Bilingual ja="最初の50件へ" ko="처음 50건으로" />
+              </Link>
+            ) : null}
+            {workspace.filmOrderPagination.hasMore && workspace.filmOrderPagination.nextCursor ? (
+              <Link href={`${projectPath(projectCode, 'orders')}?cursor=${encodeURIComponent(workspace.filmOrderPagination.nextCursor)}`}>
+                <Bilingual ja="続きの発注を読み込む" ko="다음 발주 불러오기" />
+              </Link>
+            ) : null}
+          </nav>
+          </>
         )}
         </VStack>
       </Card>

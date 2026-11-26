@@ -6,4 +6,6 @@
 export interface ProjectScreenProps {
   projectId: string;
   projectCode: string;
+  /** P7 R06: opaque keyset cursor for the film-order list's next page. */
+  filmOrderCursor?: string | null;
 }

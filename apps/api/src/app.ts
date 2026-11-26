@@ -3,7 +3,7 @@ import { deleteCookie, setCookie } from 'hono/cookie';
 import { randomBytes } from 'node:crypto';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
 import { expectedProjectMiddleware } from './project-context.js';
 import { orderFactsViewForRole, parseCalendarDate, registerP2Routes } from './p2-routes.js';
@@ -213,6 +213,76 @@ export interface AppOptions {
 
 interface AuthContext {
   Variables: { user: NonNullable<Awaited<ReturnType<typeof getSessionUser>>> };
+}
+
+/** Opaque keyset cursor for the project's film-order table read. */
+interface FilmOrderCursor {
+  projectId: string;
+  /** Exact database timestamp text; Date would lose database microseconds. */
+  createdAt: string;
+  id: string;
+}
+
+/** Accept the timestamp shapes PostgreSQL emits and common ISO-8601 input. */
+const FILM_ORDER_CURSOR_TIMESTAMP = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.(\d{1,6}))?(Z|[+-]\d{2}(?::?\d{2})?)$/;
+
+/**
+ * `new Date` is deliberately permissive about non-existent calendar dates and
+ * displacements that PostgreSQL later rejects. Validate the exact text without
+ * constructing a Date so cursor parsing stays 422 instead of reaching SQL.
+ */
+function isPostgreSqlTimestamptzText(value: string): boolean {
+  const match = value.match(FILM_ORDER_CURSOR_TIMESTAMP);
+  if (!match) return false;
+  const year = Number(value.slice(0, 4));
+  const month = Number(value.slice(5, 7));
+  const day = Number(value.slice(8, 10));
+  const hour = Number(value.slice(11, 13));
+  const minute = Number(value.slice(14, 16));
+  const second = Number(value.slice(17, 19));
+  const fractionText = match[1] ?? '0';
+  const fraction = Number(fractionText.padEnd(6, '0'));
+  if (year < 1 || month < 1 || month > 12 || day < 1) return false;
+  const isLeapYear = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const daysInMonth = [31, isLeapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]!;
+  if (day > daysInMonth) return false;
+  if (minute > 59 || second > 59) return false;
+  if (hour > 24) return false;
+  if (hour === 24 && !(minute === 0 && second === 0 && fraction === 0)) return false;
+
+  const zone = match[2]!;
+  if (zone === 'Z') return true;
+  const offsetMatch = zone.match(/^([+-])(\d{2})(?::?(\d{2}))?$/);
+  if (!offsetMatch) return false;
+  const offsetHours = Number(offsetMatch[2]);
+  const offsetMinutes = Number(offsetMatch[3] ?? '0');
+  if (offsetMinutes > 59) return false;
+  return offsetHours < 15 || (offsetHours === 15 && offsetMinutes <= 59);
+}
+
+/**
+ * The cursor is opaque to clients and self-scoped to one project. Table order
+ * is (created_at, id), so the same key can never move between pages when rows
+ * arrive with the same timestamp.
+ */
+function encodeFilmOrderCursor(projectId: string, cursorCreatedAt: string, id: string): string {
+  return Buffer.from(JSON.stringify({ projectId, createdAt: cursorCreatedAt, id }), 'utf8').toString('base64url');
+}
+
+function decodeFilmOrderCursor(value: string): FilmOrderCursor | null {
+  try {
+    const decoded = JSON.parse(Buffer.from(value, 'base64url').toString('utf8')) as unknown;
+    if (typeof decoded !== 'object' || decoded === null) return null;
+    const cursor = decoded as Record<string, unknown>;
+    if (typeof cursor.projectId !== 'string' || !isUuid(cursor.projectId)) return null;
+    if (typeof cursor.id !== 'string' || !isUuid(cursor.id)) return null;
+    if (typeof cursor.createdAt !== 'string') return null;
+    if (!FILM_ORDER_CURSOR_TIMESTAMP.test(cursor.createdAt)) return null;
+    if (!isPostgreSqlTimestamptzText(cursor.createdAt)) return null;
+    return { projectId: cursor.projectId, createdAt: cursor.createdAt, id: cursor.id };
+  } catch {
+    return null;
+  }
 }
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
@@ -2019,6 +2089,10 @@ export function createApp({
   // term is one from creation on, because it will block the CEO approval.
   // Payment terms are public to every role on an assigned project (policy:
   // 決済条件は公開); amounts are not part of this answer.
+  // P7 list: the source is film_supply_orders itself. `limit` + `cursor` are
+  // opt-in keyset pagination; the default answer stays every live row, ordered
+  // by code, for the existing reads. `order=desc` is the newest-first project
+  // screen read and the cursor carries the project so it cannot cross lists.
   app.get('/api/projects/:projectId/film-supply-orders', async (context) => {
     const user = await getSessionUser(context.req.raw, db);
     if (!user) return context.json({ error: '認証が必要です', code: 'AUTH_REQUIRED' }, 401);
@@ -2037,29 +2111,117 @@ export function createApp({
       return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
     }
     const onlyAttention = context.req.query('attention') === 'true';
+    const rawOrder = context.req.query('order');
+    const newestFirst = rawOrder === undefined ? false : rawOrder === 'desc';
+    if (rawOrder !== undefined && rawOrder !== 'desc' && rawOrder !== 'asc') {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
+    let pageLimit: number | null = null;
+    const rawLimit = context.req.query('limit');
+    if (rawLimit !== undefined) {
+      // Decimal integer syntax only: Number() admits exponent, hexadecimal,
+      // sign-prefixed and whitespace-prefixed spellings with different meaning.
+      if (!/^[1-9][0-9]*$/.test(rawLimit)) {
+        return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+      }
+      const requestedLimit = Number(rawLimit);
+      if (requestedLimit > 100) {
+        return context.json({
+          error: ERROR_MESSAGES_JA.VALIDATION_FAILED,
+          code: 'VALIDATION_FAILED'
+        }, 422);
+      }
+      pageLimit = requestedLimit;
+    }
+    // Filtering after slicing can answer hasMore:true with a dead cursor.
+    // The legacy all-rows attention read stays; paging it is refused instead.
+    if (pageLimit !== null && onlyAttention) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
+    // The legacy default answer is ordered by code. Keyset continuation is the
+    // newer newest-first contract, so its cursor never mixes two sort keys.
+    if (pageLimit !== null && !newestFirst) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
+    let cursor: FilmOrderCursor | null = null;
+    const rawCursor = context.req.query('cursor');
+    if (rawCursor !== undefined) {
+      if (pageLimit === null) {
+        return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+      }
+      cursor = decodeFilmOrderCursor(rawCursor);
+      if (!cursor || cursor.projectId !== projectId) {
+        return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+      }
+    }
     const rows = await db.select({
       id: filmSupplyOrders.id,
       code: filmSupplyOrders.code,
       status: filmSupplyOrders.status,
+      // The detail answer carries this identifier for staff, admin and auditor.
+      // It is omitted below for viewer to keep the role's answer shape.
+      sevenPurchaseOrderId: filmSupplyOrders.sevenPurchaseOrderId,
       paymentTerms: filmSupplyOrders.paymentTerms,
       // P2 R30: delivery dates are work facts (not amounts) — every reader of the list sees them.
       requestedDeliveryDate: filmSupplyOrders.requestedDeliveryDate,
       plannedDeliveryDate: filmSupplyOrders.plannedDeliveryDate,
       createdAt: filmSupplyOrders.createdAt,
-      updatedAt: filmSupplyOrders.updatedAt
+      updatedAt: filmSupplyOrders.updatedAt,
+      // The exact database text keeps sub-millisecond ties inside the cursor.
+      cursorCreatedAt: sql<string>`${filmSupplyOrders.createdAt}::text`,
+      lineCount: sql<number>`(
+        select count(*)::int from ${filmSupplyOrderLines}
+        where ${filmSupplyOrderLines.filmSupplyOrderId} = ${filmSupplyOrders.id}
+      )`
     }).from(filmSupplyOrders)
-      .where(and(eq(filmSupplyOrders.projectId, projectId), isNull(filmSupplyOrders.deletedAt)))
-      .orderBy(asc(filmSupplyOrders.code));
+      .where(and(
+        eq(filmSupplyOrders.projectId, projectId),
+        isNull(filmSupplyOrders.deletedAt),
+        // Descending continuation asks for rows below the page's last key;
+        // the legacy ascending read uses rows above it.
+        cursor && newestFirst
+          ? or(
+              // Comparing the exact timestamp text as timestamptz preserves
+              // microseconds; a Date parameter would round to milliseconds.
+              sql`${filmSupplyOrders.createdAt} < ${cursor.createdAt}::timestamptz`,
+              and(
+                sql`${filmSupplyOrders.createdAt} = ${cursor.createdAt}::timestamptz`,
+                lt(filmSupplyOrders.id, cursor.id)
+              )
+            )
+          : cursor
+            ? or(
+                sql`${filmSupplyOrders.createdAt} > ${cursor.createdAt}::timestamptz`,
+                and(
+                  sql`${filmSupplyOrders.createdAt} = ${cursor.createdAt}::timestamptz`,
+                  gt(filmSupplyOrders.id, cursor.id)
+                )
+              )
+            : undefined
+      ))
+      .orderBy(...(newestFirst
+        ? [desc(filmSupplyOrders.createdAt), desc(filmSupplyOrders.id)]
+        : [asc(filmSupplyOrders.code), asc(filmSupplyOrders.id)]))
+      // INT_MAX means "no page limit" for the legacy default answer; the
+      // database's own integer range is the ceiling, not a product cap.
+      .limit(pageLimit === null ? 2_147_483_647 : pageLimit + 1);
+    const hasMore = pageLimit !== null && rows.length > pageLimit;
+    const pageRows = pageLimit === null ? rows : rows.slice(0, pageLimit);
     const approvedPapers = rows.length === 0 ? [] : await db.select({ filmSupplyOrderId: makerPurchaseOrders.filmSupplyOrderId })
       .from(makerPurchaseOrders)
       .where(liveApprovedPaperOf(rows.map((row) => row.id)));
     const approvedOrderIds = new Set(approvedPapers.map((paper) => paper.filmSupplyOrderId));
-    const orders = rows.map((row) => {
+    const orders = pageRows.map((row) => {
       const paymentTerms = normalizePaymentTerms(row.paymentTerms);
       // P4 server2: the same rule the representative queue's `blocked` applies.
       const attention = paymentTermsAttention({ orderStatus: String(row.status), paymentTerms: row.paymentTerms });
+      const { cursorCreatedAt, ...order } = row;
+      const responseOrder = user.role === 'viewer'
+        // Viewer detail answers omit the seven-PO identifier; list follows.
+        ? Object.fromEntries(Object.entries(order).filter(([key]) => key !== 'sevenPurchaseOrderId'))
+        : order;
       return {
-        ...row,
+        ...responseOrder,
         paymentTerms,
         paymentTermsLabel: PAYMENT_TERMS_LABELS_JA[paymentTerms],
         paymentTermsEditable: evaluatePaymentTermsChange({
@@ -2069,7 +2231,17 @@ export function createApp({
         attention
       };
     });
-    return context.json({ orders: onlyAttention ? orders.filter((order) => order.attention.length > 0) : orders });
+    const lastRow = pageRows.at(-1);
+    return context.json({
+      orders: onlyAttention ? orders.filter((order) => order.attention.length > 0) : orders,
+      count: orders.length,
+      pagination: {
+        hasMore,
+        nextCursor: hasMore && lastRow && !onlyAttention
+          ? encodeFilmOrderCursor(projectId, lastRow.cursorCreatedAt, lastRow.id)
+          : null
+      }
+    });
   });
 
   app.post('/api/film-supply-orders/:orderId/lines', async (context) => {
