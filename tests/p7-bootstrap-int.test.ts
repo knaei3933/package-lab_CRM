@@ -122,24 +122,24 @@ afterAll(async () => {
 
 describe('bootstrap admin argument safety', () => {
   it('requires a complete query-free DATABASE_URL and rejects PG environment fallbacks', () => {
-    const valid = 'postgresql://user:pass@db.example:5434/target';
+    const valid = 'postgresql://bootstrap-user@db.example:5434/target';
     const values: Array<string> = [
-      'postgresql://user:pass@db.example/target',
-      'postgresql://user:pass@:5434/target',
-      'postgresql://:pass@db.example:5434/target',
-      'postgresql://user:pass@db.example:5434/',
-      'postgresql://user:pass@db.example:5434/target?host=other.example',
-      'postgresql://user:pass@db.example:5434/target?port=5439',
-      'postgresql://user:pass@db.example:5434/target?user=nobody',
-      'postgresql://user:pass@db.example:5434/target?database=other',
-      'postgresql://user:pass@db.example:5434/target?sslmode=require',
-      'postgresql://user:pass@db.example:5434/target?',
-      'postgresql://user:pass@db.example:5434/target#after',
-      ' postgresql://user:pass@db.example:5434/target',
-      'postgresql://user:pass@db.example:5434/target ',
-      'postgresql://user:pass@%2Fvar%2Frun:5434/target',
-      'postgresql://user:pass@db.example:5434/a/b',
-      'postgresql://user:pass@db.example:5434/%2F'
+      'postgresql://bootstrap-user@db.example/target',
+      'postgresql://bootstrap-user@:5434/target',
+      'postgresql://@db.example:5434/target',
+      'postgresql://bootstrap-user@db.example:5434/',
+      'postgresql://bootstrap-user@db.example:5434/target?host=other.example',
+      'postgresql://bootstrap-user@db.example:5434/target?port=5439',
+      'postgresql://bootstrap-user@db.example:5434/target?user=nobody',
+      'postgresql://bootstrap-user@db.example:5434/target?database=other',
+      'postgresql://bootstrap-user@db.example:5434/target?sslmode=require',
+      'postgresql://bootstrap-user@db.example:5434/target?',
+      'postgresql://bootstrap-user@db.example:5434/target#after',
+      ' postgresql://bootstrap-user@db.example:5434/target',
+      'postgresql://bootstrap-user@db.example:5434/target ',
+      'postgresql://bootstrap-user@%2Fvar%2Frun:5434/target',
+      'postgresql://bootstrap-user@db.example:5434/a/b',
+      'postgresql://bootstrap-user@db.example:5434/%2F'
     ];
     for (const databaseUrl of values) {
       const parsed = parseBootstrapAdminArgs([
@@ -197,7 +197,7 @@ describe('bootstrap admin argument safety', () => {
   it('refuses when the confirmed database differs before opening the database', async () => {
     const captured = io();
     const outcome = await runBootstrapAdmin(
-      parsedArgs({ databaseUrl: 'postgresql://user:pass@127.0.0.1:5434/not-this-database' }),
+      parsedArgs({ databaseUrl: 'postgresql://bootstrap-user@127.0.0.1:5434/not-this-database' }),
       captured.sink
     );
     expect(outcome).toEqual({ kind: 'refused', message: 'DATABASE_URL の DB 名が --confirm-database と一致しません' });
