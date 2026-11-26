@@ -6,13 +6,14 @@ const restore = readFileSync('scripts/restore-verification.sh', 'utf8');
 const restoreNode = readFileSync('scripts/restore-verification.mjs', 'utf8');
 
 describe('backup/restore operational contract', () => {
-  it('exports PGPASSFILE and all libpq fields for backup', () => {
-    for (const name of ['PGPASSFILE', 'PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER']) {
-      expect(backup).toMatch(new RegExp(`^export ${name}=`, 'm'));
+  it('passes libpq fields only through child environments, never a password file', () => {
+    for (const name of ['PGHOST', 'PGPORT', 'PGUSER', 'PGPASSWORD', 'PGCONNECT_TIMEOUT']) {
+      expect(backup).toContain(`${name}=`);
     }
     expect(backup).not.toContain('mkfifo');
+    expect(backup).not.toMatch(/pgpass(?!word)|PGPASSFILE/i);
     expect(backup).not.toContain('"$DATABASE_URL"');
-    expect(backup).toContain('"$pg_dump_cmd" --format=custom "$PGDATABASE"');
+    expect(backup).toContain('"$pg_dump_cmd" -w --format=custom --snapshot="$snapshot_id" "$connection_database"');
     expect(backup).toContain('if ! client_version_output=$("$pg_dump_cmd" --version); then');
   });
 
@@ -30,16 +31,17 @@ describe('backup/restore operational contract', () => {
     expect(restoreNode).toContain('const mapped = relative(sourceRoot, recorded);');
     expect(restoreNode).toContain("if (isAbsolute(mapped) || mapped.startsWith('..'))");
     expect(restoreNode).toContain('const candidate = join(restoredRoot, mapped);');
-    expect(restore).toContain('"${PG_RESTORE_CMD:-pg_restore}" --dbname="$PGDATABASE" --no-owner --exit-on-error');
+    expect(restore).toContain('"${PG_RESTORE_CMD:-pg_restore}" -w --dbname="$PGDATABASE" --no-owner --exit-on-error');
     expect(restore).toContain('pg_restore accepts a custom-format stream on stdin');
     expect(restore).toContain('node "$script_dir/restore-verification.mjs"');
   });
 
-  it('keeps generated restore credentials inside the trapped cleanup directory', () => {
+  it('writes no restore credential file and keeps the work directory trapped', () => {
     expect(restore).toContain('work=$(mktemp -d "${TMPDIR:-/tmp}/kanei-restore-XXXXXX")');
     expect(restore).toContain('trap cleanup EXIT');
-    expect(restore).toContain('PGPASSFILE="$work/pgpass"');
-    expect(restore).not.toContain("mktemp \"${TMPDIR:-/tmp}/kanei-restore-pgpass");
+    expect(restore).not.toContain('mkfifo');
+    expect(restore).not.toMatch(/pgpass(?!word|file)/i);
+    expect(drill).not.toMatch(/pgpass(?!word)|PGPASSFILE/i);
   });
 });
 const prune = readFileSync('scripts/prune-kanei-backups.sh', 'utf8');
@@ -61,9 +63,12 @@ describe('backup scheduling and retention contract', () => {
     expect(backup.indexOf('secondary backup copy hash mismatch')).toBeLessThan(backup.indexOf("status: 'success'"));
     expect(backup).toContain('isolated restore verification failed');
     expect(backup).toContain('last-success.json');
-    expect(backup).toContain("status: 'failed'");
+    expect(backup).toContain('status, backup_succeeded: status !== \'failed\'');
     expect(backup).toContain('flock -n 9');
     expect(backup).toContain('insufficient free space');
+    expect(backup).toContain('[[ "$secondary_db_sha" == "$db_sha" && "$secondary_docs_sha" == "$docs_sha" && \\');
+    expect(backup).toContain('if (report.ok !== true) process.exit(1);');
+    expect(backup).toContain("[[ \"$verify_database\" != kanei_backup_verify_* ]]");
   });
 
   it('does not delete unverified or current backups and limits destructive deletion', () => {
@@ -75,6 +80,9 @@ describe('backup scheduling and retention contract', () => {
     expect(prune).toContain('BACKUP_PRUNE_MAX_DELETE');
     expect(prune).toContain('refusing a zero-retention policy');
     expect(prune).toContain('incomplete historical sets are intentionally never partially deleted');
+    expect(prune).toContain('BACKUP_SECONDARY_ROOT');
+    expect(prune).toContain('current secondary ${kind} hash mismatch; deletion is disabled');
+    expect(prune).toContain('state.verified !== true');
   });
 
   it('detects stale, altered, and half-copied successful backups', () => {
@@ -104,6 +112,12 @@ describe('backup scheduling and retention contract', () => {
     expect(drill).toContain('kanei_restore_drill_');
     expect(synthetic).toContain('createHash');
     expect(operations).toContain('rto_seconds');
+    expect(restoreNode).toContain('actualRows[row.table_name] = count;');
+    expect(restoreNode).toContain('row_count_mismatches');
+    expect(restoreNode).toContain("const databaseName = 'kanei_crm_mvp_test';");
+    expect(restoreNode).toContain("if (['kanei_crm_mvp', databaseName].includes(database) ||");
+    expect(restoreNode).toContain("['prod', 'production'].some(name => database.toLowerCase().includes(name))");
+    expect(restore).toContain('BACKUP_MANIFEST_GPG');
   });
 
   it('keeps key custody and destinations outside repository source', () => {

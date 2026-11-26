@@ -3,20 +3,29 @@
 # confirmed empty scratch DB, and streams decrypted bytes without plaintext.
 # Required:
 #   RESTORE_DATABASE_URL, RESTORE_TARGET_DB, RESTORE_CONFIRM_TOKEN
-#   BACKUP_DATABASE_GPG, BACKUP_DOCUMENTS_GPG, RESTORE_GPG_HOMEDIR
+#   BACKUP_DATABASE_GPG, BACKUP_DOCUMENTS_GPG, BACKUP_MANIFEST_GPG,
+#   RESTORE_GPG_HOMEDIR
 #   RESTORED_STORAGE_DIR, RESTORE_SOURCE_STORAGE_DIR
-# Optional: RESTORE_REPORT, PG_RESTORE_CMD, PGPASSFILE
+# Optional: RESTORE_REPORT, PG_RESTORE_CMD, PGPASSFILE, PGPASSWORD
 set -euo pipefail
 umask 077
 require() { [[ -n "${!1:-}" ]] || { echo "missing env: $1" >&2; exit 2; }; }
 for name in RESTORE_DATABASE_URL RESTORE_TARGET_DB RESTORE_CONFIRM_TOKEN BACKUP_DATABASE_GPG \
-  BACKUP_DOCUMENTS_GPG RESTORE_GPG_HOMEDIR RESTORED_STORAGE_DIR RESTORE_SOURCE_STORAGE_DIR; do
+  BACKUP_DOCUMENTS_GPG BACKUP_MANIFEST_GPG RESTORE_GPG_HOMEDIR RESTORED_STORAGE_DIR \
+  RESTORE_SOURCE_STORAGE_DIR; do
   require "$name"
 done
 [[ "$RESTORE_CONFIRM_TOKEN" == 'kanei-restore-confirm-20261119' ]] || {
   echo 'restore confirmation token mismatch' >&2;
   exit 2;
 }
+# tsx opens a unix socket under TMPDIR (path limit ~107 bytes). Check first, before any heavy work;
+# KANEI_PREFLIGHT_TMPDIR may point to a short directory.
+preflight_tmp=${KANEI_PREFLIGHT_TMPDIR:-${TMPDIR:-/tmp}}
+if (( ${#preflight_tmp} > 60 )); then
+  echo 'TMPDIR is too long for the schema preflight tool (unix socket limit); use a shorter existing directory in TMPDIR or KANEI_PREFLIGHT_TMPDIR' >&2
+  exit 2
+fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/kanei-restore-XXXXXX")
 chmod 0700 "$work"
 restore_status=0
@@ -62,17 +71,15 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 schema_report=${RESTORE_SCHEMA_REPORT:-$work/schema-preflight.json}
 started=$(date +%s)
 # Export libpq fields; target name is passed as PGDATABASE, not a credential URL.
-# The generated pgpass is inside the trapped cleanup directory.
+export PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-${BACKUP_PGCONNECT_TIMEOUT:-10}}"
 export PGHOST="$target_host"
 export PGPORT="$target_port"
 export PGDATABASE="$target_database"
 export PGUSER="$target_user"
-if [[ -z "${PGPASSFILE:-}" ]]; then
-  PGPASSFILE="$work/pgpass"
-  export PGPASSFILE
-  node --input-type=module - "$PGPASSFILE" <<'NODE'
-import { writeFile } from 'node:fs/promises';
-const [path] = process.argv.slice(2);
+# No password file is written: when neither PGPASSFILE nor PGPASSWORD is supplied, the
+# URL password is exported to the child environment only.
+if [[ -z "${PGPASSFILE:-}" && -z "${PGPASSWORD:-}" ]]; then
+  url_password=$(node --input-type=module <<'NODE'
 let url;
 try {
   url = new URL(process.env.RESTORE_DATABASE_URL);
@@ -80,17 +87,21 @@ try {
   console.error('RESTORE_DATABASE_URL is invalid; connection details were not printed');
   process.exit(2);
 }
-const escape = value => value.replaceAll('\\', '\\\\').replaceAll(':', '\\:');
-const line = [escape(url.hostname), url.port || '5432', escape(decodeURIComponent(url.pathname.slice(1))), escape(decodeURIComponent(url.username || '')), escape(decodeURIComponent(url.password || ''))].join(':') + '\n';
-await writeFile(path, line, { mode: 0o600, flag: 'w' });
+process.stdout.write(decodeURIComponent(url.password || ''));
 NODE
+) || exit 2
+  if [[ -n "$url_password" ]]; then
+    PGPASSWORD=$url_password
+    export PGPASSWORD
+  fi
+  unset url_password
 fi
 export RESTORE_TARGET_DB
 export RESTORE_CONFIRM_TOKEN
 export RESTORE_GPG_HOMEDIR
 
 echo 'restore stage: preparation'
-nonempty=$(psql --dbname="$PGDATABASE" --tuples-only --no-align -c \
+nonempty=$(psql -w --dbname="$PGDATABASE" --tuples-only --no-align -c \
   "select count(*) from information_schema.tables where table_schema='public'")
 [[ "$nonempty" == 0 ]] || { echo "restore target is not empty (public tables: $nonempty)" >&2; exit 2; }
 echo 'restore stage: empty target confirmed'
@@ -99,23 +110,26 @@ echo 'restore stage: empty target confirmed'
 # decrypted stream. No plaintext dump or document tar is written.
 echo 'restore stage: database'
 gpg --homedir "$RESTORE_GPG_HOMEDIR" --batch --quiet --decrypt "$BACKUP_DATABASE_GPG" \
-  | "${PG_RESTORE_CMD:-pg_restore}" --dbname="$PGDATABASE" --no-owner --exit-on-error
+  | "${PG_RESTORE_CMD:-pg_restore}" -w --dbname="$PGDATABASE" --no-owner --exit-on-error
 echo 'restore stage: documents'
 gpg --homedir "$RESTORE_GPG_HOMEDIR" --batch --quiet --decrypt "$BACKUP_DOCUMENTS_GPG" \
   | tar --extract --directory="$RESTORED_STORAGE_DIR"
 echo 'restore stage: schema preflight'
+expected_manifest="$work/expected-manifest.json"
+gpg --homedir "$RESTORE_GPG_HOMEDIR" --batch --quiet --output "$expected_manifest" \
+  --decrypt "$BACKUP_MANIFEST_GPG"
 
 report=${RESTORE_REPORT:-restore-verification-$(date -u +%Y%m%dT%H%M%SZ).json}
 (
   cd "$script_dir/.."
-  "$PWD/node_modules/.bin/tsx" scripts/run-schema-preflight.mjs --report "$schema_report" --database-url-env RESTORE_DATABASE_URL
+  TMPDIR="$preflight_tmp" "$PWD/node_modules/.bin/tsx" scripts/run-schema-preflight.mjs --report "$schema_report" --database-url-env RESTORE_DATABASE_URL
   # RESTORE_DATABASE_URL is supplied by the caller in the process environment.
  ) || { echo 'application schema-preflight command failed' >&2; exit 2; }
 export RESTORE_REPORT
 node "$script_dir/restore-verification.mjs" \
   --database "$PGDATABASE" --restored "$RESTORED_STORAGE_DIR" \
   --source "$RESTORE_SOURCE_STORAGE_DIR" --started "$started" --report "$report" \
-  --schema-report "$schema_report"
+  --schema-report "$schema_report" --expected-manifest "$expected_manifest"
 rc=$?
 (( rc == 0 )) || { echo 'restore integrity checks failed' >&2; exit "$rc"; }
 printf 'restore verification report: %s\n' "$report"

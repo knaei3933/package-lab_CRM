@@ -30,11 +30,21 @@ try { state = JSON.parse(await readFile(env.STATE_PATH, 'utf8')); } catch {
 }
 const root = resolve(env.BACKUP_ROOT);
 const problems = [];
+const warnings = [];
 const now = Date.now();
 const ageHours = state.completed_at ? (now - Date.parse(state.completed_at)) / 3600000 : Number.POSITIVE_INFINITY;
 if (state.status !== 'success' || state.verified !== true || state.secondary_copied !== true) problems.push('success state is incomplete');
 if (!Number.isFinite(ageHours) || ageHours > Number(env.MAX_AGE_HOURS)) problems.push(`success age is ${Number.isFinite(ageHours) ? ageHours.toFixed(2) : 'unknown'} hours`);
 const report = state.restore_report ? `${state.restore_report}.verified` : '';
+let lastAttempt = {};
+try { lastAttempt = JSON.parse(await readFile(resolve(env.BACKUP_STATE_DIR) + '/last-attempt.json', 'utf8')); } catch {}
+if (lastAttempt.status === 'failed' &&
+    (!state.completed_at || !lastAttempt.failed_at || Date.parse(lastAttempt.failed_at) > Date.parse(state.completed_at))) {
+  problems.push('latest backup attempt failed');
+}
+if (lastAttempt.status === 'retention_cleanup_failed' || lastAttempt.status === 'publication_cleanup_failed') {
+  warnings.push(`latest backup cleanup failed (${lastAttempt.status}); the published backup remains`);
+}
 if (!report) problems.push('restore report is missing');
 else {
   try {
@@ -61,8 +71,10 @@ await writeFile(env.HEALTH_PATH, JSON.stringify({
   checked_at: new Date().toISOString(),
   success_completed_at: state.completed_at ?? null,
   age_hours: Number.isFinite(ageHours) ? Number(ageHours.toFixed(3)) : null,
-  problems
+  problems,
+  warnings
 }, null, 2) + '\n');
+for (const warning of warnings) console.error(`warning: ${warning}`);
 if (problems.length) {
   for (const problem of problems) console.error(problem);
   process.exit(1);

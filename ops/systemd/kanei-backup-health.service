@@ -1,9 +1,11 @@
 [Unit]
 Description=Check Kanei CRM backup freshness and integrity
+OnFailure=kanei-backup-failure.service
 
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/kanei/backup.env
+TimeoutStartSec=10m
 ExecStart=/opt/kanei-crm/scripts/backup-health-check.sh
 User=kanei-backup
 Group=kanei-backup
@@ -14,3 +16,4 @@ PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
 NoNewPrivileges=true
+ReadWritePaths=/var/lib/kanei

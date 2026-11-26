@@ -1,12 +1,14 @@
 [Unit]
 Description=Kanei CRM encrypted backup and isolated restore proof
 Documentation=file:/opt/kanei-crm/ops/BACKUP_RESTORE_OPERATIONS.md
+OnFailure=kanei-backup-failure.service
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/kanei/backup.env
+TimeoutStartSec=4h
 ExecStart=/opt/kanei-crm/scripts/backup-kanei.sh
 User=kanei-backup
 Group=kanei-backup
@@ -26,7 +28,14 @@ ProtectControlGroups=true
 ProtectClock=true
 ProtectHostname=true
 LockPersonality=true
-MemoryDenyWriteExecute=true
+# MemoryDenyWriteExecute is intentionally omitted. Checked on this machine's
+# Node v20.20.2 with PR_SET_MDWE applied to a child process only (not real
+# systemd): even `node -e 'console.log(1+1)'` and `import('pg')` die with a V8
+# fatal error (rc=133). `node --jitless` survives MDWE, but its `import pg` then
+# ends with exit 1 (undici: "WebAssembly is not defined", also without MDWE) and a
+# 3e7-iteration loop is about 10x slower (30 ms -> 317 ms). Node 22 and real
+# systemd were not tested. Whether to keep the restriction is an owner decision;
+# see FIX-REPORT-2.md. Other hardening, including NoNewPrivileges, remains on.
 RestrictNamespaces=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
