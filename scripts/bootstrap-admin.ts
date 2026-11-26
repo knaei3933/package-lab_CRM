@@ -1,4 +1,6 @@
-import { writeSync } from 'node:fs';
+import { timingSafeEqual } from 'node:crypto';
+import { openSync, writeSync } from 'node:fs';
+import tty from 'node:tty';
 import { generateInitialPassword, hashPassword } from '../apps/api/src/password.js';
 import { parseDisplayName, parseUsername } from '../apps/api/src/user-routes.js';
 import { checkSchemaPreflight } from '../apps/api/src/schema-preflight.js';
@@ -10,14 +12,25 @@ export const EXIT_OK = 0;
 export const EXIT_REFUSED = 3;
 export const EXIT_USAGE = 2;
 export const EXIT_DB_FAILURE = 4;
+export const EXIT_CONFIRMATION_FAILURE = 5;
+
+/** Receipt is the last four displayed characters; comparisons are exact. */
+const CONFIRMATION_SUFFIX_LENGTH = 4;
+const CONFIRMATION_ATTEMPTS = 3;
+const DEFAULT_CONFIRMATION_TIMEOUT_MS = 60_000;
+const MAX_CONFIRMATION_TIMEOUT_MS = 600_000;
 
 /** Fixed lock name; every bootstrap process takes this transaction-scoped lock. */
 const BOOTSTRAP_LOCK = 'kanei_crm_bootstrap_admin_v1';
 
-export interface BootstrapAdminIo {
+export interface BootstrapAdminOutput {
   stdoutIsTTY: boolean;
   stdout: (line: string) => void;
   stderr: (line: string) => void;
+}
+
+export interface BootstrapAdminIo extends BootstrapAdminOutput {
+  confirmDisplayedPassword: (expectedSuffix: string, timeoutMs: number) => Promise<boolean>;
 }
 
 /** Test seams only. Production callers use the default no-op hooks. */
@@ -27,11 +40,18 @@ export interface BootstrapAdminHooks {
   beforeCommit?: () => Promise<void> | void;
 }
 
+/** Production uses real functions; dependency tests may wrap them without mocks. */
+export interface BootstrapAdminDependencies {
+  checkSchemaPreflight?: typeof checkSchemaPreflight;
+  createDatabase?: (connection: DatabaseConnection) => ReturnType<typeof createDatabase>;
+}
+
 export interface ParsedBootstrapArgs {
   confirmDatabase: string;
   username: string;
   displayName: string;
   connection: DatabaseConnection;
+  confirmationTimeoutMs: number;
 }
 
 type ParsedArgs =
@@ -48,7 +68,10 @@ interface ParsedDatabaseTarget {
 type RunOutcome =
   | { kind: 'created'; password: string; userId: string }
   | { kind: 'refused'; message: string }
+  | { kind: 'confirmation-failed'; message: string }
   | { kind: 'db-failure'; message: string };
+
+class DisplayedPasswordConfirmationError extends Error {}
 
 export function findBlockedPgEnvironment(env: Record<string, string | undefined>): string[] {
   return Object.keys(env)
@@ -113,7 +136,9 @@ export function parseBootstrapAdminArgs(
     };
   }
 
-  const valueNames = new Set(['--confirm-database', '--login-name', '--display-name']);
+  const valueNames = new Set([
+    '--confirm-database', '--login-name', '--display-name', '--confirm-timeout-seconds'
+  ]);
   const seen = new Set<string>();
   const values = new Map<string, string>();
   for (let index = 0; index < arguments_.length; index += 1) {
@@ -157,13 +182,21 @@ export function parseBootstrapAdminArgs(
   if (!displayName.ok) {
     return { ok: false, message: '--display-name はユーザー作成と同じ検査に一致する必要があります' };
   }
+  const timeoutValue = values.get('--confirm-timeout-seconds') ?? String(DEFAULT_CONFIRMATION_TIMEOUT_MS / 1000);
+  const confirmationTimeoutSeconds = Number(timeoutValue);
+  if (!Number.isInteger(confirmationTimeoutSeconds)
+    || confirmationTimeoutSeconds < 1
+    || confirmationTimeoutSeconds > MAX_CONFIRMATION_TIMEOUT_MS / 1000) {
+    return { ok: false, message: '--confirm-timeout-seconds は 1〜600 の整数で指定してください' };
+  }
   return {
     ok: true,
     args: {
       confirmDatabase,
       username: username.value,
       displayName: displayName.value,
-      connection: target.target.connection
+      connection: target.target.connection,
+      confirmationTimeoutMs: confirmationTimeoutSeconds * 1000
     }
   };
 }
@@ -172,10 +205,87 @@ function safeTargetLine(target: ParsedDatabaseTarget): string {
   return `あて先 host=${target.host} port=${target.port} database=${target.database} password=***`;
 }
 
+async function readHiddenLineFromTty(timeoutMs: number): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    let input: tty.ReadStream | null = null;
+    let rawMode = false;
+    let settled = false;
+    let answer = '';
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (kind: 'ok' | 'eof' | 'timeout' | 'tty' | 'shape', value?: string) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (input) {
+        if (rawMode) {
+          try {
+            input.setRawMode(false);
+          } catch {
+            // The stream is about to be destroyed; echo state is best-effort.
+          }
+        }
+        input.destroy();
+      }
+      if (kind === 'ok' && value !== undefined) resolve(value);
+      else reject(new DisplayedPasswordConfirmationError(kind));
+    };
+
+    try {
+      const fd = openSync('/dev/tty', 'r+');
+      input = new tty.ReadStream(fd);
+      input.setRawMode(true);
+      rawMode = true;
+      timer = setTimeout(() => finish('timeout'), timeoutMs);
+      input.on('data', (chunk: Buffer | string) => {
+        const text = typeof chunk === 'string' ? chunk : chunk.toString('latin1');
+        for (const character of text) {
+          const code = character.charCodeAt(0);
+          if (code === 13 || code === 10) finish('ok', answer);
+          else if (code === 3 || code === 4) finish('eof');
+          else if (code < 0x20 || code === 0x7f) finish('shape');
+          else if (answer.length >= CONFIRMATION_SUFFIX_LENGTH) finish('shape');
+          else answer += character;
+        }
+      });
+      input.once('close', () => finish('eof'));
+    } catch {
+      finish('tty');
+    }
+  });
+}
+
+export async function readDisplayedPasswordConfirmationFromTty(
+  expectedSuffix: string,
+  timeoutMs: number,
+  stderr: (line: string) => void,
+): Promise<boolean> {
+  const expected = Buffer.from(expectedSuffix, 'ascii');
+  const deadline = Date.now() + timeoutMs;
+  for (let attempt = 1; attempt <= CONFIRMATION_ATTEMPTS; attempt += 1) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    stderr(
+      `受け取り確認: 表示したパスワードの末尾${CONFIRMATION_SUFFIX_LENGTH}文字を入力して Enter `
+      + `（残り${CONFIRMATION_ATTEMPTS - attempt + 1}回、残り時間${Math.ceil(remaining / 1000)}秒）`
+    );
+    let answer: string;
+    try {
+      answer = await readHiddenLineFromTty(remaining);
+    } catch {
+      return false;
+    }
+    const actual = Buffer.from(answer, 'ascii');
+    if (actual.length === expected.length && timingSafeEqual(actual, expected)) return true;
+  }
+  return false;
+}
+
 export async function runBootstrapAdmin(
   args: ParsedBootstrapArgs,
   io: BootstrapAdminIo,
   hooks: BootstrapAdminHooks = {},
+  dependencies: BootstrapAdminDependencies = {},
 ): Promise<RunOutcome> {
   if (args.connection.database !== args.confirmDatabase) {
     return { kind: 'refused', message: 'DATABASE_URL の DB 名が --confirm-database と一致しません' };
@@ -193,20 +303,53 @@ export async function runBootstrapAdmin(
     database: args.connection.database,
     connection: args.connection
   }));
-  const { db, pool } = createDatabase(args.connection);
+  const checkSchema = dependencies.checkSchemaPreflight ?? checkSchemaPreflight;
+  const createClient = dependencies.createDatabase ?? createDatabase;
+  const { db, pool } = createClient(args.connection);
   let passwordWriteWasAttempted = false;
   let passwordWasWritten = false;
   let transactionWasCommitted = false;
   try {
-    const schema = await checkSchemaPreflight(db);
+    const schema = await checkSchema(db);
     if (!schema.ok) {
       return { kind: 'refused', message: `DB がこのビルドの移行に合っていません: ${schema.message}` };
+    }
+
+    // Check obvious refusals before disclosing a one-time value. The locked
+    // transaction repeats both checks as the authoritative race gate.
+    const [precheckAdmin] = await db.select({ id: users.id })
+      .from(users)
+      .where(eq(users.role, 'admin'))
+      .limit(1);
+    if (precheckAdmin) {
+      return { kind: 'refused', message: '代表アカウントが既にあるため何も書きません' };
+    }
+    const precheckLoginKey = args.username.toLowerCase();
+    const [precheckExisting] = await db.select({ id: users.id })
+      .from(users)
+      .where(sql`lower(${users.username}) = ${precheckLoginKey}`)
+      .limit(1);
+    if (precheckExisting) {
+      return { kind: 'refused', message: 'このログイン名は既に使われています' };
     }
 
     const now = new Date();
     const password = generateInitialPassword();
     const passwordHash = await hashPassword(password);
     const userId = uuidv7(now);
+    passwordWriteWasAttempted = true;
+    io.stdout(password);
+    passwordWasWritten = true;
+    const confirmed = await io.confirmDisplayedPassword(
+      password.slice(-CONFIRMATION_SUFFIX_LENGTH),
+      args.confirmationTimeoutMs
+    );
+    if (!confirmed) {
+      return {
+        kind: 'confirmation-failed',
+        message: 'パスワードの受け取りを確認できなかったため、作成を取り消しました'
+      };
+    }
     const result = await db.transaction(async (tx) => {
       await hooks.beforeBootstrapLock?.();
       // Bootstrap runs are globally serialized. The count sees every admin role,
@@ -255,11 +398,6 @@ export async function runBootstrapAdmin(
         requestMetadata: { operation: 'bootstrap-admin' }
       });
 
-      // A TTY is mandatory. writeSync in main makes completion observable before
-      // the callback returns, so a failed display rolls this transaction back.
-      passwordWriteWasAttempted = true;
-      io.stdout(password);
-      passwordWasWritten = true;
       await hooks.beforeCommit?.();
       return { kind: 'created' as const, userId };
     });
@@ -290,13 +428,19 @@ export async function runBootstrapAdmin(
 
 export async function mainWithIo(
   arguments_: readonly string[],
-  io: BootstrapAdminIo,
+  output: BootstrapAdminOutput,
 ): Promise<number> {
   const parsed = parseBootstrapAdminArgs(arguments_, process.env);
   if (!parsed.ok) {
-    io.stderr(parsed.message);
+    output.stderr(parsed.message);
     return EXIT_USAGE;
   }
+  const io: BootstrapAdminIo = {
+    ...output,
+    confirmDisplayedPassword: (expectedSuffix, timeoutMs) => (
+      readDisplayedPasswordConfirmationFromTty(expectedSuffix, timeoutMs, output.stderr)
+    )
+  };
   const outcome = await runBootstrapAdmin(parsed.args, io);
   if (outcome.kind === 'refused') {
     io.stderr(outcome.message);
@@ -305,6 +449,10 @@ export async function mainWithIo(
   if (outcome.kind === 'db-failure') {
     io.stderr(outcome.message);
     return EXIT_DB_FAILURE;
+  }
+  if (outcome.kind === 'confirmation-failed') {
+    io.stderr(outcome.message);
+    return EXIT_CONFIRMATION_FAILURE;
   }
   return EXIT_OK;
 }

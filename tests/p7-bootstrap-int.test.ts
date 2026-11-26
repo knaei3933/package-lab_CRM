@@ -1,7 +1,6 @@
-import { readFileSync } from 'node:fs';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { sql } from 'drizzle-orm';
-import { createDatabase, users, uuidv7 } from '@kanei/db';
+import { createDatabase as createDatabaseClient, users, uuidv7, type DatabaseConnection } from '@kanei/db';
 import { createApp } from '../apps/api/src/app.js';
 import { SESSION_COOKIE } from '../apps/api/src/auth.js';
 import { requiredMigrations } from '../apps/api/src/schema-preflight.js';
@@ -9,8 +8,10 @@ import { hashPassword } from '../apps/api/src/password.js';
 import {
   parseBootstrapAdminArgs,
   runBootstrapAdmin,
+  type BootstrapAdminDependencies,
   type BootstrapAdminHooks,
   type BootstrapAdminIo,
+  type BootstrapAdminOutput,
   type ParsedBootstrapArgs
 } from '../scripts/bootstrap-admin.js';
 
@@ -19,23 +20,37 @@ if (!/^postgresql:\/\/[^/@]+:[^/@]+@127\.0\.0\.1:5434\/kanei_crm_mvp_test$/.test
   throw new Error('bootstrap integration tests require kanei_crm_mvp_test');
 }
 const databaseName = 'kanei_crm_mvp_test';
-const { db, pool } = createDatabase(databaseUrl);
+const { db, pool } = createDatabaseClient(databaseUrl);
 let app: ReturnType<typeof createApp>;
 let counter = 0;
 const loginName = () => `bootstrap-${Date.now().toString(36)}-${++counter}`;
 const wait = (milliseconds: number) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
-function io(stdoutIsTTY = true): { sink: BootstrapAdminIo; stdout: string[]; stderr: string[] } {
+function io(
+  stdoutIsTTY = true,
+  confirmationResult: 'accept' | 'reject' = 'accept',
+): { sink: BootstrapAdminIo; output: BootstrapAdminOutput; stdout: string[]; stderr: string[]; confirmations: string[] } {
   const stdout: string[] = [];
   const stderr: string[] = [];
+  const confirmations: string[] = [];
+  const output: BootstrapAdminOutput = {
+    stdoutIsTTY,
+    stdout: (line) => stdout.push(line),
+    stderr: (line) => stderr.push(line)
+  };
+  const sink: BootstrapAdminIo = {
+    ...output,
+    confirmDisplayedPassword: async (expectedSuffix) => {
+      confirmations.push(expectedSuffix);
+      return confirmationResult === 'accept';
+    }
+  };
   return {
-    sink: {
-      stdoutIsTTY,
-      stdout: (line) => stdout.push(line),
-      stderr: (line) => stderr.push(line)
-    },
+    sink,
+    output,
     stdout,
-    stderr
+    stderr,
+    confirmations
   };
 }
 
@@ -44,12 +59,17 @@ function parsedArgs(input: {
   confirmDatabase?: string;
   username?: string;
   displayName?: string;
+  confirmationTimeoutSeconds?: number;
 }): ParsedBootstrapArgs {
-  const parsed = parseBootstrapAdminArgs([
+  const arguments_ = [
     '--confirm-database', input.confirmDatabase ?? databaseName,
     '--login-name', input.username ?? loginName(),
     '--display-name', input.displayName ?? '試験代表'
-  ], { DATABASE_URL: input.databaseUrl ?? databaseUrl });
+  ];
+  if (input.confirmationTimeoutSeconds !== undefined) {
+    arguments_.push('--confirm-timeout-seconds', String(input.confirmationTimeoutSeconds));
+  }
+  const parsed = parseBootstrapAdminArgs(arguments_, { DATABASE_URL: input.databaseUrl ?? databaseUrl });
   if (!parsed.ok) throw new Error(parsed.message);
   return parsed.args;
 }
@@ -207,10 +227,43 @@ describe('bootstrap admin argument safety', () => {
 });
 
 describe('bootstrap admin real database behavior', () => {
-  it('passes only the already-displayed connection fields to the database client', () => {
-    const source = readFileSync(new URL('../scripts/bootstrap-admin.ts', import.meta.url), 'utf8');
-    expect(source).toContain('createDatabase(args.connection)');
-    expect(source).not.toContain('connectionString:');
+  it('invokes migration preflight and passes the displayed connection fields to the database client', async () => {
+    await resetUsers();
+    const args = parsedArgs({ displayName: '依存注入代表' });
+    const connections: Array<Record<string, unknown>> = [];
+    let preflightCalls = 0;
+    const dependencies: BootstrapAdminDependencies = {
+      checkSchemaPreflight: async () => {
+        preflightCalls += 1;
+        return {
+          ok: false,
+          reason: 'migrations_missing',
+          missing: ['injected-first-migration'],
+          mismatched: [],
+          message: 'injected migration refusal'
+        };
+      },
+      createDatabase: (connection: DatabaseConnection) => {
+        connections.push({ ...connection });
+        return createDatabaseClient(connection);
+      }
+    };
+    const captured = io();
+    const outcome = await runBootstrapAdmin(args, captured.sink, {}, dependencies);
+    expect(outcome).toEqual({
+      kind: 'refused',
+      message: 'DB がこのビルドの移行に合っていません: injected migration refusal'
+    });
+    expect(preflightCalls).toBe(1);
+    expect(connections).toHaveLength(1);
+    expect(connections[0]).toEqual({ ...args.connection });
+    expect(connections[0]).not.toHaveProperty('connectionString');
+    expect(captured.stderr[0]).toBe(
+      `あて先 host=${args.connection.host} port=${args.connection.port} `
+      + `database=${args.connection.database} password=***`
+    );
+    expect((await adminRows()).rows).toHaveLength(0);
+    expect(await auditRows()).toHaveLength(0);
   });
 
   it('always refuses a non-TTY stdout before opening the database', async () => {
@@ -236,9 +289,11 @@ describe('bootstrap admin real database behavior', () => {
 
     expect(outcome.password).toMatch(/^[A-Za-z0-9_-]{24}$/);
     expect(captured.stdout).toEqual([outcome.password]);
+    expect(captured.confirmations).toEqual([outcome.password.slice(-4)]);
     expect(captured.stderr.join('\n')).not.toContain(outcome.password);
-    expect(captured.stderr.join('\n')).toContain(`database=${databaseName}`);
-    expect(captured.stderr.join('\n')).toContain('password=***');
+    expect(captured.stderr[0]).toBe(
+      `あて先 host=127.0.0.1 port=5434 database=${databaseName} password=***`
+    );
 
     const admins = await adminRows();
     expect(admins.rows).toHaveLength(1);
@@ -300,6 +355,26 @@ describe('bootstrap admin real database behavior', () => {
     expect(captured.stdout).toHaveLength(1);
     expect((await adminRows()).rows).toHaveLength(0);
     expect(await auditRows()).toHaveLength(0);
+  });
+
+  it('rolls back when displayed-password receipt is wrong, ends, or times out', async () => {
+    for (const confirmationResult of ['reject'] as const) {
+      for (const name of ['wrong receipt', 'EOF', 'timeout']) {
+        await resetUsers();
+        const captured = io(true, confirmationResult);
+        const outcome = await runBootstrapAdmin(parsedArgs({
+          displayName: '確認失敗代表',
+          confirmationTimeoutSeconds: 1
+        }), captured.sink);
+        expect(outcome, name).toEqual({
+          kind: 'confirmation-failed',
+          message: 'パスワードの受け取りを確認できなかったため、作成を取り消しました'
+        });
+        expect(captured.confirmations, name).toHaveLength(1);
+        expect((await adminRows()).rows, name).toHaveLength(0);
+        expect(await auditRows(), name).toHaveLength(0);
+      }
+    }
   });
 
   it('refuses when any admin row exists, including suspended and soft-deleted admins', async () => {

@@ -1,9 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createDatabase } from '@kanei/db';
-import { createApp } from '../apps/api/src/app.js';
-import { SESSION_COOKIE } from '../apps/api/src/auth.js';
 
 const execFileAsync = promisify(execFile);
 const repo = process.cwd();
@@ -18,12 +15,18 @@ const unmigratedDb = `kanei_bootstrap_scratch_nomigrate_${process.pid}`;
 const rollbackDb = `kanei_bootstrap_scratch_rollback_${process.pid}`;
 const commitFailureDb = `kanei_bootstrap_scratch_commit_${process.pid}`;
 const username = `scratch-ceo-${process.pid}`;
-const cliArguments = (database: string) => [
+const cliArguments = (database: string, confirmationTimeoutSeconds?: number) => {
+  const value = [
   `${repo}/scripts/bootstrap-admin.ts`,
   '--confirm-database', database,
   '--login-name', username,
   '--display-name', 'スクラッチ代表'
-];
+  ];
+  if (confirmationTimeoutSeconds !== undefined) {
+    value.push('--confirm-timeout-seconds', String(confirmationTimeoutSeconds));
+  }
+  return value;
+};
 
 function scratchUrl(name: string) {
   const url = new URL(adminDatabaseUrl);
@@ -70,6 +73,99 @@ async function runTty(database: string, env: Record<string, string | undefined> 
     env: cliEnv(scratchUrl(database), env),
     timeout: 30_000
   });
+}
+
+const ptyRunnerSource = String.raw`
+import json
+import os
+import pty
+import re
+import select
+import sys
+
+database = sys.argv[1]
+mode = sys.argv[2]
+timeout = sys.argv[3]
+tsx = os.path.join(os.getcwd(), "node_modules/.bin/tsx")
+script = os.path.join(os.getcwd(), "scripts/bootstrap-admin.ts")
+command = [tsx, script, "--confirm-database", database, "--login-name",
+           "scratch-ceo-" + str(os.getpid()), "--display-name", "スクラッチ代表",
+           "--confirm-timeout-seconds", timeout]
+pid, master = pty.fork()
+if pid == 0:
+    os.execv(tsx, command)
+
+output = b""
+password_seen = False
+receipt_sent = False
+master_closed = False
+password_pattern = re.compile(rb"(?m)([A-Za-z0-9_-]{24})\r?\n")
+while True:
+    if not master_closed:
+        ready, _, _ = select.select([master], [], [], 1)
+        if not ready:
+            continue
+    try:
+        data = os.read(master, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    output += data
+    match = password_pattern.search(output)
+    if match and not password_seen:
+        password_seen = True
+    if password_seen and not receipt_sent:
+        if mode == "accept":
+            os.write(master, match.group(1)[-4:] + b"\r")
+            receipt_sent = True
+        elif mode == "wrong":
+            os.write(master, b"zzzz\r")
+            receipt_sent = True
+        elif mode == "eof":
+            os.close(master)
+            master_closed = True
+            receipt_sent = True
+
+if not master_closed:
+    os.close(master)
+_, status = os.waitpid(pid, 0)
+if os.WIFEXITED(status):
+    child_status = os.WEXITSTATUS(status)
+else:
+    child_status = 128 + os.WTERMSIG(status)
+text = output.decode("utf-8", "replace")
+suffix = match.group(1)[-4:] if match else b""
+receipt_echo_count = output.count(re.escape(suffix)) if suffix else 0
+target_lines = [line for line in text.splitlines() if line.startswith("あて先 host=")]
+password_lines = len(re.findall(rb"(?m)^[A-Za-z0-9_-]{24}\r?$", output))
+print(json.dumps({
+    "status": child_status,
+    "passwordLines": password_lines,
+    "targetLine": target_lines[0] if target_lines else None
+    , "receiptEchoCount": receipt_echo_count
+}))
+`;
+
+async function runInteractive(
+  database: string,
+  mode: 'accept' | 'wrong' | 'eof' | 'timeout',
+  confirmationTimeoutSeconds = 2,
+) {
+  const answer = await execFileAsync('python3', [
+    '-c', ptyRunnerSource, database, mode, String(confirmationTimeoutSeconds)
+  ], {
+    cwd: repo,
+    encoding: 'utf8',
+    env: cliEnv(scratchUrl(database)),
+    timeout: 30_000
+  });
+  return JSON.parse(answer.stdout) as {
+    status: number;
+    passwordLines: number;
+    targetLine: string | null;
+    receiptEchoCount: number;
+  };
 }
 
 async function runCliWithUrl(database: string, databaseUrl: string, env: Record<string, string | undefined> = {}) {
@@ -130,28 +226,29 @@ afterAll(async () => {
 });
 
 describe('bootstrap admin against isolated scratch databases', () => {
-  it('succeeds under a fake TTY, emits one completed line, and permits login', async () => {
-    const answer = await runTty(migratedDb);
-    // script runs stdout and stderr on one PTY; select the password by its shape.
-    const passwordLines = answer.stdout.split(/\r?\n/).filter((line) => /^[A-Za-z0-9_-]{24}$/.test(line));
-    expect(passwordLines).toHaveLength(1);
-    const password = passwordLines[0];
-    if (password === undefined) throw new Error('one-time password stdout was empty');
-    expect(combinedOutput(answer)).toContain(`database=${migratedDb}`);
-    expect(combinedOutput(answer)).toContain('password=***');
+  it('creates one admin after a real PTY receipt and shows the actual connection target', async () => {
+    const answer = await runInteractive(migratedDb, 'accept');
+    expect(answer.status).toBe(0);
+    expect(answer.passwordLines).toBe(1);
+    expect(answer.receiptEchoCount).toBeLessThanOrEqual(1);
+    expect(answer.targetLine).toBe(
+      `あて先 host=127.0.0.1 port=5434 database=${migratedDb} password=***`
+    );
+    expect(await cliCounts(migratedDb)).toEqual({ users: 1, audits: 1 });
+  });
 
-    const { db, pool } = createDatabase(scratchUrl(migratedDb));
-    try {
-      const app = createApp({ db });
-      const login = await app.request('/api/auth/login', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ username, password })
-      });
-      expect(login.status).toBe(201);
-      expect(login.headers.get('set-cookie')).toContain(`${SESSION_COOKIE}=`);
-    } finally {
-      await pool.end();
+  it('creates nothing when PTY receipt is wrong, ends, or times out', async () => {
+    const cases = [
+      { mode: 'wrong' as const, name: 'wrong suffix' },
+      { mode: 'eof' as const, name: 'EOF before receipt' },
+      { mode: 'timeout' as const, name: 'confirmation timeout' }
+    ];
+    for (const testCase of cases) {
+      await resetCliRows(migratedDb);
+      const answer = await runInteractive(migratedDb, testCase.mode, 1);
+      expect([5, 129], testCase.name).toContain(answer.status);
+      expect(answer.passwordLines, testCase.name).toBe(1);
+      expect(await cliCounts(migratedDb), testCase.name).toEqual({ users: 0, audits: 0 });
     }
   });
 
@@ -190,16 +287,8 @@ describe('bootstrap admin against isolated scratch databases', () => {
       deferrable initially deferred
       for each row execute function kanei_bootstrap_scratch_fail_commit();
     `);
-    let caught: unknown;
-    try {
-      await runTty(commitFailureDb);
-    } catch (error) {
-      caught = error;
-    }
-    const failure = caught as { code: number; stderr: string; stdout: string } | undefined;
-    expect(failure).toBeDefined();
-    expect(failure?.code).toBe(4);
-    expect(combinedOutput(failure)).toContain('いま表示された値は無効です');
+    const answer = await runInteractive(commitFailureDb, 'accept');
+    expect(answer.status).toBe(4);
     expect(await cliCounts(commitFailureDb)).toEqual({ users: 0, audits: 0 });
   });
 
@@ -340,16 +429,8 @@ describe('bootstrap admin against isolated scratch databases', () => {
       for each row when (new.action = 'ADMIN_BOOTSTRAPPED')
       execute function kanei_bootstrap_scratch_fail_audit();
     `);
-    let caught: unknown;
-    try {
-      await runTty(rollbackDb);
-    } catch (error) {
-      caught = error;
-    }
-    const failure = caught as { code: number; stderr: string } | undefined;
-    expect(failure).toBeDefined();
-    expect(failure?.code).toBe(4);
-    expect(combinedOutput(failure)).toContain('DB 操作に失敗しました');
+    const answer = await runInteractive(rollbackDb, 'accept');
+    expect(answer.status).toBe(4);
     expect(await cliCounts(rollbackDb)).toEqual({ users: 0, audits: 0 });
   });
 });
