@@ -1,13 +1,15 @@
 # Shared validation for NAS cutover helpers. Functions emit only non-credential
 # fields and exit 2 without echoing the URL.
 clear_postgres_environment() {
-  local variable
-  for variable in PGHOST PGHOSTADDR PGPORT PGSERVICE PGSERVICEFILE PGDATABASE \
-    PGUSER PGPASSWORD PGPASSFILE PGOPTIONS PGAPPNAME PGREQUIRESSL PGSSLMODE \
-    PGSSLCERT PGSSLKEY PGSSLROOTCERT PGSSLCRL PGSSLCRLDIR PGCONNECT_TIMEOUT \
-    PGTARGETSESSIONATTRS PGLOAD_BALANCE_HOSTS; do
-    unset "$variable"
-  done
+  # A wildcard prevents future libpq settings from becoming inherited defaults.
+  # Later callers must build explicit PGDATABASE/env assignments from the
+  # validated DATABASE_URL; p7/ops scripts also construct their own env maps.
+  while IFS= read -r -d '' entry; do
+    local variable=${entry%%=*}
+    if [[ "$variable" == PG* ]]; then
+      unset "$variable"
+    fi
+  done < <(env -0)
 }
 
 validate_database_destination() {

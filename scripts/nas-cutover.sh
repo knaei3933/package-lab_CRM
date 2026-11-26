@@ -111,8 +111,12 @@ if (!journal || !Array.isArray(journal.entries)) {
   console.error('migration journal has no entries array');
   process.exit(2);
 }
+if (journal.entries.some(entry => !entry || typeof entry !== 'object' || typeof entry.tag !== 'string')) {
+  console.error('migration journal entry is invalid');
+  process.exit(2);
+}
 const tags = journal.entries.map(entry => {
-  if (!/^[0-9]{4}_[a-z0-9_]+$/.test(entry.tag ?? '')) throw new Error(`invalid journal tag: ${entry.tag}`);
+  if (!/^[0-9]{4}_[a-z0-9_]+$/.test(entry.tag)) throw new Error(`invalid journal tag: ${entry.tag}`);
   if (!existsSync(join(dir, `${entry.tag}.sql`))) throw new Error(`journal SQL missing: ${entry.tag}`);
   return entry.tag;
 });

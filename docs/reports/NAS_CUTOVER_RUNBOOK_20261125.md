@@ -27,8 +27,8 @@
 | NAS上文書ルート | `DOCUMENT_STORAGE_DIR` | 実行禁止 | 実在・空・非 symlink・0700前提 |
 | backup宛先・state・鍵 | `BACKUP_ROOT` 等 | 実行禁止 | primary/secondary/state、GPG公開鍵・検証keyring・manifest鍵を決める |
 | 初期admin作成 | `p7/bootstrap` の確定手順 | 本番開始禁止 | seed を本番で使わない |
-| 最初の admin の作り方 | `p7/bootstrap/BOOTSTRAP_ADMIN.md` の最新手順とオーナー決定 | admin作成・公開禁止 | 新規発行か既存account載せかえか、実行者・確認者、確認方法を決める |
-| はじめのパスワードを変える手段 | `p7/bootstrap` の確定手順とオーナー決定 | admin作成・公開禁止 | 代表自身が初回passwordを確実に変更できる経路と、変更完了判定を決める |
+| 最初の admin の作り方 | `docs/operations/BOOTSTRAP_ADMIN.md` の最新手順とオーナー決定 | admin作成・公開禁止 | 新規発行か既存account載せかえか、実行者・確認者、確認方法を決める |
+| はじめのパスワードを変える手段 | `docs/operations/BOOTSTRAP_ADMIN.md` の最新手順とオーナー決定 | admin作成・公開禁止 | 代表自身が初回passwordを確実に変更できる経路と、変更完了判定を決める |
 | 監視間隔と継続期間 | メンテ記録 | 切りかえ禁止 | 既存tool手動確認のみ |
 | 本番DB rollback/promotion手順の承認 | 別承認記録 | rollback実行禁止 | restore drillは証明のみで本番に届かない。手順自体は本書では作らない |
 
@@ -116,23 +116,28 @@ set -a; . "$CUTOVER_ENV"; set +a
 
 失敗: APIを起動しない。終了コードとpreflight reportを残す。DBを手で直さない。DB状態が途中失敗でどうなるかは本番実測がないため、§4のbackupから承認済みrollback手順へ戻す判断が必要である。その手順自体は未定義であり、決まるまで実行禁止。
 
-## 7. 最初のadmin作成
+## 7. API起動と最初のadmin作成
 
-目的: migration済みの承認DBに、公開前に安全な最初のadminを用意する。
+目的: migration済みDBと検査済み文書rootの上で、外からの通信を通す前に API だけを起動し、その上で最初のadminを安全に作る。
 
-いつ: §6 migration成功のあと、§7アプリ起動と公開の前に実行する。migrate前や公開後に作る順序にはしない。だれが実行するかは、オーナーが決めた `p7/bootstrap/BOOTSTRAP_ADMIN.md` の最新手順に従う。手順書が変わるため、本書では実行者名・CLI引数・確認クエリを複写しない。
-
-手順: `p7/bootstrap/BOOTSTRAP_ADMIN.md` の最新版に従う。実行時に `DATABASE_URL` は§6と同じ承認DBへ明示し、既定DBに倒れないようにする。このrunbookからbootstrapの細かい引数を作らない。
-
-確認: `BOOTSTRAP_ADMIN.md` の最新版が定義する成功条件・終了コード・確認手順をすべて満たす。少なくとも command rc=0、代表者承認の記録、admin login可能確認を残す。login可能確認には、このrunbookの後続health段の実ログイン確認を使わない（それは公開後traffic確認のため）。失敗したときは、後続アプリ起動とtraffic切替を禁止する。手でSQLを打ってaccountを修復しない。bootstrap手順書が失敗後の再実行・清掃・report保存を定義する場合、その手順に従い、結果を代表者に報告する。admin作成段の戻しは、手順書が定義する清掃と、migration失敗時と同じ承認済みbackup rollback判断に従う。本runbookは自動rollbackを行わない。
-
-## 8. アプリ起動
-
-目的: migration済みDBと検査済み文書rootの上で API → Web の順に起動する。
+API起動:
 
 ```bash
 docker compose --env-file <COMPOSE_ENV> -f "$REPO_DIR/docker-compose.prod.yml" up -d api
-# api healthy待ち
+docker compose --env-file <COMPOSE_ENV> -f "$REPO_DIR/docker-compose.prod.yml" ps api
+```
+
+api が healthyになるまで待つ。Web と公開入口はまだ起動しない。
+
+最初のadmin: §6 migration成功のあと、APIコンテナ起動確認のあと、外からの通信を通す前に実行する。migrate前や公開後には作らない。だれが実行するか、実行方法、確認方法は `docs/operations/BOOTSTRAP_ADMIN.md` の最新手順に従う。この標準道は API コンテナ内で端末付きに実行するため、非tty実行にしない。標準出力をパイプやファイルへ流さない。このrunbookから実行者名・CLI引数・確認クエリを複写しない。実行時のあて先は§6と同じ承認DBであり、既定DBに倒れない。
+
+確認: `docs/operations/BOOTSTRAP_ADMIN.md` の最新版が定義する成功条件・終了コード・確認手順をすべて満たす。少なくとも command rc=0、代表者承認の記録、API起動後かつ公開前のadmin login可能確認を残す。そのlogin確認は、後続health段や公開後traffic確認の代わりにしない。失敗したときは、後続Web起動・traffic切替を禁止する。手でSQLを打ってaccountを修復しない。bootstrap手順書が失敗後の再実行・清掃・report保存を定義する場合、その手順に従い、結果を代表者に報告する。admin作成段の戻しは、手順書が定義する清掃と、migration失敗時と同じ承認済みbackup rollback判断に従う。本runbookは自動rollbackを行わない。
+
+## 8. Web起動
+
+目的: admin作成とlogin確認が通ったあとに、まだ外からの通信を通さず Web だけを起動する。
+
+```bash
 docker compose --env-file <COMPOSE_ENV> -f "$REPO_DIR/docker-compose.prod.yml" up -d web
 # web healthy待ち
 ```

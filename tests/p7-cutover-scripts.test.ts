@@ -290,7 +290,8 @@ describe('NAS cutover scripts', () => {
 
   it('does not inherit PostgreSQL process environment variables in helper commands', async () => {
     const work = path.join(root, 'pg-env');
-    const bin = addStubBin(work, 'npx', `printf 'PGHOST_SET=%s PGPORT_SET=%s PGOPTIONS_SET=%s\\n' "\${PGHOST:+yes}" "\${PGPORT:+yes}" "\${PGOPTIONS:+yes}" >> ${path.join(work, 'env-calls.tsv')}\nexit 97\n`);
+    const pgPassword = new URL(process.env.DATABASE_URL!).password;
+    const bin = addStubBin(work, 'npx', `printf 'PGHOST_SET=%s PGPORT_SET=%s PGOPTIONS_SET=%s PGPASSWORD_SET=%s PGGSSENCMODE_SET=%s PGTZ_SET=%s PGCLIENTENCODING_SET=%s\\n' "\${PGHOST:+yes}" "\${PGPORT:+yes}" "\${PGOPTIONS:+yes}" "\${PGPASSWORD:+yes}" "\${PGGSSENCMODE:+yes}" "\${PGTZ:+yes}" "\${PGCLIENTENCODING:+yes}" >> ${path.join(work, 'env-calls.tsv')}\nexit 97\n`);
     prepareFakeCutover(work);
     const healthBin = addStubBin(work, 'backup-health-check.sh', 'echo "backup health: passed"\n');
     await expectFailure(execFileAsync(cutover, ['migrate', '--apply', '--confirm-db', scratchDb], {
@@ -300,14 +301,73 @@ describe('NAS cutover scripts', () => {
         PATH: `${healthBin}:${bin}:${process.env.PATH}`,
         PGHOST: '127.0.0.1',
         PGPORT: '3299',
-        PGOPTIONS: '-c statement_timeout=1'
+        PGOPTIONS: '-c statement_timeout=1',
+        PGPASSWORD: pgPassword,
+        PGGSSENCMODE: 'require',
+        PGTZ: 'UTC',
+        PGCLIENTENCODING: 'UTF8'
       })
     }), /stage=|backup health|database migration/);
     const observed = readFileSync(path.join(work, 'env-calls.tsv'), 'utf8');
-    expect(observed).toContain('PGHOST_SET= PGPORT_SET= PGOPTIONS_SET=');
+    expect(observed).toContain('PGHOST_SET= PGPORT_SET= PGOPTIONS_SET= PGPASSWORD_SET= PGGSSENCMODE_SET= PGTZ_SET= PGCLIENTENCODING_SET=');
     expect(observed).not.toContain('PGHOST_SET=yes');
     expect(observed).not.toContain('PGPORT_SET=yes');
     expect(observed).not.toContain('PGOPTIONS_SET=yes');
+    expect(observed).not.toContain('PGPASSWORD_SET=yes');
+    expect(observed).not.toContain('PGGSSENCMODE_SET=yes');
+    expect(observed).not.toContain('PGTZ_SET=yes');
+    expect(observed).not.toContain('PGCLIENTENCODING_SET=yes');
+  });
+
+  it('does not inherit PostgreSQL environment in rollback restore commands', async () => {
+    const work = path.join(root, 'rollback-pg-env');
+    const bin = addStubBin(work, 'run-restore-drill.sh', `printf 'PGPASSWORD_SET=%s PGGSSENCMODE_SET=%s PGTZ_SET=%s PGCLIENTENCODING_SET=%s\\n' "\${PGPASSWORD:+yes}" "\${PGGSSENCMODE:+yes}" "\${PGTZ:+yes}" "\${PGCLIENTENCODING:+yes}" >> ${path.join(work, 'env-calls.tsv')}\necho 'restore drill stub failed' >&2\nexit 17\n`);
+    await expectFailure(execFileAsync(rollback, ['restore-db', '--apply', '--confirm-db', restoreDb], {
+      cwd: repo,
+      env: {
+        ...validRestoreEnv(work),
+        PATH: `${bin}:${process.env.PATH}`,
+        PGPASSWORD: new URL(process.env.DATABASE_URL!).password,
+        PGGSSENCMODE: 'require',
+        PGTZ: 'UTC',
+        PGCLIENTENCODING: 'UTF8'
+      }
+    }), /restore drill stub failed/);
+    const observed = readFileSync(path.join(work, 'env-calls.tsv'), 'utf8');
+    expect(observed).toBe('PGPASSWORD_SET= PGGSSENCMODE_SET= PGTZ_SET= PGCLIENTENCODING_SET=\n');
+  });
+
+  it('does not inherit PostgreSQL environment in health node commands', async () => {
+    const work = path.join(root, 'health-pg-env');
+    const server: Server = createServer((request, response) => {
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({ status: 'ok', db: 'ok' }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('test server address unavailable');
+    const base = `http://127.0.0.1:${address.port}`;
+    const bin = addStubBin(work, 'node', `printf 'PGPASSWORD_SET=%s PGGSSENCMODE_SET=%s PGTZ_SET=%s PGCLIENTENCODING_SET=%s\\n' "\${PGPASSWORD:+yes}" "\${PGGSSENCMODE:+yes}" "\${PGTZ:+yes}" "\${PGCLIENTENCODING:+yes}" >> ${path.join(work, 'env-calls.tsv')}\nexec /usr/bin/node "$@"\n`);
+    try {
+      await execFileAsync(health, [], {
+        cwd: repo,
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          CUTOVER_API_HEALTH_URL: `${base}/api-health`,
+          CUTOVER_WEB_HEALTH_URL: `${base}/web-health`,
+          CUTOVER_HEALTH_TIMEOUT_MS: '2000',
+          PGPASSWORD: new URL(process.env.DATABASE_URL!).password,
+          PGGSSENCMODE: 'require',
+          PGTZ: 'UTC',
+          PGCLIENTENCODING: 'UTF8'
+        }
+      });
+      const observed = readFileSync(path.join(work, 'env-calls.tsv'), 'utf8');
+      expect(observed).toBe('PGPASSWORD_SET= PGGSSENCMODE_SET= PGTZ_SET= PGCLIENTENCODING_SET=\n');
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
   });
 
   it('fails a malformed migration journal briefly with rc=2', async () => {
@@ -327,19 +387,51 @@ describe('NAS cutover scripts', () => {
     expect(output.split('\n').filter(line => line.trim().length > 0).length).toBeLessThanOrEqual(3);
   });
 
-  it('documents the first-admin stage between migration and app startup', () => {
+  it.each([
+    ['null entry', '{"entries":[null]}'],
+    ['numeric entry', '{"entries":[3]}'],
+    ['entry without tag', '{"entries":[{}]}']
+  ])('fails briefly when a journal has a %s', async (_title, journalText) => {
+    const work = path.join(root, `journal-entry-${journalText.replace(/[^a-z]/g, '')}`);
+    const migrations = path.join(work, 'drizzle');
+    mkdirSync(path.join(migrations, 'meta'), { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(migrations, 'meta/_journal.json'), journalText, { mode: 0o600 });
+    prepareFakeCutover(work);
+    const error = await expectFailure(execFileAsync(cutover, ['full'], {
+      cwd: repo,
+      env: baseEnv({ __root: work, CUTOVER_MIGRATIONS_DIR: migrations })
+    }), /migration journal entry is invalid/);
+    const failure = error as { code?: unknown; stdout?: string; stderr?: string };
+    expect(failure.code).toBe(2);
+    const output = `${failure.stdout ?? ''}\n${failure.stderr ?? ''}`;
+    expect(output).not.toMatch(/TypeError|SyntaxError|at\s+/);
+    expect(existsSync(path.join(work, 'npx-calls.tsv'))).toBe(false);
+  });
+
+  it('documents the first-admin stage after API startup and before public exposure', () => {
     const text = readFileSync(path.join(repo, 'docs/reports/NAS_CUTOVER_RUNBOOK_20261125.md'), 'utf8');
     const migration = text.indexOf('## 6. migration');
-    const bootstrap = text.indexOf('## 7. 最初のadmin作成');
-    const app = text.indexOf('## 8. アプリ起動');
+    const api = text.indexOf('## 7. API起動と最初のadmin作成');
+    const web = text.indexOf('## 8. Web起動');
+    const health = text.indexOf('## 9. health確認');
+    const publicTraffic = text.indexOf('## 10. traffic切替');
     expect(migration).toBeGreaterThanOrEqual(0);
-    expect(bootstrap).toBeGreaterThan(migration);
-    expect(app).toBeGreaterThan(bootstrap);
-    expect(text).toContain('p7/bootstrap/BOOTSTRAP_ADMIN.md` の最新手順');
-    expect(text).toContain('いつ: §6 migration成功のあと、§7アプリ起動と公開の前');
+    expect(api).toBeGreaterThan(migration);
+    expect(web).toBeGreaterThan(api);
+    expect(health).toBeGreaterThan(web);
+    expect(publicTraffic).toBeGreaterThan(health);
+    expect(text).toContain('docs/operations/BOOTSTRAP_ADMIN.md');
+    expect(text).not.toContain('p7/bootstrap/BOOTSTRAP_ADMIN.md');
+    expect(text).toContain('§6 migration成功のあと、APIコンテナ起動確認のあと、外からの通信を通す前');
+    expect(text).not.toContain('docker compose exec -T');
     expect(text).toContain('| 最初の admin の作り方 |');
     expect(text).toContain('| はじめのパスワードを変える手段 |');
-    expect(text).toContain('後続アプリ起動とtraffic切替を禁止');
+    expect(text).toContain('後続Web起動・traffic切替を禁止');
+    expect(text).not.toContain('§7アプリ起動');
+    expect(text).not.toContain('--confirm-database');
+    expect(text).toContain('| 最初の admin の作り方 |');
+    expect(text).toContain('| はじめのパスワードを変える手段 |');
+    expect(text).toContain('後続Web起動・traffic切替を禁止');
     expect(text).not.toContain('--confirm-database');
   });
 
