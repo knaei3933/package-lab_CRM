@@ -1,4 +1,5 @@
 import { cookies } from 'next/headers';
+import { cache } from 'react';
 import { callApi, loadSession, PROJECT_COOKIE } from './api';
 import type { SessionState } from './api';
 import { loadSelectableProjectList } from './project-data';
@@ -18,7 +19,7 @@ export type RouteProject =
   | { kind: 'list-failed'; error: string }
   | { kind: 'no-session'; session: Exclude<SessionState, { kind: 'user' }> };
 
-export async function resolveRouteProject(segment: string): Promise<RouteProject> {
+export const resolveRouteProject = cache(async (segment: string): Promise<RouteProject> => {
   // P0 R04 (B4): without a usable session the layout shows its notice; no list read.
   const session = await loadSession();
   if (session.kind !== 'user') return { kind: 'no-session', session };
@@ -44,7 +45,7 @@ export async function resolveRouteProject(segment: string): Promise<RouteProject
   return project
     ? { kind: 'open', project, projects: list.projects }
     : { kind: 'not-found', code, projects: list.projects };
-}
+});
 
 /** Pure: which project an old address (/orders …) opens, from the remembered values and the list. */
 export function pickLegacyProject(

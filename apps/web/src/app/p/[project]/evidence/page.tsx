@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import { EvidenceScreen } from '../../../../screens/EvidenceScreen';
+import { ProjectOverviewScreen } from '../../../../screens/ProjectOverviewScreen';
 import { resolveRouteProject } from '../../../../lib/project-route-server';
 import { RouteGate } from '../../../../components/RouteGate';
 
@@ -17,5 +18,6 @@ export default async function Page({
 }) {
   const route = await resolveRouteProject((await params).project);
   if (route.kind !== 'open') return <RouteGate route={route} />;
+  if (route.project.status === 'ARCHIVED') return <ProjectOverviewScreen projectId={route.project.id} projectCode={route.project.code} projectStatus={route.project.status} />;
   return <EvidenceScreen projectId={route.project.id} projectCode={route.project.code} searchParams={searchParams} />;
 }

@@ -130,7 +130,7 @@ export async function OrdersScreen({ projectId, projectCode }: ProjectScreenProp
           この一覧は閲覧用です。記録・状態の変更・保留や取消は、行の「発注の画面」で行います。
         </Text>
         {workspace.filmOrders.length === 0 ? (
-          loadFailed ? <EmptyNote title={LOAD_FAILED_NOTE} next={null} /> : <EmptyNote title="フィルム発注はまだありません" next={canCreateFilmOrder ? '下の「新しいフィルム発注を登録する」で登録します。' : null} />
+          loadFailed ? <EmptyNote title={LOAD_FAILED_NOTE} next={null} /> : <EmptyNote title="フィルム発注はまだありません" next={canCreateFilmOrder && !archived ? '下の「新しいフィルム発注を登録する」で登録します。' : null} />
         ) : (
           <DataTable caption="フィルム発注の一覧" captionHidden cards>
             <thead>
@@ -222,7 +222,7 @@ export async function OrdersScreen({ projectId, projectCode }: ProjectScreenProp
             : readinessLabel(workspace.readiness?.readinessState ?? 'MISSING_DATA')}）。
         </Text>
         {workspace.fillingOrders.length === 0 ? (
-          loadFailed ? <EmptyNote title={LOAD_FAILED_NOTE} next={null} /> : <EmptyNote title="充填発注はまだありません" next={canCreateFillingOrder ? '下のフォームで作成します。' : null} />
+          loadFailed ? <EmptyNote title={LOAD_FAILED_NOTE} next={null} /> : <EmptyNote title="充填発注はまだありません" next={canCreateFillingOrder && !archived ? '下のフォームで作成します。' : null} />
         ) : (
           <DataTable caption="充填発注の一覧" captionHidden>
             <thead>
@@ -380,7 +380,7 @@ function SevenPurchaseOrderSection({
       </Text>
 
       {orders.length === 0 ? (
-        loadFailed ? <EmptyNote title={LOAD_FAILED_NOTE} next={null} /> : <EmptyNote title="セブン化学発注書はまだありません" next={canCreate ? '紙の発注書が届いたら、下の「セブン化学発注書を登録する」から登録します。' : null} />
+        loadFailed ? <EmptyNote title={LOAD_FAILED_NOTE} next={null} /> : <EmptyNote title="セブン化学発注書はまだありません" next={canCreate && !archived ? '紙の発注書が届いたら、下の「セブン化学発注書を登録する」から登録します。' : null} />
       ) : (
         <DataTable caption="セブン化学発注書の一覧" captionHidden cards>
           <thead>

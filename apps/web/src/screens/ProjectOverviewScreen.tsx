@@ -9,6 +9,7 @@ import { ProjectArchivedBanner, ProjectLifecyclePanel, canSeeProjectLifecycle } 
 import { ProjectAssignmentsPanel } from '../components/ProjectAssignmentsPanel';
 import { ProjectUnavailable } from '../components/ProjectUnavailable';
 import { RepresentativeQueuePanel } from '../components/RepresentativeQueue';
+import { ProjectProgress } from '../components/ProjectProgress';
 import { DashboardFlow, DashboardItemList, DashboardActivity } from '../components/DashboardParts';
 import { ProjectOrderList } from '../components/ProjectOrderList';
 import { loadSessionUser } from '../lib/api';
@@ -100,7 +101,7 @@ export async function ProjectOverviewScreen({ projectId, projectCode, projectSta
           <ProjectOrderList workspace={workspace} projectCode={projectCode} loadFailed={Boolean(workspace.error)} role={user.role} allowLinks={!archived} />
         </section>
 
-        <DashboardFlow view={view} projectCode={projectCode} orderLinks={orderLinks} forceNoLinks={archived} />
+        <ProjectProgress workspace={workspace} role={user.role} currentPath={null} projectCode={projectCode} allowLinks={!archived} archived={archived} />
 
         <div className="dash-columns">
           <Card>

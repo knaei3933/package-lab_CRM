@@ -13,6 +13,7 @@ import { RENDERED_PROJECT_FIELD } from '../lib/project-context';
  */
 export interface RenderedContextValue {
   projectId: string;
+  projectArchived?: boolean | undefined;
   showKorean: boolean;
   /** P1 R29: the operator's display mode (ja / ja-ko / ko); absent = derived from showKorean. */
   lang?: 'ja' | 'ja-ko' | 'ko' | undefined;

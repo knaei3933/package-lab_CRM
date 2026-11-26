@@ -4,7 +4,7 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { eq, sql } from 'drizzle-orm';
-import { accounts, auditEvents, createDatabase, artworkApprovalEvents, artworkRevisions, documents, filmDeliveries, filmSupplyOrderLines, filmSupplyOrders, fillingDeliveries, fillingOrderLines, fillingOrders, makerPoEvents, makerPurchaseOrders, preOrderReferences, sevenPurchaseOrders, projectAssignments, projects, sessions, users, uuidv7 } from '@kanei/db';
+import { accounts, auditEvents, createDatabase, artworkApprovalEvents, artworkRevisions, documents, documentVersions, filmDeliveries, filmSupplyOrderLines, filmSupplyOrders, fillingDeliveries, fillingOrderLines, fillingOrders, makerPoEvents, makerPurchaseOrders, preOrderReferences, sevenPurchaseOrders, projectAssignments, projects, sessions, users, uuidv7 } from '@kanei/db';
 import { canPerform } from '@kanei/core';
 import { createApp } from '../apps/api/src/app.js';
 import { projectAdvisoryKey } from '../apps/api/src/project-context.js';
@@ -42,6 +42,7 @@ async function send(role: Role | null, method: string, url: string, body?: unkno
 const get = (role: Role | null, url: string) => send(role, 'GET', url);
 const patch = (role: Role | null, url: string, body: unknown) => send(role, 'PATCH', url, body);
 const post = (role: Role | null, url: string, body: unknown) => send(role, 'POST', url, body);
+const del = (role: Role | null, url: string, body: unknown = {}) => send(role, 'DELETE', url, body);
 const codes = async (role: Role, url = '/api/projects') => {
   const answer = await get(role, url);
   expect(answer.status, answer.text).toBe(200);
@@ -327,7 +328,6 @@ describe('guard core with a held project advisory lock', () => {
     let released = false;
     await client.query('begin');
 const holderKey = projectAdvisoryKey(key);
-    console.log('HOLDER-KEY', holderKey);
     await client.query('select pg_advisory_xact_lock($1)', [holderKey]);
     if (key === ids.project) await client.query("update projects set status = 'ARCHIVED' where id = $1", [key]);
     return {
@@ -484,6 +484,27 @@ describe('archived project write guard', () => {
     await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: true });
   });
 
+  it('the production app transaction waits for a held project advisory lock, then refuses after archive commits', async () => {
+    expect((await projectState())?.status).toBe('DRAFT');
+    const holder = await holdProjectLock();
+    const promise = post('admin', `/api/projects/${ids.project}/seven-purchase-orders`, { poNumber: `APP-LOCK-${tag()}` });
+    try {
+      await waitForAdvisoryWaiter(holder);
+      await pool.query("update projects set status = 'ARCHIVED' where id = $1", [ids.project]);
+      await holder.release('commit');
+      const [answer, count] = await Promise.all([
+        promise,
+        pool.query('select count(*)::int as n from seven_purchase_orders where project_id = $1', [ids.project])
+      ]);
+      expect(answer.status).toBe(409);
+      expect(answer.body).toMatchObject({ code: 'PROJECT_ARCHIVED' });
+      expect(count.rows[0].n).toBe(0);
+    } finally {
+      await holder.release('commit');
+      await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: true });
+    }
+  });
+
   it('film-delivery target resolution reaches PROJECT_ARCHIVED before its confirmation handler', async () => {
     const orderId = uuidv7();
     const lineId = uuidv7();
@@ -542,7 +563,10 @@ describe('archived resolver-family sweep', () => {
     const now = new Date();
     const sevenPoId = uuidv7(); const preOrderId = uuidv7(); const orderId = uuidv7(); const lineId = uuidv7();
     const fillingOrderId = uuidv7(); const fillingLineId = uuidv7(); const fillingDeliveryId = uuidv7();
-        const makerPoId = uuidv7(); const makerEventId = uuidv7(); const deliveryId = uuidv7();
+    const makerPoId = uuidv7(); const makerEventId = uuidv7(); const deliveryId = uuidv7();
+    const designKey = `SWEEP-${tag()}`;
+    const documentId = uuidv7(); const documentVersionId = uuidv7(); const approvalDocumentId = uuidv7(); const approvalVersionId = uuidv7(); const revisionId = uuidv7();
+    const approvalEventId = uuidv7();
     await db.insert(sevenPurchaseOrders).values({ id: sevenPoId, projectId: ids.project, poNumber: `SWEEP-PO-${tag()}`, createdByUserId: ids.admin, createdAt: now, updatedAt: now } as any);
     await db.insert(preOrderReferences).values({ id: preOrderId, projectId: ids.project, referenceCode: `SWEEP-PRE-${tag()}`, createdByUserId: ids.admin, createdAt: now, updatedAt: now } as any);
     await db.insert(filmSupplyOrders).values({ id: orderId, projectId: ids.project, code: `SWEEP-FILM-${tag()}`, status: 'DRAFT', createdByUserId: ids.admin, createdAt: now, updatedAt: now } as any);
@@ -551,36 +575,59 @@ describe('archived resolver-family sweep', () => {
     await db.insert(fillingOrders).values({ id: fillingOrderId, projectId: ids.project, code: `SWEEP-FILL-${tag()}`, createdByUserId: ids.admin, createdAt: now, updatedAt: now } as any);
     await db.insert(fillingOrderLines).values({ id: fillingLineId, fillingOrderId, lineNumber: 1, description: 'sweep', orderedQuantity: '1', unit: 'pods', createdAt: now, updatedAt: now } as any);
     await db.insert(fillingDeliveries).values({ id: fillingDeliveryId, fillingOrderId, fillingOrderLineId: fillingLineId, unit: 'pods', deliveredQuantity: '1', deliverySequence: 1, deliveredAt: now } as any);
+    await db.insert(documents).values({ id: documentId, projectId: ids.project, documentType: 'proof', issuerEntity: 'kanei', sevenPurchaseOrderId: sevenPoId, originalFilename: `SWEEP-DOC-${tag()}.txt`, createdByUserId: ids.admin, createdAt: now, updatedAt: now } as any);
+    await db.insert(documentVersions).values({ id: documentVersionId, documentId, versionNumber: 1, sha256: 'a'.repeat(64), byteSize: 1, storagePath: `sweep/${documentVersionId}`, originalFilename: `SWEEP-DOC-${tag()}.txt`, declaredMimeType: 'text/plain', sizeCheckPassed: true, typeCheckPassed: true, createdByUserId: ids.admin, createdAt: now } as any);
+    await db.insert(documents).values({ id: approvalDocumentId, projectId: ids.project, documentType: 'approval_evidence', issuerEntity: 'kanei', sevenPurchaseOrderId: sevenPoId, filmSupplyOrderId: orderId, designKey, originalFilename: `SWEEP-APPROVAL-${tag()}.txt`, createdByUserId: ids.admin, createdAt: now, updatedAt: now } as any);
+    await db.insert(documentVersions).values({ id: approvalVersionId, documentId: approvalDocumentId, versionNumber: 1, sha256: 'b'.repeat(64), byteSize: 1, storagePath: `sweep/${approvalVersionId}`, originalFilename: `SWEEP-APPROVAL-${tag()}.txt`, declaredMimeType: 'text/plain', sizeCheckPassed: true, typeCheckPassed: true, createdByUserId: ids.admin, createdAt: now } as any);
+    await db.insert(artworkRevisions).values({ id: revisionId, filmSupplyOrderId: orderId, designKey, revisionNo: 1, fileDocumentVersionId: documentVersionId, createdByUserId: ids.admin, createdAt: now } as any);
+    await db.insert(artworkApprovalEvents).values({ id: approvalEventId, artworkRevisionId: revisionId, organization: 'customer', decision: 'APPROVE', approvedFileSha256: 'a'.repeat(64), eventTime: now, recordedAt: now, evidenceDocumentVersionId: approvalVersionId, evidenceSource: 'email', recordedByUserId: ids.admin } as any);
+    await db.insert(makerPurchaseOrders).values({ id: makerPoId, filmSupplyOrderId: orderId, snapshot: { orderId }, snapshotSha256: 'a'.repeat(64), status: 'MAKER_PO_SENT_MANUALLY', ceoApprovedByUserId: ids.admin, ceoApprovedAt: now, createdByUserId: ids.admin, createdAt: now, updatedAt: now } as any);
+    await db.insert(makerPoEvents).values({ id: makerEventId, makerPurchaseOrderId: makerPoId, eventType: 'SEND_EVIDENCE_REGISTERED', verificationStatus: 'VERIFIED', recordedByUserId: ids.admin, recordedAt: now } as any);
     expect((await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: false })).status).toBe(200);
-    const routes: Array<[string, unknown]> = [
-      [`/api/projects/${ids.project}/seven-purchase-orders`, { poNumber: 'SWEEP' }],
-      [`/api/projects/${ids.project}/pre-order-references`, { code: 'SWEEP' }],
-      [`/api/projects/${ids.project}/film-supply-orders`, { paymentTerms: 'undetermined' }],
-      [`/api/projects/${ids.project}/filling-orders`, {}],
-      [`/api/projects/${ids.project}/commission-readiness`, {}],
-      [`/api/projects/${ids.project}/documents`, {}],
-      [`/api/projects/${ids.project}/assignments`, {}],
-      [`/api/seven-purchase-orders/${sevenPoId}/verification-checklist`, {}],
-      [`/api/seven-purchase-orders/${sevenPoId}/supply-orders`, {}],
-      [`/api/pre-order-references/${preOrderId}/promote-official`, {}],
-      [`/api/film-supply-orders/${orderId}/lines`, {}],
-      [`/api/film-supply-orders/${orderId}/deliveries`, {}],
-      [`/api/film-supply-orders/${orderId}/transitions`, {}],
-      [`/api/film-supply-orders/${orderId}/auto-advance`, {}],
-      [`/api/film-supply-orders/${orderId}/hold-release`, {}],
-      [`/api/film-supply-orders/${orderId}/cancellation-review-resolve`, {}],
-      [`/api/film-supply-orders/${orderId}/receipt-assumption`, {}],
-      [`/api/film-supply-orders/${orderId}/artwork-revisions`, {}],
-      [`/api/film-supply-orders/${orderId}/maker-purchase-orders`, {}],
-      [`/api/film-supply-orders/${orderId}/payment-confirmation`, {}],
-      [`/api/film-deliveries/${deliveryId}/confirmation`, {}],
-      [`/api/filling-orders/${fillingOrderId}/lines`, {}],
-      [`/api/filling-orders/${fillingOrderId}/deliveries`, {}],
-      [`/api/filling-deliveries/${fillingDeliveryId}/confirmation`, {}],
-      [`/api/film-supply-orders/${orderId}/payment-confirmation`, {}]
+    const routes: Array<['POST' | 'PATCH' | 'DELETE', string, unknown]> = [
+      ['POST', `/api/projects/${ids.project}/seven-purchase-orders`, { poNumber: 'SWEEP' }],
+      ['POST', `/api/seven-purchase-orders/${sevenPoId}/register-official`, {}],
+      ['POST', `/api/projects/${ids.project}/pre-order-references`, { code: 'SWEEP' }],
+      ['POST', `/api/pre-order-references/${preOrderId}/promote`, {}],
+      ['POST', `/api/pre-order-references/${preOrderId}/promote-official`, {}],
+      ['POST', `/api/projects/${ids.project}/film-supply-orders`, { paymentTerms: 'undetermined' }],
+      ['PATCH', `/api/film-supply-orders/${orderId}/payment-terms`, {}],
+      ['POST', `/api/film-supply-orders/${orderId}/lines`, {}],
+      ['POST', `/api/film-supply-orders/${orderId}/deliveries`, {}],
+      ['POST', `/api/film-supply-orders/${orderId}/transitions`, {}],
+      ['POST', `/api/film-supply-orders/${orderId}/auto-advance`, {}],
+      ['POST', `/api/film-supply-orders/${orderId}/hold-release`, {}],
+      ['POST', `/api/film-supply-orders/${orderId}/cancellation-review-resolve`, {}],
+      ['POST', `/api/film-supply-orders/${orderId}/receipt-assumption`, {}],
+      ['POST', `/api/film-deliveries/${deliveryId}/confirmation`, {}],
+      ['POST', `/api/projects/${ids.project}/filling-orders`, {}],
+      ['POST', `/api/filling-orders/${fillingOrderId}/lines`, {}],
+      ['POST', `/api/filling-orders/${fillingOrderId}/deliveries`, {}],
+      ['POST', `/api/filling-deliveries/${fillingDeliveryId}/confirmation`, {}],
+      ['POST', `/api/projects/${ids.project}/commission-readiness`, {}],
+      ['POST', `/api/projects/${ids.project}/documents`, {}],
+      ['POST', `/api/documents/${documentId}/verify`, {}],
+      ['POST', `/api/seven-purchase-orders/${sevenPoId}/verification-checklist`, {}],
+      ['POST', `/api/seven-purchase-orders/${sevenPoId}/supply-orders`, {}],
+      ['POST', `/api/film-supply-orders/${orderId}/artwork-revisions`, {}],
+      ['POST', `/api/artwork-revisions/${revisionId}/approvals`, {}],
+      ['POST', `/api/artwork-approval-events/${approvalEventId}/verification`, {}],
+      ['POST', `/api/film-supply-orders/${orderId}/maker-purchase-orders`, {}],
+      ['PATCH', `/api/maker-purchase-orders/${makerPoId}/amounts`, {}],
+      ['POST', `/api/maker-purchase-orders/${makerPoId}/ceo-approval`, {}],
+      ['POST', `/api/maker-purchase-orders/${makerPoId}/return`, {}],
+      ['POST', `/api/maker-purchase-orders/${makerPoId}/send-evidence`, {}],
+      ['POST', `/api/maker-po-events/${makerEventId}/send-manual-verification`, {}],
+      ['POST', `/api/maker-purchase-orders/${makerPoId}/cancel`, {}],
+      ['POST', `/api/maker-purchase-orders/${makerPoId}/cancellation-acknowledgement`, {}],
+      ['POST', `/api/maker-purchase-orders/${makerPoId}/accept-evidence`, {}],
+      ['POST', `/api/maker-purchase-orders/${makerPoId}/provisional-acceptance`, {}],
+      ['POST', `/api/film-supply-orders/${orderId}/payment-confirmation`, {}],
+      ['DELETE', `/api/film-supply-orders/${orderId}/payment-confirmation`, {}],
+      ['POST', `/api/projects/${ids.project}/assignments`, {}]
     ];
-    for (const [index, [path, body]] of routes.entries()) {
-      const answer = await post('admin', path, body);
+    for (const [index, [method, path, body]] of routes.entries()) {
+      const answer = await send('admin', method, path, body);
       expect(answer.status, `${index}:${path} => ${answer.text}`).toBe(409);
       expect(answer.body, path).toMatchObject({ code: 'PROJECT_ARCHIVED' });
     }

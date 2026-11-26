@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { screenGuideFor } from '../lib/navigation';
 import { parseProjectPath, scopeHref, unscopedPath } from '../lib/project-route';
+import { useRenderedContext } from './RenderedContext';
 
 /**
  * UI nav-dashboard (C): one line above every operator screen (Japanese, like the screens) — where this
@@ -13,6 +14,8 @@ import { parseProjectPath, scopeHref, unscopedPath } from '../lib/project-route'
  */
 export function ScreenGuideLine({ role }: { role?: string | null | undefined }) {
   const pathname = usePathname();
+  const rendered = useRenderedContext();
+  const archived = rendered?.projectArchived === true;
   // P1 R20: the guide of the list a /p/{code}/… address stands for; the order screen has none.
   const guide = screenGuideFor(unscopedPath(pathname), role);
   const projectCode = parseProjectPath(pathname)?.projectCode ?? null;
@@ -25,7 +28,7 @@ export function ScreenGuideLine({ role }: { role?: string | null | undefined }) 
       </p>
       <p className="screen-guide-text">
         <span className="screen-guide-label">この画面でやること</span>
-        {guide.doHere}
+        {archived ? 'この案件は使用停止中のため、新しい記録・変更はできません。' : guide.doHere}
       </p>
       {guide.next ? (
         <p className="screen-guide-text">
