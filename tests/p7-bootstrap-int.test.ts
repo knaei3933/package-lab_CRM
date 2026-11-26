@@ -176,7 +176,10 @@ describe('bootstrap admin argument safety', () => {
   it('rejects a flag swallowed as a value, duplicate value arguments, and empty values', () => {
     const env = { DATABASE_URL: databaseUrl };
     const swallowed = ['--confirm-database', 'target', '--login-name', '--display-name', '代表'];
-    expect(parseBootstrapAdminArgs(swallowed, env).ok).toBe(false);
+    expect(parseBootstrapAdminArgs(swallowed, env)).toEqual({
+      ok: false,
+      message: '--login-name の値を 1 つ指定してください'
+    });
     for (const name of ['--confirm-database', '--login-name', '--display-name']) {
       const duplicated = ['--confirm-database', 'target', '--login-name', 'ceo', '--display-name', '代表'];
       const index = duplicated.indexOf(name);
