@@ -36,10 +36,12 @@ services:
     volumes:
       - document_storage:/var/lib/kanei/documents
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O- http://127.0.0.1:3081/api/health | grep -q '\"status\":\"ok\"'"]
+      # p7/health: node ships in the image; healthy only when the API answers 200 with status and db both ok.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3081/api/health',{signal:AbortSignal.timeout(4000)}).then(async r=>{const b=await r.json();process.exit(r.status===200&&b.status==='ok'&&b.db==='ok'?0:1)}).catch(()=>process.exit(1))"]
       interval: 15s
-      timeout: 5s
+      timeout: 6s
       retries: 10
+      start_period: 30s
 
   web:
     build:
@@ -54,10 +56,11 @@ services:
       KANEI_API_BASE_URL: http://api:3081
       KANEI_WEB_BEHIND_TRUSTED_PROXY: "1"
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O- http://127.0.0.1:3080/ >/dev/null"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3080/api/health',{signal:AbortSignal.timeout(4000)}).then(async r=>{const b=await r.json();process.exit(r.status===200&&b.status==='ok'?0:1)}).catch(()=>process.exit(1))"]
       interval: 15s
-      timeout: 5s
+      timeout: 6s
       retries: 10
+      start_period: 30s
 
   caddy:
     image: caddy:2-alpine
