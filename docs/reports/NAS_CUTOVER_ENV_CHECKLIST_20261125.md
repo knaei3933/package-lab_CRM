@@ -86,7 +86,7 @@ manifestは現行backup formで必須成果物であり、`BACKUP_MANIFEST_GPG` 
 | `DRILL_REPORT` | 失敗時report path | stop。成功時は残らないことがある |
 | `RESTORE_DB_ADMIN_DATABASE` | drill作成drop用admin DB | 既定postgres |
 | `BACKUP_PGCONNECT_TIMEOUT` | libpq timeout | 既定10秒、非整数はcutover前提でstop |
-| `TMPDIR` | drill work root | 任意。短い権限限定path推奨 |
+| `TMPDIR` | drill work root | 任意。先に権限0700で作る。60文字まで。こえると復元の確かめが終了2で止まる。短い権限限定path推奨 |
 
 `RESTORE_TARGET_DB` と `RESTORED_STORAGE_DIR` は現行 drillのcaller envではなくなった。設定してもcutover rollbackは前提として要求しない。
 

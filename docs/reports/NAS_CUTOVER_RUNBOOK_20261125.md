@@ -89,6 +89,8 @@ set -a; . "$BACKUP_ENV"; set +a
 
 失敗: 新成功印を作らず `last-attempt.json` に理由を残す。`retention_cleanup_failed` や `publication_cleanup_failed` は失敗状態として扱い、手動確認まで切りかえ禁止。古いbackupを消さない。
 
+`backup-kanei.sh` の終了コード 3 は、検証済み backup の保持だけが失敗したときである。この場合も新成功印を作らず、手動確認まで切りかえ禁止である。
+
 ## 5. 文書置き場
 
 目的: private文書rootを空・実在・非 symlink・書込可能に確認する。scriptはdirectoryを作らない。
