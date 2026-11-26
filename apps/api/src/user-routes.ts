@@ -1,4 +1,5 @@
 import type { Context, Hono } from 'hono';
+import { hasUnsafePostgresText } from './input-validation.js';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import { projectAssignments, sessions, users } from '@kanei/db/schema';
 import { uuidv7 } from '@kanei/db';
@@ -86,7 +87,7 @@ export function parseDisplayName(value: unknown): { ok: true; value: string } | 
   const value_ = value.trim();
   // \p{Cf} also rejects zero-width spaces and bidi overrides; this matches the
   // customer name rule in p5-routes.ts rather than a users-only vocabulary.
-  return value_.length >= 1 && value_.length <= 64 && !/[\p{Cc}\p{Cf}]/u.test(value_)
+  return value_.length >= 1 && value_.length <= 64 && !hasUnsafePostgresText(value_) && !/[\p{Cc}\p{Cf}]/u.test(value_)
     ? { ok: true, value: value_ } : { ok: false };
 }
 

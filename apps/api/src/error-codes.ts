@@ -22,6 +22,7 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
   ROUTE_NOT_FOUND: '指定された操作は存在しません',
   BAD_REQUEST: '送信内容を読み取れませんでした。入力内容を確認してください',
   VALIDATION_FAILED: '入力内容を確認してください',
+  DB_INPUT_REJECTED: '入力の形が正しくありません。使えない文字や範囲外の値がないか見なおしてください',
   NOT_FOUND: '対象が見つかりません。削除されたか、別の案件の記録の可能性があります',
   CONFLICT: '他の操作と重なったため保存できませんでした。画面を再読み込みしてからやり直してください',
   TOO_MANY_REQUESTS: '操作が多すぎます。しばらく待ってから再試行してください',

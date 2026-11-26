@@ -1,4 +1,5 @@
 import type { Hono } from 'hono';
+import { hasUnsafePostgresText } from './input-validation.js';
 import { and, asc, desc, eq, inArray, isNotNull, isNull, ne } from 'drizzle-orm';
 import {
   accounts,
@@ -424,6 +425,7 @@ export function registerP2Routes(app: Hono<any>, { db, recordAuditEvent }: P2Rou
       return context.json({ error: 'この操作は代表者だけが行えます', code: 'CEO_ONLY' }, 403);
     }
     const body = await context.req.json().catch(() => null) as { name?: unknown; externalCode?: unknown } | null;
+    if (hasUnsafePostgresText(body)) return context.json({ error: '製造先の名前（200 文字まで）を入力してください。取引先コードは 64 文字までです', code: 'MAKER_ACCOUNT_INVALID' }, 422);
     const name = typeof body?.name === 'string' ? body.name.trim() : '';
     const externalCode = body?.externalCode === undefined || body?.externalCode === null || body?.externalCode === ''
       ? null
@@ -468,6 +470,7 @@ export function registerP2Routes(app: Hono<any>, { db, recordAuditEvent }: P2Rou
     }
     const body = await context.req.json().catch(() => null) as { email?: unknown; label?: unknown; isDefault?: unknown } | null;
     const email = normalizeRecipientEmail(body?.email);
+    if (hasUnsafePostgresText(body)) return context.json({ error: '表示名は 100 文字まで、既定の宛先は「はい」か「いいえ」で指定してください', code: 'MAKER_RECIPIENT_ADDRESS_INVALID' }, 422);
     if (!email.ok) return context.json({ error: email.message, code: email.code }, 422);
     const label = parseLabel(body?.label);
     if (!label.ok || (body?.isDefault !== undefined && typeof body?.isDefault !== 'boolean')) {
@@ -519,6 +522,7 @@ export function registerP2Routes(app: Hono<any>, { db, recordAuditEvent }: P2Rou
     if (!isUuid(addressId)) return context.json(badPath('addressId'), 400);
     const body = await context.req.json().catch(() => null) as Record<string, unknown> | null;
     const invalid = { error: '表示名は 100 文字まで、既定の宛先・使用中は「はい」か「いいえ」で指定してください', code: 'MAKER_RECIPIENT_ADDRESS_INVALID' };
+    if (hasUnsafePostgresText(body)) return context.json(invalid, 422);
     if (!body || typeof body !== 'object') return context.json(invalid, 422);
     const changes: { label?: string | null; isDefault?: boolean; isActive?: boolean } = {};
     if (Object.hasOwn(body, 'label')) {

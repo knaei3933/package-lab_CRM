@@ -1,4 +1,5 @@
 import type { Hono } from 'hono';
+import { hasUnsafePostgresText } from './input-validation.js';
 import { and, asc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { accounts, auditEvents, projects, users } from '@kanei/db/schema';
 import { uuidv7 } from '@kanei/db';
@@ -65,13 +66,13 @@ function parseIdentity(body: Record<string, unknown>): { ok: true; identity: Ide
     return { ok: false, field: 'name', message: '顧客の名前（name）と取引先コード（externalCode）を指定してください。コードを消すときは null です' };
   }
   const name = typeof body.name === 'string' ? body.name.replace(/\s+/g, ' ').trim() : '';
-  if (name.length === 0 || [...name].length > 200 || /[\p{Cc}\p{Cf}]/u.test(name)) {
+  if (name.length === 0 || [...name].length > 200 || hasUnsafePostgresText(name) || /[\p{Cc}\p{Cf}]/u.test(name)) {
     return { ok: false, field: 'name', message: '顧客の名前（200 文字まで）を入力してください' };
   }
   const rawCode = body.externalCode;
   const externalCode = rawCode === null || rawCode === ''
     ? null
-    : typeof rawCode === 'string' && rawCode.trim().length > 0 && rawCode.trim().length <= 64 && !/[\p{Cc}\p{Cf}]/u.test(rawCode)
+    : typeof rawCode === 'string' && rawCode.trim().length > 0 && rawCode.trim().length <= 64 && !hasUnsafePostgresText(rawCode) && !/[\p{Cc}\p{Cf}]/u.test(rawCode)
       ? rawCode.trim()
       : undefined;
   if (externalCode === undefined) {
@@ -217,13 +218,13 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
       return reply(context, { error: '顧客の名前（200 文字まで）を入力してください', code: 'PARTNER_ACCOUNT_INVALID', field: 'name' }, 422);
     }
     const name = typeof body.name === 'string' ? body.name.replace(/\s+/g, ' ').trim() : '';
-    if (name.length === 0 || [...name].length > 200 || /[\p{Cc}\p{Cf}]/u.test(name)) {
+    if (name.length === 0 || [...name].length > 200 || hasUnsafePostgresText(name) || /[\p{Cc}\p{Cf}]/u.test(name)) {
       return reply(context, { error: '顧客の名前（200 文字まで）を入力してください', code: 'PARTNER_ACCOUNT_INVALID', field: 'name' }, 422);
     }
     const rawCode = body.externalCode;
     const externalCode = rawCode === undefined || rawCode === null || rawCode === ''
       ? null
-      : typeof rawCode === 'string' && rawCode.trim().length > 0 && rawCode.trim().length <= 64 && !/[\p{Cc}\p{Cf}]/u.test(rawCode)
+      : typeof rawCode === 'string' && rawCode.trim().length > 0 && rawCode.trim().length <= 64 && !hasUnsafePostgresText(rawCode) && !/[\p{Cc}\p{Cf}]/u.test(rawCode)
         ? rawCode.trim()
         : undefined;
     if (externalCode === undefined) {

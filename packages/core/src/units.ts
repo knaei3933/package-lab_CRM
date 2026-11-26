@@ -60,10 +60,13 @@ export type QuantityValidation =
 
 /**
  * Quantities are stored as numeric(14,3) and never re-derived from another row.
- * Zero, negative, and non-finite quantities are rejected before persistence.
+ * Zero, negative, non-finite, and round-to-zero (below 0.0005) quantities are rejected before persistence.
  */
 export function validateQuantity(value: unknown): QuantityValidation {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > MAX_QUANTITY) {
+  // A value that rounds to 0.000 at the column's scale would be stored as zero and
+  // fail the `> 0` CHECK (23514), so it is refused here in the same 'not positive' way.
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > MAX_QUANTITY
+    || Number(value.toFixed(3)) <= 0) {
     return {
       ok: false,
       code: 'INVALID_QUANTITY',

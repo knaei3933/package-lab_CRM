@@ -4,6 +4,8 @@
  * the only gate: the database repeats the shapes as CHECK constraints (migration 0034). Nothing here is
  * ever logged or echoed in an error message (an address is personal / company information).
  */
+import { hasUnsafePostgresText } from './input-validation.js';
+
 export type ProfileField = 'postalCode' | 'address' | 'phone';
 export const PROFILE_FIELDS: readonly ProfileField[] = ['postalCode', 'address', 'phone'];
 
@@ -26,7 +28,7 @@ export function parseAddress(value: unknown): ProfileParse<string> {
   if (isBlank(value)) return { ok: true, value: null };
   const bad: ProfileParse<string> = { ok: false, field: 'address', message: '住所は 300 文字までで入力してください。改行・タブは空白に直し、他の制御文字は使えません' };
   if (typeof value !== 'string') return bad;
-  if (/[\p{Cc}\p{Cf}]/u.test(value.replace(/[\r\n\t]/g, ' '))) return bad;
+  if (hasUnsafePostgresText(value) || /[\p{Cc}\p{Cf}]/u.test(value.replace(/[\r\n\t]/g, ' '))) return bad;
   const text = value.replace(/\s+/g, ' ').trim();
   return text.length >= 1 && [...text].length <= 300 ? { ok: true, value: text } : bad;
 }

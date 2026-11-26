@@ -10,6 +10,7 @@ import { orderFactsViewForRole, parseCalendarDate, registerP2Routes } from './p2
 import { registerP4Routes } from './p4-routes.js';
 import { registerP5Routes } from './p5-routes.js';
 import { registerUserRoutes } from './user-routes.js';
+import { hasMalformedUuidInput, hasUnsafePostgresText } from './input-validation.js';
 import {
   buildMakerPoSnapshot,
   canPerform,
@@ -389,6 +390,13 @@ function requiredPaymentTermsInput(value: unknown):
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const POSTGRES_INTEGER_MAX = 2_147_483_647;
+// SQLSTATEs that can only mean "the caller's value is unusable": 22003 number out
+// of range, 22007/22008/22009 date and timestamp forms and ranges, 22021 NUL or
+// invalid byte sequence, 22P02 malformed text representation, 54000 a value too
+// large for an index row. Anything else (23xxx constraints, connection errors)
+// is not input and keeps its own answer.
+export const DB_INPUT_SQLSTATES: ReadonlySet<string> = new Set(['22003', '22007', '22008', '22009', '22021', '22P02', '54000']);
 
 /**
  * The owner's 2026-11-25 project-master rule uses the same vocabulary as project
@@ -734,7 +742,8 @@ function validateOrderLineInput(domain: UnitDomain, raw: any): OrderLineValidati
   const quantityCheck = validateQuantity(raw?.orderedQuantity);
   if (!quantityCheck.ok) return { ok: false, code: quantityCheck.code, message: quantityCheck.message };
 
-  if (typeof raw?.lineNumber !== 'number' || !Number.isInteger(raw.lineNumber) || raw.lineNumber <= 0) {
+  if (typeof raw?.lineNumber !== 'number' || !Number.isInteger(raw.lineNumber) || raw.lineNumber <= 0
+    || raw.lineNumber > POSTGRES_INTEGER_MAX) {
     return { ok: false, code: 'INVALID_LINE_NUMBER', message: 'lineNumber must be a positive integer' };
   }
   if (typeof raw?.description !== 'string' || raw.description.length === 0) {
@@ -751,17 +760,25 @@ function validateOrderLineInput(domain: UnitDomain, raw: any): OrderLineValidati
   };
 }
 
+// Writes go through drizzle, which serializes a Date with toISOString(). From
+// year 10000 that is "+010000-…", which PostgreSQL cannot read (22009), so the
+// serializer-safe range is CE year 1 through 9999-12-31T23:59:59.999Z. It is a
+// transport boundary, not a business range.
+function isValidPersistableDate(date: Date): boolean {
+  return date.getTime() >= -62_135_596_800_000 && date.getTime() <= 253_402_300_799_999;
+}
+
 function parseOptionalDate(value: unknown): { ok: true; date: Date | null } | { ok: false } {
   if (value === null || value === undefined) return { ok: true, date: null };
   if (typeof value !== 'string') return { ok: false };
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? { ok: false } : { ok: true, date };
+  return Number.isNaN(date.getTime()) || !isValidPersistableDate(date) ? { ok: false } : { ok: true, date };
 }
 
 function parseRequiredDate(value: unknown): { ok: true; date: Date } | { ok: false } {
   if (typeof value !== 'string') return { ok: false };
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? { ok: false } : { ok: true, date };
+  return Number.isNaN(date.getTime()) || !isValidPersistableDate(date) ? { ok: false } : { ok: true, date };
 }
 
 function parseStrictRequiredDate(value: unknown): { ok: true; date: Date } | { ok: false } {
@@ -1145,6 +1162,15 @@ export function createApp({
     if (postgresErrorCode(error) === '23505') {
       return context.json(await duplicateRefusal(context.req.raw, error), 409);
     }
+    // A remaining 22xxx input classification is the caller's malformed value.
+    // Keep SQL and bound values out of both response and this concise log.
+    if (DB_INPUT_SQLSTATES.has(postgresErrorCode(error) ?? '')) {
+      console.error(`[api] DB_INPUT_REJECTED sqlstate=${postgresErrorCode(error)} path=${context.req.path}`);
+      return context.json({
+        error: ERROR_MESSAGES_JA.VALIDATION_FAILED,
+        code: 'DB_INPUT_REJECTED'
+      }, 422);
+    }
     // Hono's default handler does not run after an onError rethrow with the
     // node-server adapter; logging here restores observability and preserves a
     // stable JSON body without leaking stack or SQL details.
@@ -1226,6 +1252,11 @@ export function createApp({
     } | null;
     if (typeof body?.username !== 'string' || typeof body?.password !== 'string') {
       return context.json({ error: 'ユーザー名とパスワードが必要です', code: 'CREDENTIALS_REQUIRED' }, 400);
+    }
+    // A malformed username is input rejection, not a credential failure: it must
+    // not query users or create a login_guard audit row.
+    if (hasUnsafePostgresText(body.username)) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
     }
 
     const client = clientAddress(context, trustedProxyCidrs);
@@ -1587,6 +1618,9 @@ export function createApp({
     if (Object.hasOwn(body, 'route') || Object.hasOwn(body, 'businessUnit') || Object.hasOwn(body, 'code')) {
       return context.json({ error: '案件コードと種類は変更できません', code: 'ROUTE_IMMUTABLE' }, 422);
     }
+    if (typeof body.name === 'string' && hasUnsafePostgresText(body.name)) {
+      return context.json({ error: ERROR_MESSAGES_JA.PROJECT_NAME_INVALID!, code: 'PROJECT_NAME_INVALID' }, 422);
+    }
 
     const outcome = await db.transaction(async (tx) => {
       const [current] = await tx.select().from(projects)
@@ -1722,6 +1756,12 @@ export function createApp({
     if (!project || project.deletedAt) return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
 
     const body = await context.req.json().catch(() => null) as any;
+    if (hasUnsafePostgresText(body)) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
+    if (hasMalformedUuidInput(body, ['preOrderReferenceId'], { rejectEmpty: true })) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
     if (typeof body?.poNumber !== 'string' || body.poNumber.length === 0) {
       return context.json({ error: '発注番号が必要です', code: 'PO_NUMBER_REQUIRED' }, 422);
     }
@@ -1792,6 +1832,9 @@ export function createApp({
     if (!decision.allowed) return context.json({ error: '権限がありません', code: 'FORBIDDEN' }, 403);
 
     const body = await context.req.json().catch(() => null) as any;
+    if (hasUnsafePostgresText(body)) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
     const registeredAt = parseRequiredDate(body?.officialRegisteredAt);
     if (!registeredAt.ok) return context.json({ error: '公式登録日が必要です', code: 'OFFICIAL_REGISTRATION_REQUIRED' }, 422);
 
@@ -1875,6 +1918,9 @@ export function createApp({
     if (!project || project.deletedAt) return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
 
     const body = await context.req.json().catch(() => null) as any;
+    if (hasUnsafePostgresText(body)) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
     if (typeof body?.referenceCode !== 'string' || body.referenceCode.length === 0) {
       return context.json({ error: '参照コードが必要です', code: 'REFERENCE_CODE_REQUIRED' }, 422);
     }
@@ -1927,6 +1973,9 @@ export function createApp({
     if (!decision.allowed) return context.json({ error: '権限がありません', code: 'FORBIDDEN' }, 403);
 
     const body = await context.req.json().catch(() => null) as any;
+    if (hasUnsafePostgresText(body)) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
     if (typeof body?.poNumber !== 'string' || body.poNumber.length === 0) {
       return context.json({ error: '発注番号が必要です', code: 'PO_NUMBER_REQUIRED' }, 422);
     }
@@ -1986,6 +2035,12 @@ export function createApp({
     if (!project || project.deletedAt) return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
 
     const body = await context.req.json().catch(() => null) as any;
+    if (hasUnsafePostgresText(body)) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
+    if (hasMalformedUuidInput(body, ['sevenPurchaseOrderId'], { rejectEmpty: true })) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
     // P4 H7②: a blank code is numbered by the server (Idempotency-Key required).
     const codeInput = readOrderCodeInput(body?.code, context.req.header(IDEMPOTENCY_HEADER));
     if (!codeInput.ok) return context.json(codeInput.body, codeInput.status);
@@ -2404,6 +2459,9 @@ export function createApp({
     }
 
     const body = await context.req.json().catch(() => null) as any;
+    if (hasUnsafePostgresText(body)) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
     const lineCheck = validateOrderLineInput('film', body);
     if (!lineCheck.ok) return context.json({ error: lineCheck.message, code: lineCheck.code }, 422);
 
@@ -2454,6 +2512,12 @@ export function createApp({
     }
 
     const body = await context.req.json().catch(() => null) as any;
+    if (hasUnsafePostgresText(body)) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
+    if (hasMalformedUuidInput(body, ['filmSupplyOrderLineId'])) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
     const unitCheck = validateUnit(body?.unit, 'film');
     if (!unitCheck.ok) return context.json({ error: unitCheck.message, code: unitCheck.code }, 422);
     const quantityCheck = validateQuantity(body?.deliveredQuantity);
@@ -2464,7 +2528,8 @@ export function createApp({
     const deliveredAt = parseOptionalDate(body?.deliveredAt);
     if (!deliveredAt.ok) return context.json({ error: '納期日が不正です', code: 'INVALID_DATE' }, 422);
     if (body?.deliverySequence !== undefined
-      && (typeof body.deliverySequence !== 'number' || !Number.isInteger(body.deliverySequence) || body.deliverySequence <= 0)) {
+      && (typeof body.deliverySequence !== 'number' || !Number.isInteger(body.deliverySequence) || body.deliverySequence <= 0
+        || body.deliverySequence > POSTGRES_INTEGER_MAX)) {
       return context.json({ error: '納品連番は正の整数です', code: 'INVALID_DELIVERY_SEQUENCE' }, 422);
     }
 
@@ -3579,6 +3644,12 @@ export function createApp({
     }
 
     const body = await context.req.json().catch(() => null) as any;
+    if (hasUnsafePostgresText(body)) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
+    if (hasMalformedUuidInput(body, ['evidenceDocumentVersionId'])) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
     const requestedEvidenceId = typeof body?.evidenceDocumentVersionId === 'string'
       && body.evidenceDocumentVersionId.length > 0
       ? body.evidenceDocumentVersionId as string
@@ -4079,6 +4150,9 @@ export function createApp({
     if (!project || project.deletedAt) return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
 
     const body = await context.req.json().catch(() => null) as any;
+    if (hasUnsafePostgresText(body)) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
     if (typeof body?.code !== 'string' || body.code.length === 0) {
       return context.json({ error: '発注コードが必要です', code: 'ORDER_CODE_REQUIRED' }, 422);
     }
@@ -4148,6 +4222,9 @@ export function createApp({
     if (!decision.allowed) return context.json({ error: '権限がありません', code: 'FORBIDDEN' }, 403);
 
     const body = await context.req.json().catch(() => null) as any;
+    if (hasUnsafePostgresText(body)) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
     const lineCheck = validateOrderLineInput('filling', body);
     if (!lineCheck.ok) return context.json({ error: lineCheck.message, code: lineCheck.code }, 422);
 
@@ -4195,6 +4272,12 @@ export function createApp({
     if (!decision.allowed) return context.json({ error: '権限がありません', code: 'FORBIDDEN' }, 403);
 
     const body = await context.req.json().catch(() => null) as any;
+    if (hasUnsafePostgresText(body)) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
+    if (hasMalformedUuidInput(body, ['fillingOrderLineId'])) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
     const unitCheck = validateUnit(body?.unit, 'filling');
     if (!unitCheck.ok) return context.json({ error: unitCheck.message, code: unitCheck.code }, 422);
     const quantityCheck = validateQuantity(body?.deliveredQuantity);
@@ -4205,7 +4288,8 @@ export function createApp({
     const deliveredAt = parseOptionalDate(body?.deliveredAt);
     if (!deliveredAt.ok) return context.json({ error: '納期日が不正です', code: 'INVALID_DATE' }, 422);
     if (body?.deliverySequence !== undefined
-      && (typeof body.deliverySequence !== 'number' || !Number.isInteger(body.deliverySequence) || body.deliverySequence <= 0)) {
+      && (typeof body.deliverySequence !== 'number' || !Number.isInteger(body.deliverySequence) || body.deliverySequence <= 0
+        || body.deliverySequence > POSTGRES_INTEGER_MAX)) {
       return context.json({ error: '納品連番は正の整数です', code: 'INVALID_DELIVERY_SEQUENCE' }, 422);
     }
 
@@ -4509,6 +4593,12 @@ export function createApp({
 
     if (typeof filename !== 'string' || filename.length === 0) {
       return { ok: false, code: 'DOCUMENT_FILENAME_REQUIRED', message: 'filename is required (display metadata only)' };
+    }
+    if (hasUnsafePostgresText(raw)) {
+      return { ok: false, code: 'VALIDATION_FAILED', message: '入力内容を確認してください' };
+    }
+    if (hasMalformedUuidInput(raw, ['preOrderReferenceId', 'sevenPurchaseOrderId', 'filmSupplyOrderId', 'makerPurchaseOrderId'])) {
+      return { ok: false, code: 'VALIDATION_FAILED', message: '紐付け先のIDが不正です' };
     }
     const typeCheck = validateDocumentType(raw.documentType);
     if (!typeCheck.ok) return { ok: false, code: typeCheck.code, message: typeCheck.message };
@@ -4876,6 +4966,9 @@ export function createApp({
     if (!decision.allowed) return context.json({ error: '権限がありません', code: 'FORBIDDEN' }, 403);
 
     const body = await context.req.json().catch(() => null) as any;
+    if (hasUnsafePostgresText(body)) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
     const status = body?.verificationStatus;
     if (status !== 'verified' && status !== 'mismatch') {
       return context.json({
@@ -4947,6 +5040,9 @@ export function createApp({
     if (!decision.allowed) return context.json({ error: '権限がありません', code: 'FORBIDDEN' }, 403);
 
     const body = await context.req.json().catch(() => null) as any;
+    if (hasUnsafePostgresText(body)) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
     const evaluation = evaluateSevenPoChecklist(body);
     if (!evaluation.ok) {
       return context.json({
@@ -5128,6 +5224,9 @@ export function createApp({
     if (!gate.ok) return context.json({ error: gate.message, code: gate.code }, 422);
 
     const body = await context.req.json().catch(() => null) as any;
+    if (hasUnsafePostgresText(body)) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
     // P4 H7②: same numbering rule as POST /api/projects/:projectId/film-supply-orders.
     const codeInput = readOrderCodeInput(body?.code, context.req.header(IDEMPOTENCY_HEADER));
     if (!codeInput.ok) return context.json(codeInput.body, codeInput.status);
@@ -6249,6 +6348,9 @@ export function createApp({
     }
 
     const body = await context.req.json().catch(() => null) as any;
+    if (hasUnsafePostgresText(body)) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
     const organizationCheck = validateApprovalOrganization(body?.organization);
     if (!organizationCheck.ok) return context.json({ error: organizationCheck.message, code: organizationCheck.code }, 422);
     const decisionCheck = validateApprovalDecision(body?.decision);
@@ -9614,6 +9716,9 @@ export function createApp({
     }
 
     const body = await context.req.json().catch(() => null) as any;
+    if (hasUnsafePostgresText(body)) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED' }, 422);
+    }
     const sentAt = parseOptionalDate(body?.sentAt);
     if (!sentAt.ok) return context.json({ error: '送信日時が不正です', code: 'INVALID_DATE' }, 422);
     const sendEvidenceId = optionalUuidInput(body?.evidenceDocumentVersionId);

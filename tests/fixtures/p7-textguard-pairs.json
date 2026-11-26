@@ -1,0 +1,534 @@
+[
+  {
+    "route": "POST /api/auth/login",
+    "field": "username",
+    "payload": "nul",
+    "families": "NUL",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/projects",
+    "field": "name",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "PROJECT_NAME_INVALID"
+  },
+  {
+    "route": "POST /api/projects",
+    "field": "endCustomerAccountId",
+    "payload": "badUuid",
+    "families": "NUL+lone-surrogate+non-UUID string+year<0 date",
+    "expectedCode": "PROJECT_ACCOUNT_INVALID"
+  },
+  {
+    "route": "POST /api/projects",
+    "field": "sevenAccountId",
+    "payload": "badUuid",
+    "families": "NUL+lone-surrogate+non-UUID string+year<0 date",
+    "expectedCode": "PROJECT_ACCOUNT_INVALID"
+  },
+  {
+    "route": "POST /api/projects",
+    "field": "makerAccountId",
+    "payload": "badUuid",
+    "families": "NUL+lone-surrogate+non-UUID string+year<0 date",
+    "expectedCode": "PROJECT_ACCOUNT_INVALID"
+  },
+  {
+    "route": "PATCH /api/projects/:projectId",
+    "field": "name",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "PROJECT_NAME_INVALID"
+  },
+  {
+    "route": "PATCH /api/projects/:projectId",
+    "field": "(raw)",
+    "payload": "nul",
+    "families": "NUL",
+    "expectedCode": null
+  },
+  {
+    "route": "POST /api/projects/:projectId/seven-purchase-orders",
+    "field": "poNumber",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/projects/:projectId/seven-purchase-orders",
+    "field": "originalReceivedAt",
+    "payload": "dateNeg",
+    "families": "year<0 date",
+    "expectedCode": "INVALID_DATE"
+  },
+  {
+    "route": "POST /api/projects/:projectId/seven-purchase-orders",
+    "field": "officialRegisteredAt",
+    "payload": "dateNeg",
+    "families": "year<0 date",
+    "expectedCode": "INVALID_DATE"
+  },
+  {
+    "route": "POST /api/projects/:projectId/seven-purchase-orders",
+    "field": "preOrderReferenceId",
+    "payload": "badUuid",
+    "families": "NUL+lone-surrogate+non-UUID string+year<0 date",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/seven-purchase-orders/:poId/register-official",
+    "field": "officialRegisteredAt",
+    "payload": "dateNeg",
+    "families": "year<0 date",
+    "expectedCode": "OFFICIAL_REGISTRATION_REQUIRED"
+  },
+  {
+    "route": "POST /api/projects/:projectId/pre-order-references",
+    "field": "referenceCode",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/projects/:projectId/pre-order-references",
+    "field": "originalReceivedAt",
+    "payload": "dateNeg",
+    "families": "year<0 date",
+    "expectedCode": "INVALID_DATE"
+  },
+  {
+    "route": "POST /api/projects/:projectId/pre-order-references",
+    "field": "note",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/pre-order-references/:preOrderId/promote",
+    "field": "poNumber",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/pre-order-references/:preOrderId/promote",
+    "field": "originalReceivedAt",
+    "payload": "dateNeg",
+    "families": "year<0 date",
+    "expectedCode": "INVALID_DATE"
+  },
+  {
+    "route": "POST /api/pre-order-references/:preOrderId/promote",
+    "field": "officialRegisteredAt",
+    "payload": "dateNeg",
+    "families": "year<0 date",
+    "expectedCode": "INVALID_DATE"
+  },
+  {
+    "route": "POST /api/projects/:projectId/film-supply-orders",
+    "field": "code",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/projects/:projectId/film-supply-orders",
+    "field": "lines.0.lineNumber",
+    "payload": "intMax",
+    "families": "int overflow",
+    "expectedCode": "INVALID_LINE_NUMBER"
+  },
+  {
+    "route": "POST /api/projects/:projectId/film-supply-orders",
+    "field": "lines.0.description",
+    "payload": "nul",
+    "families": "NUL",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/projects/:projectId/film-supply-orders",
+    "field": "sevenPurchaseOrderId",
+    "payload": "badUuid",
+    "families": "NUL+lone-surrogate+non-UUID string+year<0 date",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/film-supply-orders/:orderId/lines",
+    "field": "lineNumber",
+    "payload": "intMax",
+    "families": "int overflow",
+    "expectedCode": "INVALID_LINE_NUMBER"
+  },
+  {
+    "route": "POST /api/film-supply-orders/:orderId/lines",
+    "field": "description",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/film-supply-orders/:orderId/deliveries",
+    "field": "filmSupplyOrderLineId",
+    "payload": "badUuid",
+    "families": "NUL+lone-surrogate+non-UUID string+year<0 date",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/film-supply-orders/:orderId/deliveries",
+    "field": "deliveredAt",
+    "payload": "dateNeg",
+    "families": "year<0 date",
+    "expectedCode": "INVALID_DATE"
+  },
+  {
+    "route": "POST /api/film-supply-orders/:orderId/deliveries",
+    "field": "deliverySequence",
+    "payload": "intMax",
+    "families": "int overflow",
+    "expectedCode": "INVALID_DELIVERY_SEQUENCE"
+  },
+  {
+    "route": "POST /api/film-supply-orders/:orderId/deliveries",
+    "field": "carrierReference",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/film-supply-orders/:orderId/deliveries",
+    "field": "note",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/film-deliveries/:deliveryId/confirmation",
+    "field": "evidenceDocumentVersionId",
+    "payload": "badUuid",
+    "families": "NUL+lone-surrogate+non-UUID string+year<0 date",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/filling-deliveries/:deliveryId/confirmation",
+    "field": "evidenceDocumentVersionId",
+    "payload": "badUuid",
+    "families": "NUL+lone-surrogate+non-UUID string+year<0 date",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/projects/:projectId/filling-orders",
+    "field": "code",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/projects/:projectId/filling-orders",
+    "field": "lines.0.lineNumber",
+    "payload": "intMax",
+    "families": "int overflow",
+    "expectedCode": "INVALID_LINE_NUMBER"
+  },
+  {
+    "route": "POST /api/projects/:projectId/filling-orders",
+    "field": "lines.0.description",
+    "payload": "nul",
+    "families": "NUL",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/filling-orders/:orderId/lines",
+    "field": "lineNumber",
+    "payload": "intMax",
+    "families": "int overflow",
+    "expectedCode": "INVALID_LINE_NUMBER"
+  },
+  {
+    "route": "POST /api/filling-orders/:orderId/lines",
+    "field": "description",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/filling-orders/:orderId/deliveries",
+    "field": "fillingOrderLineId",
+    "payload": "badUuid",
+    "families": "NUL+lone-surrogate+non-UUID string+year<0 date",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/filling-orders/:orderId/deliveries",
+    "field": "deliveredAt",
+    "payload": "dateNeg",
+    "families": "year<0 date",
+    "expectedCode": "INVALID_DATE"
+  },
+  {
+    "route": "POST /api/filling-orders/:orderId/deliveries",
+    "field": "deliverySequence",
+    "payload": "intMax",
+    "families": "int overflow",
+    "expectedCode": "INVALID_DELIVERY_SEQUENCE"
+  },
+  {
+    "route": "POST /api/filling-orders/:orderId/deliveries",
+    "field": "carrierReference",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/filling-orders/:orderId/deliveries",
+    "field": "note",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/projects/:projectId/documents",
+    "field": "filename",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/projects/:projectId/documents",
+    "field": "sevenPurchaseOrderId",
+    "payload": "badUuid",
+    "families": "NUL+lone-surrogate+non-UUID string+year<0 date",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/projects/:projectId/documents",
+    "field": "filmSupplyOrderId",
+    "payload": "badUuid",
+    "families": "NUL+lone-surrogate+non-UUID string+year<0 date",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/projects/:projectId/documents",
+    "field": "designKey",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/projects/:projectId/documents",
+    "field": "makerPurchaseOrderId",
+    "payload": "badUuid",
+    "families": "NUL+lone-surrogate+non-UUID string+year<0 date",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/documents/:documentId/verify",
+    "field": "verificationNote",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/seven-purchase-orders/:poId/verification-checklist",
+    "field": "issuerName",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/seven-purchase-orders/:poId/verification-checklist",
+    "field": "documentNumber",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/seven-purchase-orders/:poId/verification-checklist",
+    "field": "issueDate",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/seven-purchase-orders/:poId/verification-checklist",
+    "field": "sendingChannel",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/seven-purchase-orders/:poId/verification-checklist",
+    "field": "pastTransactionNote",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/seven-purchase-orders/:poId/verification-checklist",
+    "field": "quoteComparisonNote",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/seven-purchase-orders/:poId/verification-checklist",
+    "field": "tamperHints",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/seven-purchase-orders/:poId/verification-checklist",
+    "field": "confirmationReplyNote",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/seven-purchase-orders/:poId/verification-checklist",
+    "field": "verificationNote",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/seven-purchase-orders/:poId/supply-orders",
+    "field": "code",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/seven-purchase-orders/:poId/supply-orders",
+    "field": "lines.0.lineNumber",
+    "payload": "intMax",
+    "families": "int overflow",
+    "expectedCode": "INVALID_LINE_NUMBER"
+  },
+  {
+    "route": "POST /api/seven-purchase-orders/:poId/supply-orders",
+    "field": "lines.0.description",
+    "payload": "nul",
+    "families": "NUL",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/artwork-revisions/:revisionId/approvals",
+    "field": "eventTime",
+    "payload": "dateNeg",
+    "families": "year<0 date",
+    "expectedCode": "EVENT_TIME_REQUIRED"
+  },
+  {
+    "route": "POST /api/artwork-revisions/:revisionId/approvals",
+    "field": "approverName",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/artwork-revisions/:revisionId/approvals",
+    "field": "externalApproverOrg",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/maker-purchase-orders/:poId/send-evidence",
+    "field": "sentAt",
+    "payload": "dateNeg",
+    "families": "year<0 date",
+    "expectedCode": "INVALID_DATE"
+  },
+  {
+    "route": "POST /api/maker-purchase-orders/:poId/send-evidence",
+    "field": "senderAddress",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/maker-purchase-orders/:poId/send-evidence",
+    "field": "recipients.0",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  },
+  {
+    "route": "POST /api/maker-accounts",
+    "field": "name",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "MAKER_ACCOUNT_INVALID"
+  },
+  {
+    "route": "POST /api/maker-accounts",
+    "field": "externalCode",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "MAKER_ACCOUNT_INVALID"
+  },
+  {
+    "route": "POST /api/maker-accounts",
+    "field": "(raw)",
+    "payload": "nul",
+    "families": "NUL",
+    "expectedCode": "MAKER_ACCOUNT_INVALID"
+  },
+  {
+    "route": "POST /api/maker-accounts/:accountId/recipient-addresses",
+    "field": "label",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "MAKER_RECIPIENT_ADDRESS_INVALID"
+  },
+  {
+    "route": "PATCH /api/maker-recipient-addresses/:addressId",
+    "field": "label",
+    "payload": "loSurrogate",
+    "families": "NUL+lone-surrogate",
+    "expectedCode": "MAKER_RECIPIENT_ADDRESS_INVALID"
+  },
+  {
+    "route": "POST /api/partner-accounts",
+    "field": "name",
+    "payload": "loSurrogate",
+    "families": "lone-surrogate",
+    "expectedCode": "PARTNER_ACCOUNT_INVALID"
+  },
+  {
+    "route": "POST /api/partner-accounts",
+    "field": "externalCode",
+    "payload": "loSurrogate",
+    "families": "lone-surrogate",
+    "expectedCode": "PARTNER_ACCOUNT_INVALID"
+  },
+  {
+    "route": "PATCH /api/partner-accounts/:accountId/profile",
+    "field": "address",
+    "payload": "loSurrogate",
+    "families": "lone-surrogate",
+    "expectedCode": "PARTNER_PROFILE_INVALID"
+  },
+  {
+    "route": "PATCH /api/partner-accounts/:accountId/identity",
+    "field": "name",
+    "payload": "loSurrogate",
+    "families": "lone-surrogate",
+    "expectedCode": "PARTNER_ACCOUNT_INVALID"
+  },
+  {
+    "route": "PATCH /api/partner-accounts/:accountId/identity",
+    "field": "externalCode",
+    "payload": "loSurrogate",
+    "families": "lone-surrogate",
+    "expectedCode": "PARTNER_ACCOUNT_INVALID"
+  },
+  {
+    "route": "POST /api/users",
+    "field": "displayName",
+    "payload": "loSurrogate",
+    "families": "lone-surrogate",
+    "expectedCode": "VALIDATION_FAILED"
+  }
+]
