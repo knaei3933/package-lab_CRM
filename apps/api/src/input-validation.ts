@@ -61,3 +61,18 @@ export function hasMalformedUuidInput(
 }
 
 const UUID_INPUT_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Number of decimal places in the shortest decimal text of a finite number,
+ * including exponent forms: String(1e-7) is "1e-7", which has no "." but seven
+ * decimal places. Without this, a tiny exponent-form value counts as zero places
+ * and is stored as zero.
+ */
+export function decimalPlaces(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  const match = /^-?\d+(?:\.(\d+))?(?:e([+-]\d+))?$/i.exec(String(value));
+  if (!match) return 0;
+  const fraction = match[1]?.length ?? 0;
+  const exponent = match[2] ? Number(match[2]) : 0;
+  return Math.max(0, fraction - exponent);
+}

@@ -10,7 +10,7 @@ import { orderFactsViewForRole, parseCalendarDate, registerP2Routes } from './p2
 import { registerP4Routes } from './p4-routes.js';
 import { registerP5Routes } from './p5-routes.js';
 import { registerUserRoutes } from './user-routes.js';
-import { hasMalformedUuidInput, hasUnsafePostgresText } from './input-validation.js';
+import { decimalPlaces, hasMalformedUuidInput, hasUnsafePostgresText } from './input-validation.js';
 import {
   buildMakerPoSnapshot,
   canPerform,
@@ -6171,9 +6171,7 @@ export function createApp({
             code: 'CHANGE_REQUEST_NUMERIC_FIELD_INVALID'
           }, 422);
         }
-        const decimalPlaces = typeof value === 'number' && Number.isInteger(value)
-          ? 0
-          : (String(value).split('.')[1]?.length ?? 0);
+        const places = decimalPlaces(value);
         const maximum = key === 'impactQuantity' ? 99_999_999_999.999 : 999_999_999_999.99;
         const allowedScale = key === 'impactQuantity' ? 3 : 2;
         if (Math.abs(value) > maximum) {
@@ -6182,7 +6180,7 @@ export function createApp({
             code: 'CHANGE_REQUEST_NUMERIC_FIELD_TOO_LARGE'
           }, 422);
         }
-        if (decimalPlaces > allowedScale) {
+        if (places > allowedScale) {
           return context.json({
             error: `${key} の小数点以下は${allowedScale}桁までです`,
             code: 'CHANGE_REQUEST_DECIMAL_SCALE_INVALID'

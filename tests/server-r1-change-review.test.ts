@@ -383,6 +383,30 @@ describe('R1-9 controlled lot CHANGE_REVIEW (T-28)', () => {
     });
     expect(tooPreciseAmount.status).toBe(422);
     expect(tooPreciseAmount.body).toMatchObject({ code: 'CHANGE_REQUEST_DECIMAL_SCALE_INVALID' });
+
+    // p7/b1 s11 (L-9): a value written in exponent form (1e-7) used to pass the scale
+    // check (String(1e-7) has no "." so it counted 0 decimals) and was stored as 0.
+    for (const field of ['impactQuantity', 'impactAmount', 'actualCost'] as const) {
+      for (const tiny of [1e-7, 1.5e-9]) {
+        const exponentForm = await requestAs(adminToken, {
+          designKey,
+          fileDocumentVersionId: proofVersionId,
+          lotMarking: 'LOT-T28-NEW',
+          changeRequest: {
+            requestedOrganization: 'customer',
+            reason: 'exponent-form boundary',
+            evidenceDocumentVersionId: requestEvidenceVersionId,
+            impactSchedule: 'なし',
+            impactQuantity: 0,
+            impactAmount: 0,
+            actualCost: 0,
+            [field]: tiny
+          }
+        });
+        expect(exponentForm.status, `${field}=${tiny}`).toBe(422);
+        expect(exponentForm.body, `${field}=${tiny}`).toMatchObject({ code: 'CHANGE_REQUEST_DECIMAL_SCALE_INVALID' });
+      }
+    }
   });
 
   it('records the complete lot change request and print-start approval', async () => {
