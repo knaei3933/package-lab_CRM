@@ -22,6 +22,5 @@ export default async function PartnersPage() {
   if (session.user.role !== 'admin') return <PartnerContactsNotice />;
   // /partners itself shows stopped customers with a clear tag and a restart action.
   const display = await displayLanguage(session.user);
-  // /partners itself shows stopped customers with a clear tag and a restart action.
   return <PartnerContactsScreen read={await loadPartnerAccounts(true)} history={await loadPartnerHistory()} showKorean={display.showKorean} />;
 }

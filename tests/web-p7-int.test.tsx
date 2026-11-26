@@ -107,7 +107,7 @@ describe('P7 /partners screen', () => {
       '顧客を登録する', '連絡先を登録する', '住所・電話を保存する', '名前・コードを保存する', '使用停止にする',
       '連絡先を登録する', '住所・電話を保存する', '名前・コードを保存する', '使用停止にする'
     ]);
-    expect(HANGUL.test(visibleText(html))).toBe(false);
+    expect(HANGUL.test(html)).toBe(false);
   });
 
   it('a non-representative gets the notice and neither list nor history is asked for (no address can reach the markup)', async () => {

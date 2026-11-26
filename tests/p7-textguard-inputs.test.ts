@@ -357,6 +357,21 @@ describe('p7 textguard malformed API inputs', () => {
     expect(changed).toEqual([]);
   });
 
+  it('refuses a date one millisecond outside the persistable range and accepts the first instant inside it', async () => {
+    const route = 'POST /api/projects/:projectId/seven-purchase-orders';
+    const tryDate = async (value: string) => {
+      const body = template(route);
+      setPath(body, 'originalReceivedAt', value);
+      const response = await send(roleFor(route), 'POST', fill(route), body);
+      return response.json?.code as string | undefined;
+    };
+    // 0001-01-01T00:00:00.000Z is the lower bound, 9999-12-31T23:59:59.999Z the upper bound.
+    expect(await tryDate('0000-12-31T23:59:59.999Z')).toBe('INVALID_DATE');
+    expect(await tryDate('+010000-01-01T00:00:00.000Z')).toBe('INVALID_DATE');
+    expect(await tryDate('0001-01-01T00:00:00.000Z')).not.toBe('INVALID_DATE');
+    expect(await tryDate('9999-12-31T23:59:59.999Z')).not.toBe('INVALID_DATE');
+  });
+
   it('ignores a NUL in an unknown project PATCH field: 200, the field is dropped and no NUL is stored', async () => {
     const pair = pairs.find((p) => p.route === IGNORED_UNKNOWN_FIELD_PAIR.route && p.field === IGNORED_UNKNOWN_FIELD_PAIR.field);
     expect(pair).toBeDefined();

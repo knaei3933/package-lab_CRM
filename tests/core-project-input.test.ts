@@ -58,7 +58,12 @@ describe('the shared project create text rules', () => {
       const character = String.fromCodePoint(codePoint);
       if (/[\p{Cc}\p{Cf}]/u.test(character)) forbidden.push(character);
     }
-    expect(forbidden).toHaveLength(235);
+    // The exact count depends on the Node/Unicode version, so pin the shape instead:
+    // the ranges that must be present at the start, middle and end of the set.
+    for (const codePoint of [0x0000, 0x001f, 0x007f, 0x009f, 0x00ad, 0x200b, 0x202e, 0xfeff, 0xe0001]) {
+      expect(forbidden, `U+${codePoint.toString(16)}`).toContain(String.fromCodePoint(codePoint));
+    }
+    expect(forbidden.length).toBeGreaterThanOrEqual(200);
     for (const character of forbidden) {
       expect(validateProjectCreateText({ code: 'valid', name: `案件${character}ab` })).toEqual({
         ok: false,
@@ -105,6 +110,10 @@ describe('the shared project create text rules', () => {
     expect(isProjectAccountId('0193a000-0000-7000-8000-000000000001')).toBe(true);
     expect(isProjectAccountId('0193A000-0000-7000-8000-000000000001')).toBe(true);
     expect(isProjectAccountId('a\u0000b')).toBe(false);
+    // Anchors: a valid id with a prefix or a suffix is not an id.
+    expect(isProjectAccountId('x0193a000-0000-7000-8000-000000000001')).toBe(false);
+    expect(isProjectAccountId('0193a000-0000-7000-8000-000000000001x')).toBe(false);
+    expect(isProjectAccountId('0193a000-0000-7000-8000-000000000001\n')).toBe(false);
     expect(isProjectAccountId('a\nb')).toBe(false);
     expect(isProjectAccountId('not-a-uuid')).toBe(false);
     for (const value of [42, true, null, [], {}, undefined]) {
