@@ -202,6 +202,23 @@ describe('archived /new route', () => {
   });
 });
 
+describe('open /new route', () => {
+  it('renders NewOrderScreen once for both DRAFT and ACTIVE projects', async () => {
+    signIn('admin');
+    const { default: NewOrderPage } = await import('../apps/web/src/app/p/[project]/new/page.js');
+    await db.update(projects).set({ status: 'DRAFT' }).where(eq(projects.id, ids.project));
+    newOrderScreenCalls.count = 0;
+    await NewOrderPage({ params: Promise.resolve({ project: 'PE-WEB' }) });
+    expect(newOrderScreenCalls.count).toBe(1);
+
+    await db.update(projects).set({ status: 'ACTIVE' }).where(eq(projects.id, ids.project));
+    newOrderScreenCalls.count = 0;
+    await NewOrderPage({ params: Promise.resolve({ project: 'PE-WEB' }) });
+    expect(newOrderScreenCalls.count).toBe(1);
+    await db.update(projects).set({ status: 'DRAFT' }).where(eq(projects.id, ids.project));
+  });
+});
+
 describe('project lifecycle display authority', () => {
   it('exposes the lifecycle panel only to admin, independent of rendered data', async () => {
     const { canSeeProjectLifecycle } = await import('../apps/web/src/components/ProjectLifecycle.js');
