@@ -123,6 +123,7 @@ while True:
             os.write(master, b"zzzz\r")
             receipt_sent = True
         elif mode == "eof":
+            os.write(master, b"\x04")
             os.close(master)
             master_closed = True
             receipt_sent = True
