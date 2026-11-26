@@ -127,7 +127,7 @@ describe('R04 outage answers', () => {
   it('bounds the /api/health probe against a hanging database', async () => {
     const app = appFor(hangingPort, { connect: 5_000 });
     const { body, elapsed } = await timed(() => app.request('/api/health'));
-    expect(body).toEqual({ status: 'ok', app: 'api', port: 3096, db: 'down' });
+    expect(body).toEqual({ status: 'error', app: 'api', port: 3096, db: 'down', code: 'SERVICE_UNAVAILABLE', error: 'システムが一時的に利用できません。数分後に再読み込みしてください' });
     expect(elapsed).toBeLessThan(3_000);
   });
 
@@ -156,12 +156,15 @@ describe('R04 outage answers', () => {
 
   it('reports the real port and the database state on /api/health', async () => {
     const down = appFor(closedPort);
-    const downBody = await (await down.request('/api/health')).json();
-    expect(downBody).toEqual({ status: 'ok', app: 'api', port: 3096, db: 'down' });
+    const downResponse = await down.request('/api/health');
+    expect(downResponse.status).toBe(503);
+    expect(await downResponse.json()).toEqual({ status: 'error', app: 'api', port: 3096, db: 'down', code: 'SERVICE_UNAVAILABLE', error: 'システムが一時的に利用できません。数分後に再読み込みしてください' });
     const { db, pool } = createDatabase(testUrl);
     pools.push(pool);
     const up = createApp({ db, port: 3096 });
-    expect(await (await up.request('/api/health')).json()).toEqual({ status: 'ok', app: 'api', port: 3096, db: 'ok' });
+    const upResponse = await up.request('/api/health');
+    expect(upResponse.status).toBe(200);
+    expect(await upResponse.json()).toEqual({ status: 'ok', app: 'api', port: 3096, db: 'ok' });
   });
 
   it('classifies a statement_timeout cancellation as DB_TIMEOUT and answers it with 503', async () => {

@@ -1209,16 +1209,25 @@ export function createApp({
       return user !== null && canPerform(toActor(user), 'project:read', 'F1', projectId).allowed;
     }
   }));
+  // p7/health: readiness, not just liveness. A database that is down or slower
+  // than the probe deadline answers 503 with status 'error', so a container
+  // healthcheck, the cutover script and any monitor agree. The body is fixed
+  // fields only — never the connection string, host or the driver's message.
+  function healthAnswer(context: Context, state: 'ok' | 'down') {
+    context.header('Cache-Control', 'no-store');
+    return state === 'ok'
+      ? context.json({ status: 'ok', app: 'api', port, db: 'ok' }, 200)
+      : context.json({ status: 'error', app: 'api', port, db: 'down' }, 503);
+  }
   app.get('/api/health', async (context) => {
     if (healthProbe && Date.now() - healthProbe.at < 5_000) {
-      return context.json({ status: 'ok', app: 'api', port, db: healthProbe.state });
+      return healthAnswer(context, healthProbe.state);
     }
     healthProbeInFlight ??= probeDatabase().then((state) => {
       healthProbe = { state, at: Date.now() };
       return state;
     }).finally(() => { healthProbeInFlight = null; });
-    const dbState = await healthProbeInFlight;
-    return context.json({ status: 'ok', app: 'api', port, db: dbState });
+    return healthAnswer(context, await healthProbeInFlight);
   });
 
   // P0 R04: a login answers within loginTimeoutMs. A database that accepts the
