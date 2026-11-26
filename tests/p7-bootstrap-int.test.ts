@@ -43,6 +43,12 @@ def echo_flag(fd):
     except termios.error:
         return None
 
+def icanon_flag(fd):
+    try:
+        return bool(termios.tcgetattr(fd)[3] & termios.ICANON)
+    except termios.error:
+        return None
+
 def read_available(master, out, wait):
     r, _, _ = select.select([master], [], [], wait)
     if not r:
@@ -101,6 +107,7 @@ def run(name):
     while alive and time.time() < deadline:
         out, alive = read_available(master, out, 0.2)
     echo_after = echo_flag(master)
+    icanon_after = icanon_flag(master)
     try:
         _, status = os.waitpid(pid, 0)
     except ChildProcessError:
@@ -118,7 +125,7 @@ def run(name):
     typed_echoed = SUFFIX in text or any(a in text for a in ["zzzz", "yyyy", "xxxx"])
     os.close(master)
     return {"result": result, "status": code, "echoDuringWait": echo_wait,
-            "echoAfter": echo_after, "typedEchoed": typed_echoed, "prompts": prompts}
+            "echoAfter": echo_after, "icanonAfter": icanon_after, "typedEchoed": typed_echoed, "prompts": prompts}
 
 print(json.dumps(run(sys.argv[1])))
 `;
@@ -170,6 +177,12 @@ async function runReceiptReader(steps: Step[], options: { expectedSuffix?: strin
   let destroyed = 0;
   let stream: HiddenInputStream | undefined;
   let prompts = 0;
+  const scheduledTimers: Array<ReturnType<typeof setTimeout>> = [];
+  const clearedTimers: unknown[] = [];
+  const realClearTimeout = globalThis.clearTimeout;
+  const signalNames = ['SIGHUP', 'SIGINT', 'SIGTERM'] as const;
+  const listenersBefore = signalNames.map((name) => process.listenerCount(name));
+  let listenersWhileReading: number[] = [];
   const stdinData: Buffer[] = [];
   const onStdin = (chunk: Buffer) => stdinData.push(chunk);
   const dependencies: HiddenTtyReaderDependencies = {
@@ -179,6 +192,11 @@ async function runReceiptReader(steps: Step[], options: { expectedSuffix?: strin
     },
     configureEcho: (enabled) => {
       echoCalls.push(enabled);
+    },
+    scheduleTimeout: (callback, delay) => {
+      const handle = setTimeout(callback, delay);
+      scheduledTimers.push(handle);
+      return handle;
     },
     createInputStream: (fd) => {
       streamFds.push(fd);
@@ -203,6 +221,10 @@ async function runReceiptReader(steps: Step[], options: { expectedSuffix?: strin
   });
   // Anything on process.stdin must never be consulted for the receipt.
   process.stdin.on('data', onStdin);
+  globalThis.clearTimeout = ((handle: Parameters<typeof clearTimeout>[0]) => {
+    clearedTimers.push(handle);
+    return realClearTimeout(handle);
+  }) as typeof clearTimeout;
   const reader = readDisplayedPasswordConfirmationFromTty(
     expectedSuffix,
     timeoutMs,
@@ -210,6 +232,7 @@ async function runReceiptReader(steps: Step[], options: { expectedSuffix?: strin
       prompts += 1;
       const step = steps.at(prompts - 1) ?? 'silence';
       setTimeout(() => {
+        listenersWhileReading = signalNames.map((name) => process.listenerCount(name));
         if (step === 'silence') return;
         echoAtData.push(echoCalls.at(-1));
         if (step === 'eof') stream?.emit('close');
@@ -219,10 +242,16 @@ async function runReceiptReader(steps: Step[], options: { expectedSuffix?: strin
     dependencies
   );
   const outcome = await Promise.race([reader, guard]);
+  globalThis.clearTimeout = realClearTimeout;
   clearTimeout(timeoutHandle);
   process.stdin.off('data', onStdin);
   return {
     outcome,
+    listenersBefore,
+    listenersWhileReading,
+    listenersAfter: signalNames.map((name) => process.listenerCount(name)),
+    scheduledTimers,
+    clearedTimers,
     elapsedMs: Date.now() - startedAt,
     prompts,
     echoCalls,
@@ -607,6 +636,34 @@ describe('bootstrap admin real database behavior', () => {
     }
   });
 
+  it('starts the CLI with node itself, not through the tsx wrapper that does not forward signals', async () => {
+    const { readFileSync } = await import('node:fs');
+    const script = (JSON.parse(readFileSync('package.json', 'utf8')) as { scripts: Record<string, string> }).scripts['db:bootstrap-admin'];
+    expect(script).toBe('node --import tsx scripts/bootstrap-admin.ts');
+  });
+
+  it('removes its signal handlers and cancels its timeout after every outcome', async () => {
+    const outcomes: Array<{ name: string; steps: Step[]; timeoutMs: number }> = [
+      { name: 'success', steps: [{ line: 'aB3d' }], timeoutMs: 500 },
+      { name: 'wrong receipt', steps: [{ line: 'zzzz' }, { line: 'zzzz' }, { line: 'zzzz' }], timeoutMs: 500 },
+      { name: 'EOF', steps: ['eof'], timeoutMs: 500 },
+      { name: 'timeout', steps: ['silence'], timeoutMs: 80 }
+    ];
+    for (const item of outcomes) {
+      const run = await runReceiptReader(item.steps, { timeoutMs: item.timeoutMs });
+      // While a prompt is waiting, exactly one handler per signal is registered (so the test can tell).
+      expect(run.listenersWhileReading, `${item.name}: handlers registered while reading`)
+        .toEqual(run.listenersBefore.map((count) => count + 1));
+      // After the reader returns, nothing it registered is left on the process.
+      expect(run.listenersAfter, `${item.name}: handlers removed afterwards`).toEqual(run.listenersBefore);
+      // Every timeout it scheduled was cancelled, so a finished reader cannot fire later.
+      expect(run.scheduledTimers.length, `${item.name}: one timeout per prompt`).toBe(run.prompts);
+      for (const handle of run.scheduledTimers) {
+        expect(run.clearedTimers, `${item.name}: timeout cancelled`).toContain(handle);
+      }
+    }
+  });
+
   it('reads the receipt from the controlling terminal and never from stdin, under a real pty', async () => {
     const cases = ['accept', 'wrong', 'eof', 'timeout', 'stdin-only', 'sighup', 'sigint', 'sigterm'] as const;
     type PtyRow = {
@@ -614,6 +671,7 @@ describe('bootstrap admin real database behavior', () => {
       status: number;
       echoDuringWait: boolean | null;
       echoAfter: boolean | null;
+      icanonAfter: boolean | null;
       typedEchoed: boolean;
       prompts: number | null;
     };
@@ -629,6 +687,7 @@ describe('bootstrap admin real database behavior', () => {
     for (const name of cases) {
       expect(rows[name]?.echoDuringWait, `${name}: echo off while waiting`).toBe(false);
       expect(rows[name]?.echoAfter, `${name}: echo restored at the end`).toBe(true);
+      expect(rows[name]?.icanonAfter, `${name}: line editing (icanon) restored at the end`).toBe(true);
       expect(rows[name]?.typedEchoed, `${name}: typed receipt not echoed`).toBe(false);
     }
     expect(rows.accept).toMatchObject({ result: 'true', status: 0, prompts: 1 });

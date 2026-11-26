@@ -1,7 +1,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { openSync, writeSync } from 'node:fs';
+import { closeSync, openSync, writeSync } from 'node:fs';
 import tty from 'node:tty';
 import { generateInitialPassword, hashPassword } from '../apps/api/src/password.js';
 import { parseDisplayName, parseUsername } from '../apps/api/src/user-routes.js';
@@ -229,8 +229,31 @@ function safeTargetLine(target: ParsedDatabaseTarget): string {
   return `あて先 host=${target.host} port=${target.port} database=${target.database} password=***`;
 }
 
+// stty acts on a descriptor opened before echo went off, so that restoring echo still
+// works when the controlling terminal was lost in between (the session leader or a
+// wrapper such as npm was killed by the same SIGHUP and `/dev/tty` no longer opens).
+let echoDescriptor: number | null = null;
+
 function configureTtyEcho(enabled: boolean): void {
-  spawnSync('stty', ['-F', '/dev/tty', enabled ? 'echo' : '-echo'], { stdio: 'ignore' });
+  if (!enabled && echoDescriptor === null) {
+    try {
+      echoDescriptor = openSync('/dev/tty', 'r+');
+    } catch {
+      echoDescriptor = null;
+    }
+  }
+  const flag = enabled ? 'echo' : '-echo';
+  // detached: stty leaves our process group, so a repeated group signal cannot kill it mid-restore.
+  if (echoDescriptor !== null) spawnSync('stty', [flag], { stdio: [echoDescriptor, 'ignore', 'ignore'], detached: true });
+  else spawnSync('stty', ['-F', '/dev/tty', flag], { stdio: 'ignore' });
+  if (enabled && echoDescriptor !== null) {
+    try {
+      closeSync(echoDescriptor);
+    } catch {
+      // Already closed.
+    }
+    echoDescriptor = null;
+  }
 }
 
 async function readHiddenLineFromTty(
@@ -274,11 +297,24 @@ async function readHiddenLineFromTty(
     // Nothing is written at this point, so restoring echo and re-raising is enough.
     for (const signal of ['SIGHUP', 'SIGINT', 'SIGTERM'] as const) {
       const handler = () => {
+        // Restore the line discipline (icanon) as well as echo: re-raising the
+        // signal kills the process with the default action, which never resets raw mode.
+        if (input && rawMode) {
+          try {
+            input.setRawMode(false);
+          } catch {
+            // Best effort; echo is restored next.
+          }
+        }
         configureEcho(true);
+        // Stay registered until the terminal is restored: a wrapper (npm) may forward the
+        // same signal a second time, and a removed handler would let that one kill the
+        // process before the restore above finished. The default action runs only now.
+        process.off(signal, handler);
         process.kill(process.pid, signal);
       };
       signalHandlers.set(signal, handler);
-      process.once(signal, handler);
+      process.on(signal, handler);
     }
     try {
       const fd = openTty();
