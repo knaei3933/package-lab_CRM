@@ -82,6 +82,7 @@ import pty
 import re
 import select
 import sys
+import time
 
 database = sys.argv[1]
 mode = sys.argv[2]
@@ -119,6 +120,7 @@ while True:
     if "残り時間".encode("utf-8") in output:
         prompt_seen = True
     if password_seen and prompt_seen and not receipt_sent:
+        time.sleep(0.2)
         if mode == "accept":
             os.write(master, match.group(1)[-4:] + b"\r")
             receipt_sent = True
