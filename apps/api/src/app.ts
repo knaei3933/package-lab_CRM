@@ -224,7 +224,7 @@ interface FilmOrderCursor {
 }
 
 /** Accept the timestamp shapes PostgreSQL emits and common ISO-8601 input. */
-const FILM_ORDER_CURSOR_TIMESTAMP = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}(?::?\d{2})?)$/;
+const FILM_ORDER_CURSOR_TIMESTAMP = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.(\d{1,6}))?(Z|[+-]\d{2}(?::?\d{2})?)$/;
 
 /**
  * `new Date` is deliberately permissive about non-existent calendar dates and
@@ -240,15 +240,17 @@ function isPostgreSqlTimestamptzText(value: string): boolean {
   const hour = Number(value.slice(11, 13));
   const minute = Number(value.slice(14, 16));
   const second = Number(value.slice(17, 19));
-  const fractionText = value.slice(20).match(/^\.(\d{1,6})/)?.[1] ?? '0';
+  const fractionText = match[1] ?? '0';
   const fraction = Number(fractionText.padEnd(6, '0'));
   if (year < 1 || month < 1 || month > 12 || day < 1) return false;
-  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const isLeapYear = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const daysInMonth = [31, isLeapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]!;
   if (day > daysInMonth) return false;
-  if (hour === 24) return minute === 0 && second === 0 && fraction === 0;
-  if (hour > 23 || minute > 59 || second > 59) return false;
+  if (minute > 59 || second > 59) return false;
+  if (hour > 24) return false;
+  if (hour === 24 && !(minute === 0 && second === 0 && fraction === 0)) return false;
 
-  const zone = value.match(/(?:Z|[+-]\d{2}(?::?\d{2})?)$/)?.[0] ?? '';
+  const zone = match[2]!;
   if (zone === 'Z') return true;
   const offsetMatch = zone.match(/^([+-])(\d{2})(?::?(\d{2}))?$/);
   if (!offsetMatch) return false;

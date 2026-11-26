@@ -10,6 +10,29 @@ if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) {
 }
 
 const { db, pool } = createDatabase(databaseUrl);
+
+/** Read only: ask this shared database what it accepts for one cursor timestamp. */
+async function postgresAcceptsTimestamptz(value: string): Promise<boolean> {
+  try {
+    await db.execute(sql`select ${value}::timestamptz`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Cursor checks that intentionally stayed narrower than PostgreSQL after the
+ * first fix. These were already 422 before that fix and must not grow.
+ */
+function legacyCursorCheckRejects(value: string): boolean {
+  const cursorRegex = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}(?::?\d{2})?)$/;
+  if (!cursorRegex.test(value)) return true;
+  if (Number(value.slice(17, 19)) === 60) return true;
+  const fraction = value.match(/\.(\d+)/)?.[1];
+  return (fraction?.length ?? 0) > 6;
+}
+
 const ids = {
   admin: uuidv7(),
   staff: uuidv7(),
@@ -74,7 +97,33 @@ const POSTGRES_CURSOR_BOUNDARY: ReadonlyArray<{ value: string; postgresAccepts: 
   { value: '2026-11-02 25:00:00+00', postgresAccepts: false },
   { value: '2026-11-02 00:00:60+00', postgresAccepts: true },
   { value: '2026-11-02 00:00:00+99', postgresAccepts: false },
-  { value: '2026-11-02 00:00:00+00:60', postgresAccepts: false }
+  { value: '2026-11-02 00:00:00+00:60', postgresAccepts: false },
+  // Third-round additions: leap-century, minute 60, and the full 24:00 surface.
+  { value: '1900-02-29 00:00:00+00', postgresAccepts: false },
+  { value: '2100-02-29 00:00:00+00', postgresAccepts: false },
+  { value: '0100-02-29 00:00:00+00', postgresAccepts: false },
+  { value: '2000-02-29 00:00:00+00', postgresAccepts: true },
+  { value: '2400-02-29 00:00:00+00', postgresAccepts: true },
+  { value: '2026-11-02 23:60:00+00', postgresAccepts: false },
+  { value: '2026-11-02 23:59:60+00', postgresAccepts: true },
+  { value: '2026-11-02 24:00:00+15:59', postgresAccepts: true },
+  { value: '2026-11-02 24:00:00-15:59', postgresAccepts: true },
+  { value: '2026-11-02 24:00:00+09', postgresAccepts: true },
+  { value: '2026-11-02 24:00:00+0900', postgresAccepts: true },
+  { value: '2026-11-02 24:00:00Z', postgresAccepts: true },
+  { value: '2026-11-02 24:00:00+16', postgresAccepts: false },
+  { value: '2026-11-02 24:00:00+16:00', postgresAccepts: false },
+  { value: '2026-11-02 24:00:00+1600', postgresAccepts: false },
+  { value: '2026-11-02 24:00:00+15:60', postgresAccepts: false },
+  { value: '2026-11-02 24:00:00-16', postgresAccepts: false },
+  { value: '2026-11-02 24:00:00+0560', postgresAccepts: false },
+  { value: '2026-11-02 24:00:00.000001+00', postgresAccepts: false },
+  { value: '2026-11-02 24:00:00.5+00', postgresAccepts: false },
+  { value: '2026-11-02 24:00:00.000000+00', postgresAccepts: true },
+  // Established narrowing: lowercase separators/zones and one-digit offsets.
+  { value: '2026-11-02t00:00:00+00', postgresAccepts: true },
+  { value: '2026-11-02T00:00:00z', postgresAccepts: true },
+  { value: '2026-11-02T00:00:00+5:30', postgresAccepts: true }
 ];
 
 function cursorForCreatedAt(createdAt: string): string {
@@ -486,33 +535,25 @@ describe('p7 project film order listing', () => {
 
   it('matches the measured PostgreSQL timestamp boundary without a server error', async () => {
     const app = createApp({ db });
-    const statuses: Array<{ value: string; status: number }> = [];
+    const statuses: Array<{ value: string; postgresAccepts: boolean; status: number }> = [];
     for (const boundary of POSTGRES_CURSOR_BOUNDARY) {
+      const actualPostgresAccepts = await postgresAcceptsTimestamptz(boundary.value);
+      // The table is generated from the database, not trusted as a fixture.
+      expect(actualPostgresAccepts, boundary.value).toBe(boundary.postgresAccepts);
       const response = await app.request(
         `/api/projects/${ids.project}/film-supply-orders?limit=5&order=desc&cursor=${encodeURIComponent(cursorForCreatedAt(boundary.value))}`,
         get(tokens.staff!, '')
       );
-      statuses.push({ value: boundary.value, status: response.status });
-      if (response.status !== 422) {
-        // Discard the body before the next request; only the response code
-        // participates in this contract table.
-        await response.text();
-      }
+      statuses.push({ value: boundary.value, postgresAccepts: actualPostgresAccepts, status: response.status });
+      // Every response body is drained; the contract table uses response
+      // codes only.
+      await response.text();
     }
     for (const boundary of POSTGRES_CURSOR_BOUNDARY) {
-      const status = statuses.find((entry) => entry.value === boundary.value)!.status;
-      // Keep cursor checks that already rejected a shape before this fix; all
-      // PostgreSQL-rejected shapes become 422, never 500.
-      const currentSyntaxAllows = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}(?::?\d{2})?)$/.test(boundary.value);
-      // JS's own parser rejects several ISO spellings that PostgreSQL accepts
-      // (notably +00). Preserve those established 200 cases explicitly.
-      // Existing checks reject second 60 before PostgreSQL (which accepts it
-      // as a leap-second-style carry); keep that established 422.
-      const second = Number(boundary.value.slice(17, 19));
-      const legacyCursorAccepts = currentSyntaxAllows && second <= 59;
-      const expected = boundary.postgresAccepts && legacyCursorAccepts ? 200 : 422;
-      expect(status, boundary.value).toBe(expected);
-      expect(status, boundary.value).not.toBe(500);
+      const result = statuses.find((entry) => entry.value === boundary.value)!;
+      const expected = result.postgresAccepts && !legacyCursorCheckRejects(boundary.value) ? 200 : 422;
+      expect(result.status, boundary.value).toBe(expected);
+      expect(result.status, boundary.value).not.toBe(500);
     }
   });
 
