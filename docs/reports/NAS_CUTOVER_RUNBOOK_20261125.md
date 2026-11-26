@@ -5,7 +5,7 @@
 ## 0. 対象と安全の基本
 
 - コード起点は切りかえ用に検収されたコミット/成果物を `CUTOVER_RELEASE_TARGET` として記録して使う。本 fix 作業のブランチは `p7/cutover` である。統合後の最終承認対象と同一でなければ実行しない。
-- `scripts/nas-cutover.sh` と `scripts/nas-cutover-rollback.sh` は既定が DRYRUN である。変更する実行の道は `--apply` と、あて先 DB 名/文書パスを打ちこむ確認を両方満たすときだけ動く。確認をとばす旗は追加していない。
+- `scripts/nas-cutover.sh` と `scripts/nas-cutover-rollback.sh` は既定が DRYRUN である。変更する実行の道は `--apply` と、あて先 DB 名/文書パスを打ちこむ確認を両方満たすときだけ動く。確認をとばす旗は追加していない（`--ack-backup-warning` は backup health の warning を人が確かめたと示すだけで、`--confirm-db` の代わりにならない）。
 - 保護名は percent-decode と前後空白除去のうえ、大文字小文字を区別しないで `kanei_crm_mvp`、`kanei_crm_mvp_test`、`postgres`、`template0`、`template1` と比較する。DB名に空白・制御文字、URL query、`postgres://`/`postgresql://`以外のschemeは使えない。共通検査は `scripts/nas-cutover-common.sh` である。
 - DBを変える `migrate` と `full` の apply は、必ず文書preflight・migration形一致・backup health の後にのみ進む。`BACKUP_MAX_AGE_HOURS` 内の古い成功でも health は通る。書きこみ停止後の backup であることの判定は script の外で代表基準に従う。
 - この補助scriptは Docker・systemd・cron・DNS・既存 Caddy を変更しない。Docker起動・traffic切替は operator が各停止点で代表承認に従って行う。
@@ -87,9 +87,9 @@ set -a; . "$BACKUP_ENV"; set +a
 
 事実: health は `BACKUP_MAX_AGE_HOURS`（既定26）内の最新成功を通す。書きこみ停止後に取得した backup であるかは見ない。オーナー基準が未決なら migration apply 禁止。
 
-失敗: 新成功印を作らず `last-attempt.json` に理由を残す。`retention_cleanup_failed` や `publication_cleanup_failed` は失敗状態として扱い、手動確認まで切りかえ禁止。古いbackupを消さない。
+失敗: 新成功印を作らず `last-attempt.json` に理由を残す。ただし `retention_cleanup_failed` と `publication_cleanup_failed` は例外で、公開と成功印は済んでいる（`last-success.json` は書かれる）。`backup-health-check.sh` はこの 2 つを warning にして通す（終了 0）。切りかえの前に人がbackupの置き場を確かめる。古いbackupを消さない。
 
-`backup-kanei.sh` の終了コード 3 は、検証済み backup の保持だけが失敗したときである。この場合も新成功印を作らず、手動確認まで切りかえ禁止である。
+`backup-kanei.sh` の終了コード 3 は、検証済み backup の保持だけが失敗したときである。この場合は成功印が書かれており、health は warning（`warning: latest backup cleanup failed (...)`）で通る。`nas-cutover.sh` の backup 段は、この warning が出ると止まる（終了 2）。人が置き場を確かめたあと、`--apply --confirm-db ... --ack-backup-warning` をつけて同じコマンドを再実行したときだけ先へ進む。この旗は確認の代わりにはならず、`--confirm-db` も引きつづき必要である。
 
 ## 5. 文書置き場
 

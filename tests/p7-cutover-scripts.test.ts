@@ -585,6 +585,40 @@ describe('NAS cutover scripts', () => {
     expect(existsSync(path.join(work, 'health-calls.tsv'))).toBe(false);
   });
 
+  it('stops at a backup health warning until a person acknowledges it, then continues', async () => {
+    const work = path.join(root, 'health-warning');
+    // Same line the real backup-health-check.sh prints for retention_cleanup_failed (rc=0).
+    const bin = addStubBin(work, 'backup-health-check.sh', `echo called >> ${path.join(work, 'health-calls.tsv')}\necho 'warning: latest backup cleanup failed (retention_cleanup_failed); the published backup remains' >&2\necho "backup health: passed"\n`);
+    prepareFakeCutover(work);
+    const env = baseEnv({ __root: work, PATH: `${bin}:${process.env.PATH}` });
+    const failure = await expectFailure(
+      execFileAsync(cutover, ['full', '--apply', '--confirm-db', scratchDb], { cwd: repo, env, timeout: 60_000 }),
+      /backup health passed with a warning; stopping/
+    );
+    expect(failure.code).toBe(2);
+    // The migration stage never ran: no schema report was written.
+    expect(readdirSync(path.join(work, 'report')).filter(name => name.startsWith('schema-preflight-'))).toHaveLength(0);
+    const acknowledged = await execFileAsync(cutover, ['backup', '--apply', '--confirm-db', scratchDb, '--ack-backup-warning'], { cwd: repo, env, timeout: 60_000 });
+    expect(`${acknowledged.stdout}\n${acknowledged.stderr}`).toMatch(/warning acknowledged by --ack-backup-warning/);
+    expect(readFileSync(path.join(work, 'health-calls.tsv'), 'utf8').trim().split('\n')).toHaveLength(2);
+  });
+
+  it('does not let --ack-backup-warning replace the destination confirmation or hide a health failure', async () => {
+    const work = path.join(root, 'health-warning-ack-limits');
+    const bin = addStubBin(work, 'backup-health-check.sh', 'echo "success age is 99 hours" >&2\nexit 1\n');
+    prepareFakeCutover(work);
+    const env = baseEnv({ __root: work, PATH: `${bin}:${process.env.PATH}` });
+    await expectFailure(
+      execFileAsync(cutover, ['backup', '--apply', '--ack-backup-warning'], { cwd: repo, env }),
+      /confirmation database name does not match/
+    );
+    const failure = await expectFailure(
+      execFileAsync(cutover, ['backup', '--apply', '--confirm-db', scratchDb, '--ack-backup-warning'], { cwd: repo, env }),
+      /success age is 99 hours/
+    );
+    expect(failure.code).toBe(1);
+  });
+
   it('applies migrations only to the confirmed scratch destination and verifies the journal count', async () => {
     const work = path.join(root, 'apply');
     const healthBin = addStubBin(work, 'backup-health-check.sh', 'echo "backup health: passed"\n');

@@ -14,7 +14,7 @@ PATH="$PATH:$repo_root/scripts"
 
 usage() {
   cat >&2 <<'EOF'
-usage: nas-cutover.sh [full|backup|preflight|migrate|documents] [--apply --confirm-db TARGET_DB]
+usage: nas-cutover.sh [full|backup|preflight|migrate|documents] [--apply --confirm-db TARGET_DB [--ack-backup-warning]]
 
 Required environment:
   DATABASE_URL          target database URL without a query string
@@ -28,6 +28,11 @@ Optional:
   CUTOVER_MIN_FREE_MB   default 1024
   BACKUP_MAX_AGE_HOURS  backup-health maximum age
   CUTOVER_REPORT_DIR    existing report directory; required by --apply
+
+backup-health-check.sh may pass with a warning (for example
+retention_cleanup_failed: the backup was published and verified but old files
+were not pruned). The backup stage then stops. After a person has checked the
+backup directories, rerun with --ack-backup-warning to continue.
 
 Without --apply nothing is created, written, migrated, or connected.
 Every migrate/full apply runs document and migration-shape preflight, then
@@ -48,9 +53,11 @@ shift || true
 
 apply=false
 confirm_db=''
+ack_backup_warning=false
 while (( "$#" > 0 )); do
   case "$1" in
     --apply) apply=true; shift ;;
+    --ack-backup-warning) ack_backup_warning=true; shift ;;
     --confirm-db)
       (( "$#" >= 2 )) || die '--confirm-db requires the target database name'
       confirm_db=$2; shift 2 ;;
@@ -203,9 +210,23 @@ check_path 'CUTOVER_REPORT_DIR' "$CUTOVER_REPORT_DIR"
 [[ -w "$CUTOVER_REPORT_DIR" ]] || die 'CUTOVER_REPORT_DIR is not writable'
 
 backup_health() {
+  local err rc=0
+  err=$(mktemp) || die 'cannot create a temporary file for backup health output'
   BACKUP_ROOT="$BACKUP_ROOT" BACKUP_SECONDARY_ROOT="$BACKUP_SECONDARY_ROOT" \
     BACKUP_STATE_DIR="$BACKUP_STATE_DIR" \
-    backup-health-check.sh
+    backup-health-check.sh 2> "$err" || rc=$?
+  cat "$err" >&2
+  local warned=false
+  grep -q '^warning:' "$err" && warned=true
+  rm -f "$err"
+  (( rc == 0 )) || exit "$rc"
+  if [[ "$warned" == true ]]; then
+    if [[ "$ack_backup_warning" == true ]]; then
+      echo 'backup health warning acknowledged by --ack-backup-warning (a person checked the backup)' >&2
+    else
+      die 'backup health passed with a warning; stopping. Check the backup directories by hand, then rerun with --ack-backup-warning'
+    fi
+  fi
 }
 
 run_migration() {
