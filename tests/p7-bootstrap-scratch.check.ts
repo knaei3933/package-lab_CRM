@@ -98,6 +98,7 @@ if pid == 0:
 output = b""
 password_seen = False
 receipt_sent = False
+prompt_seen = False
 master_closed = False
 password_pattern = re.compile(rb"(?m)([A-Za-z0-9_-]{24})\r?\n")
 while True:
@@ -115,7 +116,9 @@ while True:
     match = password_pattern.search(output)
     if match and not password_seen:
         password_seen = True
-    if password_seen and not receipt_sent:
+    if "残り時間".encode("utf-8") in output:
+        prompt_seen = True
+    if password_seen and prompt_seen and not receipt_sent:
         if mode == "accept":
             os.write(master, match.group(1)[-4:] + b"\r")
             receipt_sent = True
@@ -138,6 +141,9 @@ else:
 text = output.decode("utf-8", "replace")
 suffix = match.group(1)[-4:] if match else b""
 receipt_echo_count = output.count(re.escape(suffix)) if suffix else 0
+prompt_bytes = "残り時間".encode("utf-8")
+prompt_position = output.find(prompt_bytes)
+receipt_echo_after_prompt = bool(suffix and prompt_position >= 0 and output.find(re.escape(suffix), prompt_position + len(prompt_bytes)) >= 0)
 target_lines = [line for line in text.splitlines() if line.startswith("あて先 host=")]
 password_lines = len(re.findall(rb"(?m)^[A-Za-z0-9_-]{24}\r?$", output))
 print(json.dumps({
@@ -145,6 +151,7 @@ print(json.dumps({
     "passwordLines": password_lines,
     "targetLine": target_lines[0] if target_lines else None
     , "receiptEchoCount": receipt_echo_count
+    , "receiptEchoAfterPrompt": receipt_echo_after_prompt
 }))
 `;
 
@@ -166,6 +173,7 @@ async function runInteractive(
     passwordLines: number;
     targetLine: string | null;
     receiptEchoCount: number;
+    receiptEchoAfterPrompt: boolean;
   };
 }
 
@@ -231,7 +239,7 @@ describe('bootstrap admin against isolated scratch databases', () => {
     const answer = await runInteractive(migratedDb, 'accept');
     expect(answer.status).toBe(0);
     expect(answer.passwordLines).toBe(1);
-    expect(answer.receiptEchoCount).toBeLessThanOrEqual(1);
+    expect(answer.receiptEchoAfterPrompt).toBe(false);
     expect(answer.targetLine).toBe(
       `あて先 host=127.0.0.1 port=5434 database=${migratedDb} password=***`
     );

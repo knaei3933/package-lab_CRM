@@ -1,4 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { openSync, writeSync } from 'node:fs';
 import tty from 'node:tty';
 import { generateInitialPassword, hashPassword } from '../apps/api/src/password.js';
@@ -205,6 +206,10 @@ function safeTargetLine(target: ParsedDatabaseTarget): string {
   return `あて先 host=${target.host} port=${target.port} database=${target.database} password=***`;
 }
 
+function configureTtyEcho(enabled: boolean): void {
+  spawnSync('stty', ['-F', '/dev/tty', enabled ? 'echo' : '-echo'], { stdio: 'ignore' });
+}
+
 async function readHiddenLineFromTty(timeoutMs: number): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     let input: tty.ReadStream | null = null;
@@ -212,6 +217,7 @@ async function readHiddenLineFromTty(timeoutMs: number): Promise<string> {
     let settled = false;
     let answer = '';
     let timer: ReturnType<typeof setTimeout> | undefined;
+    configureTtyEcho(false);
 
     const finish = (kind: 'ok' | 'eof' | 'timeout' | 'tty' | 'shape', value?: string) => {
       if (settled) return;
@@ -227,6 +233,7 @@ async function readHiddenLineFromTty(timeoutMs: number): Promise<string> {
         }
         input.destroy();
       }
+      configureTtyEcho(true);
       if (kind === 'ok' && value !== undefined) resolve(value);
       else reject(new DisplayedPasswordConfirmationError(kind));
     };
