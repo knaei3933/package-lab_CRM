@@ -548,6 +548,60 @@ describe('archived project write guard', () => {
   });
 });
 
+describe('project lock wait budget', () => {
+  it('a write held beyond one second answers the existing busy contract, then succeeds after release', async () => {
+    await pool.query("update projects set status = 'DRAFT' where id = $1", [ids.project]);
+    await pool.query('delete from seven_purchase_orders where project_id = $1', [ids.project]);
+    const client = await pool.connect();
+    let released = false;
+    let releasePromise = Promise.resolve();
+    const release = (action: 'commit' | 'rollback') => {
+      if (released) return releasePromise;
+      released = true;
+      releasePromise = (async () => {
+        try { await client.query(action); } finally { client.release(); }
+      })();
+      return releasePromise;
+    };
+    try {
+      await client.query('begin');
+      await client.query('select pg_advisory_xact_lock($1)', [projectAdvisoryKey(ids.project)]);
+      let releaseTimer: NodeJS.Timeout | undefined;
+      let deadlineTimer: NodeJS.Timeout | undefined;
+      let deadlineReject: ((reason?: unknown) => void) | undefined;
+      const started = Date.now();
+      const request = post('admin', `/api/projects/${ids.project}/seven-purchase-orders`, { poNumber: `LOCK-BUSY-${tag()}` });
+      const deadline = new Promise<never>((_, reject) => {
+        deadlineReject = reject;
+        deadlineTimer = setTimeout(() => deadlineReject?.(new Error('project lock waited past the 2.2s test budget')), 2_200);
+      });
+      releaseTimer = setTimeout(() => { void release('rollback'); }, 1_500);
+      try {
+        const answer = await Promise.race([request, deadline]);
+        const elapsed = Date.now() - started;
+        expect(answer.status).toBe(429);
+        expect(answer.headers.get('retry-after')).toBe('1');
+        expect(answer.body).toMatchObject({ code: 'TOO_MANY_REQUESTS' });
+        expect(elapsed).toBeGreaterThanOrEqual(900);
+        expect(elapsed).toBeLessThan(2_200);
+      } finally {
+        if (deadlineTimer) clearTimeout(deadlineTimer);
+        if (releaseTimer) clearTimeout(releaseTimer);
+        deadline.catch(() => undefined);
+        await release('rollback');
+      }
+      const retry = await post('admin', `/api/projects/${ids.project}/seven-purchase-orders`, { poNumber: `LOCK-BUSY-RETRY-${tag()}` });
+      expect(retry.status).toBe(201);
+      const stored = await pool.query('select count(*)::int as n from seven_purchase_orders where project_id = $1', [ids.project]);
+      expect(stored.rows[0].n).toBe(1);
+    } finally {
+      await release('rollback');
+      await pool.query('delete from seven_purchase_orders where project_id = $1', [ids.project]);
+      await pool.query("update projects set status = 'DRAFT' where id = $1", [ids.project]);
+    }
+  }, 8_000);
+});
+
 describe('activation account and race rules', () => {
   it('the isActive refusal says what the field controls, not project-name input', async () => {
     const answer = await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: 'false' });
@@ -603,7 +657,7 @@ describe('archived resolver-family sweep', () => {
     await db.insert(makerPurchaseOrders).values({ id: makerPoId, filmSupplyOrderId: orderId, snapshot: { orderId }, snapshotSha256: 'a'.repeat(64), status: 'MAKER_PO_SENT_MANUALLY', ceoApprovedByUserId: ids.admin, ceoApprovedAt: now, createdByUserId: ids.admin, createdAt: now, updatedAt: now } as any);
     await db.insert(makerPoEvents).values({ id: makerEventId, makerPurchaseOrderId: makerPoId, eventType: 'SEND_EVIDENCE_REGISTERED', verificationStatus: 'VERIFIED', recordedByUserId: ids.admin, recordedAt: now } as any);
     expect((await patch('admin', `/api/projects/${ids.project}/activation`, { isActive: false })).status).toBe(200);
-    const routes: Array<['POST' | 'PATCH' | 'DELETE', string, unknown]> = [
+    const routes: Array<['POST' | 'PATCH' | 'PUT' | 'DELETE', string, unknown]> = [
       ['POST', `/api/projects/${ids.project}/seven-purchase-orders`, { poNumber: 'SWEEP' }],
       ['POST', `/api/seven-purchase-orders/${sevenPoId}/register-official`, {}],
       ['POST', `/api/projects/${ids.project}/pre-order-references`, { code: 'SWEEP' }],
@@ -611,6 +665,7 @@ describe('archived resolver-family sweep', () => {
       ['POST', `/api/pre-order-references/${preOrderId}/promote-official`, {}],
       ['POST', `/api/projects/${ids.project}/film-supply-orders`, { paymentTerms: 'undetermined' }],
       ['PATCH', `/api/film-supply-orders/${orderId}/payment-terms`, {}],
+      ['PATCH', `/api/film-supply-orders/${orderId}/delivery-dates`, {}],
       ['POST', `/api/film-supply-orders/${orderId}/lines`, {}],
       ['POST', `/api/film-supply-orders/${orderId}/deliveries`, {}],
       ['POST', `/api/film-supply-orders/${orderId}/transitions`, {}],
@@ -627,6 +682,7 @@ describe('archived resolver-family sweep', () => {
       ['POST', `/api/projects/${ids.project}/documents`, {}],
       ['POST', `/api/documents/${documentId}/verify`, {}],
       ['POST', `/api/seven-purchase-orders/${sevenPoId}/verification-checklist`, {}],
+      ['PUT', `/api/seven-purchase-orders/${sevenPoId}/order-facts`, {}],
       ['POST', `/api/seven-purchase-orders/${sevenPoId}/supply-orders`, {}],
       ['POST', `/api/film-supply-orders/${orderId}/artwork-revisions`, {}],
       ['POST', `/api/artwork-revisions/${revisionId}/approvals`, {}],

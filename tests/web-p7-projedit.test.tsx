@@ -22,6 +22,7 @@ const CANARY = 'PROJECTEDIT-CANARY';
 let app: ReturnType<typeof createApp>;
 const jar = vi.hoisted(() => ({ session: '' as string | null }));
 const seen = vi.hoisted(() => ({ requests: [] as Array<{ path: string; method: string; headers: Record<string, string> }> }));
+const newOrderScreenCalls = vi.hoisted(() => ({ count: 0 }));
 const revalidatePath = vi.hoisted(() => vi.fn());
 vi.mock('next/headers', () => ({
   cookies: async () => ({
@@ -35,6 +36,12 @@ vi.mock('next/navigation', () => ({
   usePathname: () => '/dashboard',
   useRouter: () => ({ refresh: () => undefined, replace: () => undefined }),
   useSearchParams: () => new URLSearchParams()
+}));
+vi.mock('../apps/web/src/screens/NewOrderScreen.js', () => ({
+  NewOrderScreen: () => {
+    newOrderScreenCalls.count += 1;
+    return null;
+  }
 }));
 
 const api = await import('../apps/web/src/lib/api.js');
@@ -112,7 +119,7 @@ beforeAll(async () => {
   }) as typeof fetch;
 });
 
-beforeEach(() => { revalidatePath.mockClear(); seen.requests = []; });
+beforeEach(() => { revalidatePath.mockClear(); seen.requests = []; newOrderScreenCalls.count = 0; });
 afterAll(async () => { await pool.end(); });
 
 describe('project master server actions (real API)', () => {
@@ -176,6 +183,22 @@ describe('archived progress has no write entries', () => {
     expect(html).not.toContain('href="/p/PE/new"');
     expect(html).not.toContain('セブン化学発注書を登録');
     expect(html).not.toMatch(/href="\/p\/PE\//);
+  });
+});
+
+describe('archived /new route', () => {
+  it('renders the read-only overview instead of the new-order screen', async () => {
+    signIn('admin');
+    await db.update(projects).set({ status: 'ARCHIVED' }).where(eq(projects.id, ids.project));
+    const { default: NewOrderPage } = await import('../apps/web/src/app/p/[project]/new/page.js');
+    const out = await html(await NewOrderPage({ params: Promise.resolve({ project: 'PE-WEB' }) }));
+    expect(newOrderScreenCalls.count).toBe(0);
+    expect(out).toContain('案件の名前と使用状態');
+    expect(out).toContain('使用を再開する');
+    expect(out).not.toContain('name="poNumber"');
+    expect(out).not.toContain('name="paymentTerms"');
+    expect(out).not.toContain('発注を作成して照合済みにする');
+    await db.update(projects).set({ status: 'DRAFT' }).where(eq(projects.id, ids.project));
   });
 });
 
