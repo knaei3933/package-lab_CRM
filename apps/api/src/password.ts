@@ -4,6 +4,14 @@ import { promisify } from 'node:util';
 const scrypt = promisify(scryptCallback);
 const KEY_LENGTH = 64;
 
+/**
+ * The one-time password shape used by account creation and this bootstrap tool.
+ * Callers own display: never send it to logs, persistence, or audit state.
+ */
+export function generateInitialPassword(): string {
+  return Buffer.from(randomBytes(18)).toString('base64url');
+}
+
 export async function hashPassword(password: string): Promise<string> {
   const salt = randomBytes(16);
   const key = await scrypt(password, salt, KEY_LENGTH) as Buffer;

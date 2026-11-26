@@ -1,11 +1,10 @@
 import type { Context, Hono } from 'hono';
-import { randomBytes } from 'node:crypto';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import { projectAssignments, sessions, users } from '@kanei/db/schema';
 import { uuidv7 } from '@kanei/db';
 import { canPerform, MANAGEABLE_USER_ROLES, type UserRole } from '@kanei/core';
 import { getSessionUser, ROLE_AWARE_SESSION_PREFIX, sessionTokenHashForRole, toActor, type AppDatabase } from './auth.js';
-import { hashPassword } from './password.js';
+import { generateInitialPassword, hashPassword } from './password.js';
 import type { AuditInput } from './p2-routes.js';
 
 /**
@@ -73,7 +72,7 @@ function publicUser(row: UserView) {
   };
 }
 
-function parseUsername(value: unknown): { ok: true; value: string } | { ok: false } {
+export function parseUsername(value: unknown): { ok: true; value: string } | { ok: false } {
   if (typeof value !== 'string') return { ok: false };
   const value_ = value.trim();
   return value_.length >= 3 && value_.length <= 64
@@ -82,7 +81,7 @@ function parseUsername(value: unknown): { ok: true; value: string } | { ok: fals
     ? { ok: true, value: value_ } : { ok: false };
 }
 
-function parseDisplayName(value: unknown): { ok: true; value: string } | { ok: false } {
+export function parseDisplayName(value: unknown): { ok: true; value: string } | { ok: false } {
   if (typeof value !== 'string') return { ok: false };
   const value_ = value.trim();
   // \p{Cf} also rejects zero-width spaces and bidi overrides; this matches the
@@ -168,7 +167,7 @@ export function registerUserRoutes(app: Hono<any>, { db, recordAuditEvent }: Use
     const loginKey = username.value.toLowerCase();
 
     const now = new Date();
-    const password = Buffer.from(randomBytes(18)).toString('base64url');
+    const password = generateInitialPassword();
     const passwordHash = await hashPassword(password);
     const id = uuidv7(now);
     const created = await db.transaction(async (tx) => {
@@ -302,7 +301,7 @@ export function registerUserRoutes(app: Hono<any>, { db, recordAuditEvent }: Use
     const userId = context.req.param('userId');
     if (!isUuid(userId)) return context.json(badId('userId'), 400);
     const now = new Date();
-    const password = Buffer.from(randomBytes(18)).toString('base64url');
+    const password = generateInitialPassword();
     const passwordHash = await hashPassword(password);
     const result = await db.transaction(async (tx) => {
       const [target] = await tx.select({
