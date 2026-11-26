@@ -14,7 +14,7 @@ vi.mock('../apps/web/src/lib/api.js', () => ({
 vi.mock('next/headers', () => ({ cookies: async () => ({ get: () => undefined, set: () => undefined }) }));
 
 const queue = await import('../apps/web/src/lib/representative-queue.js');
-const { taskFromServerItem, loadServerRepresentativeQueue, loadRepresentativeQueue, replayOrderStatuses, representativeTasks, REPRESENTATIVE_WORK, QUEUE_KIND_STEP, REPRESENTATIVE_QUEUE_PROJECT_LIMIT } = queue;
+const { taskFromServerItem, loadServerRepresentativeQueue, loadRepresentativeQueue, representativeTasks, REPRESENTATIVE_WORK, QUEUE_KIND_STEP, REPRESENTATIVE_QUEUE_PROJECT_LIMIT } = queue;
 
 const item = (over: Record<string, unknown> = {}) => ({
   key: 'k', kind: 'maker_po_ceo_approval', label: '代表承認',
@@ -145,7 +145,7 @@ describe('loadServerRepresentativeQueue', () => {
   });
 });
 
-describe('replayed (web) tasks carry the step', () => {
+describe('fallback (web) tasks carry the step', () => {
   const project = { id: 'p1', code: 'PRS-A', name: '案件A' };
   const orders = (status: string) => [{ id: 'o1', code: 'FSO-1', status }];
 
@@ -159,27 +159,13 @@ describe('replayed (web) tasks carry the step', () => {
   it('makes no task for a status without representative work', () => {
     expect(representativeTasks(project, orders('ARTWORK_RECEIVED'))).toEqual([]);
   });
-
-  it('replays the audit rows to the latest status (a 校了 order shows up as DUAL_APPROVED)', () => {
-    const events = [
-      { entityId: 'o1', action: 'FILM_SUPPLY_ORDER_CREATED', afterState: { code: 'FSO-1', status: 'DRAFT' } },
-      { entityId: 'o1', action: 'FILM_SUPPLY_ORDER_TRANSITIONED', afterState: { status: 'DUAL_APPROVED' } },
-      { entityId: 'o2', action: 'FILM_SUPPLY_ORDER_CREATED', afterState: { code: 'FSO-2' } },
-      { entityId: 'zz', action: 'FILM_SUPPLY_ORDER_TRANSITIONED', afterState: { status: 'ON_HOLD' } }
-    ];
-    expect(replayOrderStatuses(events as never)).toEqual([
-      { id: 'o1', code: 'FSO-1', status: 'DUAL_APPROVED' }, { id: 'o2', code: 'FSO-2', status: 'DRAFT' }
-    ]);
-  });
 });
 
 describe('loadRepresentativeQueue', () => {
   const A = { id: 'p-a', code: 'PRS-A', name: 'A', status: 'ACTIVE' };
   const B = { id: 'p-b', code: 'PRS-B', name: 'B', status: 'ACTIVE' };
-  const audit = (status: string) => ok({ events: [
-    { entityId: 'o1', action: 'FILM_SUPPLY_ORDER_CREATED', afterState: { code: 'FSO-1', status: 'DRAFT' } },
-    { entityId: 'o1', action: 'FILM_SUPPLY_ORDER_TRANSITIONED', afterState: { status } }
-  ] });
+  // p7/queue: the fallback reads the order table (film-supply-orders), not the audit log.
+  const audit = (status: string) => ok({ orders: [{ id: 'o1', code: 'FSO-1', status }], count: 1, pagination: { hasMore: false, nextCursor: null } });
 
   it('uses the server queue and filters it to the given projects', async () => {
     callApi.mockResolvedValue(ok({
@@ -205,14 +191,14 @@ describe('loadRepresentativeQueue', () => {
     expect(result.tasks).toEqual([]);
   });
 
-  it('replays the per-project audit when the server route is missing', async () => {
+  it('reads each project order table when the server route is missing', async () => {
     callApi.mockImplementation(async (path: string) => path === '/api/representative-queue' ? fail(404, null) : audit('DUAL_APPROVED'));
     const result = await loadRepresentativeQueue([A, B], { server: true });
     expect(result.source).toBe('web');
     expect(result.tasks.map((task) => [task.projectCode, task.step])).toEqual([['PRS-A', 7], ['PRS-B', 7]]);
   });
 
-  it('replays the per-project audit when the server answers 403', async () => {
+  it('reads each project order table when the server answers 403', async () => {
     callApi.mockImplementation(async (path: string) => path === '/api/representative-queue' ? fail(403, 'CEO_ONLY') : audit('MAKER_PO_SENT_MANUALLY'));
     expect((await loadRepresentativeQueue([A], { server: true })).tasks[0]!.step).toBe(10);
   });
@@ -220,16 +206,24 @@ describe('loadRepresentativeQueue', () => {
   it('without the server option never reads the server queue', async () => {
     callApi.mockResolvedValue(audit('ON_HOLD'));
     const result = await loadRepresentativeQueue([A]);
-    expect(callApi.mock.calls.map((call) => call[0])).toEqual([`/api/projects/p-a/audit-history?entityType=film_supply_order&limit=500`]);
+    expect(callApi.mock.calls.map((call) => call[0])).toEqual([`/api/projects/p-a/film-supply-orders`]);
     expect(result).toMatchObject({ source: 'web', unreadProjects: [], skippedProjects: 0 });
     expect(result.tasks[0]).toMatchObject({ status: 'ON_HOLD', step: null });
   });
 
-  it('names a project whose audit read failed', async () => {
+  it('names a project whose order read failed', async () => {
     callApi.mockImplementation(async (path: string) => path.includes('p-b') ? fail(500, null) : audit('DUAL_APPROVED'));
     const result = await loadRepresentativeQueue([A, B]);
     expect(result.unreadProjects).toEqual(['PRS-B']);
     expect(result.tasks).toHaveLength(1);
+  });
+
+  it('never reads the audit log, and names a project whose order rows lack a status', async () => {
+    callApi.mockImplementation(async (path: string) => path.includes('p-b') ? ok({ orders: [{ id: 'o9', code: 'FSO-9' }] }) : audit('ON_HOLD'));
+    const result = await loadRepresentativeQueue([A, B]);
+    expect(callApi.mock.calls.every((call) => !String(call[0]).includes('audit-history'))).toBe(true);
+    expect(result.unreadProjects).toEqual(['PRS-B']);
+    expect(result.tasks.map((task) => task.projectCode)).toEqual(['PRS-A']);
   });
 
   it('reads at most REPRESENTATIVE_QUEUE_PROJECT_LIMIT projects and counts the rest', async () => {

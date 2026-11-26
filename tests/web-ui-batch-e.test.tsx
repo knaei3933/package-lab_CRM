@@ -20,7 +20,7 @@ const { ceoApprovalFacts, holdReleaseFacts, holdSummaryText } = await import('..
 const { EVIDENCE_GAP_SUFFIX, evidenceGapsFor } = await import('../apps/web/src/lib/transition-evidence.js');
 const { statusSymbol, TONE_SYMBOLS } = await import('../apps/web/src/lib/status-tone.js');
 const { defaultSevenPoId, requiresSevenPo, SEVEN_PO_REQUIRED_DOCUMENT_TYPES } = await import('../apps/web/src/lib/document-maker-po.js');
-const { failedRepresentativeQueue, replayOrderStatuses, representativeTasks, REPRESENTATIVE_WORK } = await import('../apps/web/src/lib/representative-queue.js');
+const { failedRepresentativeQueue, representativeTasks, REPRESENTATIVE_WORK } = await import('../apps/web/src/lib/representative-queue.js');
 const { isPlainAmount, normalizeAmountText } = await import('../apps/web/src/lib/amount.js');
 const { nextActionForOrder } = await import('../apps/web/src/lib/project-data.js');
 const { fieldForActionMessage } = await import('../apps/web/src/lib/form-messages.js');
@@ -268,18 +268,8 @@ describe('F-12: a project that cannot be opened shows only the way out', () => {
 });
 
 describe('F-23: the representative queue across projects', () => {
-  const event = (action: string, entityId: string, afterState: Record<string, unknown>) => ({
-    id: `${entityId}-${action}`, action, entityType: 'film_supply_order', entityId,
-    beforeState: null, afterState, occurredAt: '2026-11-19T00:00:00.000Z', requestMetadata: null, actor: null
-  });
-  it('replays each order to its latest state and keeps only the representative work', () => {
-    const orders = replayOrderStatuses([
-      event('FILM_SUPPLY_ORDER_CREATED', 'a', { code: 'FSO-A', status: 'DRAFT' }),
-      event('FILM_SUPPLY_ORDER_CREATED', 'b', { code: 'FSO-B', status: 'DRAFT' }),
-      event('FILM_SUPPLY_ORDER_TRANSITIONED', 'a', { status: 'ON_HOLD', holdReason: '確認待ち' }),
-      event('FILM_SUPPLY_ORDER_TRANSITIONED', 'b', { status: 'SEVEN_PO_VERIFIED' })
-    ]);
-    expect(orders).toEqual([{ id: 'a', code: 'FSO-A', status: 'ON_HOLD' }, { id: 'b', code: 'FSO-B', status: 'SEVEN_PO_VERIFIED' }]);
+  it('keeps only the representative work of the project\'s order rows', () => {
+    const orders = [{ id: 'a', code: 'FSO-A', status: 'ON_HOLD' }, { id: 'b', code: 'FSO-B', status: 'SEVEN_PO_VERIFIED' }];
     const tasks = representativeTasks({ id: 'p1', code: 'P-1', name: '合成案件' }, orders);
     expect(tasks).toEqual([{ projectId: 'p1', projectCode: 'P-1', orderId: 'a', projectLabel: 'P-1（合成案件）', orderCode: 'FSO-A', status: 'ON_HOLD', work: REPRESENTATIVE_WORK.ON_HOLD, step: null }]);
   });

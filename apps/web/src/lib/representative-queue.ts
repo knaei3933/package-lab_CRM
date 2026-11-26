@@ -3,14 +3,16 @@ import { isMissingRoute } from './approval-card';
 import { formatAmount } from './number-format';
 import { senderStatusOf, senderWarningsOf } from './sender-check';
 import type { SenderCheckStatus, SenderWarning } from './sender-check';
-import type { AuditEventView, ProjectSummary } from './project-data';
+import type { ProjectSummary } from './project-data';
 
 /**
  * UI batch E (F-23): the representative's decisions waiting across projects —
  * read right after login, so a 代表者の対応待ち no longer depends on opening
- * the right project first. One audit read per project (film orders only), up
- * to REPRESENTATIVE_QUEUE_PROJECT_LIMIT projects; the API decides what the
- * admin may read, and every record is still made on the project's screens.
+ * the right project first. The server's own queue is the source; the fallback
+ * (an API without that route) reads each project's order table once — never the
+ * audit log, whose newest-N window drops old orders (p7/queue) — up to
+ * REPRESENTATIVE_QUEUE_PROJECT_LIMIT projects; the API decides what the admin
+ * may read, and every record is still made on the project's screens.
  */
 export const REPRESENTATIVE_QUEUE_PROJECT_LIMIT = 30;
 
@@ -352,31 +354,17 @@ const STATUS_STEP: Readonly<Record<string, number | null>> = {
   CANCELLATION_REVIEW: null
 };
 
-const STATUS_ACTIONS = new Set([
-  'FILM_SUPPLY_ORDER_TRANSITIONED',
-  'FILM_RECEIPT_ASSUMPTION_RECORDED',
-  'FILM_SUPPLY_ORDER_HOLD_RELEASED',
-  'FILM_SUPPLY_ORDER_CANCELLATION_REVIEW_RESOLVED'
-]);
-
-/** The latest status and code of each film order, replayed from its audit rows (oldest first). */
-export function replayOrderStatuses(events: readonly AuditEventView[]): Array<{ id: string; code: string; status: string }> {
-  const orders = new Map<string, { id: string; code: string; status: string }>();
-  for (const event of events) {
-    const after = event.afterState ?? {};
-    const status = typeof after.status === 'string' ? after.status : null;
-    if (event.action === 'FILM_SUPPLY_ORDER_CREATED') {
-      orders.set(event.entityId, {
-        id: event.entityId,
-        code: typeof after.code === 'string' ? after.code : '（コード未記録）',
-        status: status ?? 'DRAFT'
-      });
-    } else if (STATUS_ACTIONS.has(event.action) && status) {
-      const current = orders.get(event.entityId);
-      if (current) current.status = status;
-    }
+/** The id, code and status of each order row of the project's order table; null when a row has no status (the read is not trusted). */
+function orderRowsOf(rows: readonly unknown[]): Array<{ id: string; code: string; status: string }> | null {
+  const orders: Array<{ id: string; code: string; status: string }> = [];
+  for (const value of rows) {
+    const row = record(value);
+    const id = str(row.id);
+    const status = str(row.status);
+    if (!id || !status) return null;
+    orders.push({ id, code: str(row.code) ?? '（コード未記録）', status });
   }
-  return [...orders.values()];
+  return orders;
 }
 
 /** The tasks of one project's orders, in the order the orders were created. */
@@ -409,18 +397,21 @@ export async function loadRepresentativeQueue(
     }
   }
   const read = projects.slice(0, REPRESENTATIVE_QUEUE_PROJECT_LIMIT);
-  const answers = await Promise.all(read.map((project) => callApi<{ events: AuditEventView[] }>(
-    `/api/projects/${encodeURIComponent(project.id)}/audit-history?entityType=film_supply_order&limit=500`
+  // p7/queue: the order table itself (default answer: every live order of the project, no page limit),
+  // so the answer does not depend on how many audit rows the project has grown.
+  const answers = await Promise.all(read.map((project) => callApi<{ orders: unknown }>(
+    `/api/projects/${encodeURIComponent(project.id)}/film-supply-orders`
   )));
   const tasks: RepresentativeTask[] = [];
   const unreadProjects: string[] = [];
   read.forEach((project, index) => {
     const answer = answers[index];
-    if (!answer?.ok || !answer.data || !Array.isArray(answer.data.events)) {
+    const orders = answer?.ok && answer.data && Array.isArray(answer.data.orders) ? orderRowsOf(answer.data.orders) : null;
+    if (!orders) {
       unreadProjects.push(project.code);
       return;
     }
-    tasks.push(...representativeTasks(project, replayOrderStatuses(answer.data.events)));
+    tasks.push(...representativeTasks(project, orders));
   });
   return { tasks, unreadProjects, skippedProjects: Math.max(0, projects.length - read.length), source: 'web' };
 }
