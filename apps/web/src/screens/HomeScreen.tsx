@@ -14,7 +14,7 @@ import type { EvidenceRef } from '../lib/audit-history';
 import { loadEvidenceMetadata } from '../lib/evidence-data';
 import { roleLabel } from '../lib/session-display';
 import { isRouteCode, orderPath, projectPath } from '../lib/project-route';
-import { loadRepresentativeQueue, opensPaymentTerms, PAYMENT_TERMS_ANCHOR, PAYMENT_TERMS_LOCK_KO, queueRowKey, queueRowSuffixKo, queueRowTitle, taskWorkKo } from '../lib/representative-queue';
+import { loadRepresentativeQueue, opensPaymentTerms, PAYMENT_TERMS_ANCHOR, PAYMENT_TERMS_LOCK_KO, queueCapNote, queueRowKey, queueRowSuffixKo, queueRowTitle, taskWorkKo } from '../lib/representative-queue';
 import { QueueRowExtras } from '../components/QueueRowExtras';
 import { AssignmentRequest } from '../components/AssignmentRequest';
 import { requesterOf } from '../lib/requester';
@@ -190,6 +190,7 @@ async function AdminInbox({ projects }: { projects: ProjectSummary[] }) {
       {queue.source === 'web' ? (
         <p className="p1-muted">この一覧は発注の状態から作っています（証跡・送信の手動確認は各発注の画面に出ます）。</p>
       ) : null}
+      {queueCapNote(queue) ? <p className="p1-banner p1-banner--exception" role="status">{queueCapNote(queue)}</p> : null}
       {queue.unreadProjects.length > 0 ? <p className="p1-muted">読み込めなかった案件: {queue.unreadProjects.join('、')}</p> : null}
     </>
   );

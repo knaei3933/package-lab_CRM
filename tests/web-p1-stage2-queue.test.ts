@@ -14,7 +14,7 @@ vi.mock('../apps/web/src/lib/api.js', () => ({
 vi.mock('next/headers', () => ({ cookies: async () => ({ get: () => undefined, set: () => undefined }) }));
 
 const queue = await import('../apps/web/src/lib/representative-queue.js');
-const { taskFromServerItem, loadServerRepresentativeQueue, loadRepresentativeQueue, representativeTasks, REPRESENTATIVE_WORK, QUEUE_KIND_STEP, REPRESENTATIVE_QUEUE_PROJECT_LIMIT } = queue;
+const { taskFromServerItem, loadServerRepresentativeQueue, loadRepresentativeQueue, representativeTasks, REPRESENTATIVE_WORK, QUEUE_KIND_STEP, REPRESENTATIVE_QUEUE_PROJECT_LIMIT, REPRESENTATIVE_QUEUE_KIND_LIMIT, queueCapNote } = queue;
 
 const item = (over: Record<string, unknown> = {}) => ({
   key: 'k', kind: 'maker_po_ceo_approval', label: '代表承認',
@@ -232,5 +232,85 @@ describe('loadRepresentativeQueue', () => {
     const result = await loadRepresentativeQueue(many);
     expect(callApi).toHaveBeenCalledTimes(REPRESENTATIVE_QUEUE_PROJECT_LIMIT);
     expect(result.skippedProjects).toBe(3);
+  });
+});
+
+describe('p7/queue M-1: the server queue says when it is cut', () => {
+  const answer = (over: Record<string, unknown>) => ok({
+    items: [item({ kind: 'maker_po_creation', label: 'メーカー発注書の作成' }), item({ kind: 'hold_release', label: '保留の解除', order: { id: 'o9', code: 'FSO-9' } })],
+    blocked: [], counts: { items: 2, blocked: 0, byKind: { maker_po_creation: 100, hold_release: 1 } }, limit: 100, truncated: false, ...over
+  });
+
+  it('truncated:true names the limit and the kind that reached it', async () => {
+    callApi.mockResolvedValue(answer({ truncated: true }));
+    const result = (await loadServerRepresentativeQueue())!;
+    expect(result.cap).toEqual({ limit: 100, kinds: ['メーカー発注書の作成'] });
+    expect(queueCapNote(result)).toBe('一部しか出ていません（種類ごとに100件まで・古いものから）。上限に達した種類: メーカー発注書の作成。残りは各案件の画面で確認してください。');
+  });
+
+  it('truncated:false carries no cap and no note, even when a kind sits exactly at the limit', async () => {
+    callApi.mockResolvedValue(answer({ truncated: false }));
+    const result = (await loadServerRepresentativeQueue())!;
+    expect(result.cap).toBeNull();
+    expect(queueCapNote(result)).toBeNull();
+  });
+
+  it('truncated:true without a limit or counts still says the queue as a whole is cut', async () => {
+    callApi.mockResolvedValue(ok({ items: [item()], blocked: [], truncated: true }));
+    const result = (await loadServerRepresentativeQueue())!;
+    expect(result.cap).toEqual({ limit: null, kinds: [] });
+    expect(queueCapNote(result)).toBe('一部しか出ていません（種類ごとの上限まで・古いものから）。残りは各案件の画面で確認してください。');
+  });
+
+  it('keeps the cap when the queue is filtered to the given projects', async () => {
+    callApi.mockResolvedValue(answer({ truncated: true }));
+    const result = await loadRepresentativeQueue([{ id: 'p1', code: 'PRS-A', name: 'A', status: 'ACTIVE' }], { server: true });
+    expect(result.cap?.limit).toBe(100);
+  });
+});
+
+describe('p7/queue review L-1..L-4: the fallback over the order table', () => {
+  const A = { id: 'p-a', code: 'PRS-A', name: 'A', status: 'ACTIVE' };
+  const B = { id: 'p-b', code: 'PRS-B', name: 'B', status: 'ACTIVE' };
+  const table = (orders: unknown) => ok({ orders, count: 0, pagination: { hasMore: false, nextCursor: null } });
+
+  it('L-1: a 200 answer whose orders is missing or not an array names the project, never an empty queue', async () => {
+    callApi.mockImplementation(async (path: string) => path.includes('p-b') ? ok({ count: 0 }) : path.includes('p-a') ? ok({ orders: 'oops' }) : fail(500, null));
+    const result = await loadRepresentativeQueue([A, B]);
+    expect(result.unreadProjects).toEqual(['PRS-A', 'PRS-B']);
+    expect(result.tasks).toEqual([]);
+  });
+
+  it('L-2: an order row without a code reads （コード未記録）', async () => {
+    callApi.mockResolvedValue(table([{ id: 'o1', status: 'ON_HOLD' }]));
+    const result = await loadRepresentativeQueue([A]);
+    expect(result.tasks.map((task) => task.orderCode)).toEqual(['（コード未記録）']);
+  });
+
+  it('L-3: a project\'s rows come in the order the orders were created, not by code', async () => {
+    callApi.mockResolvedValue(table([
+      { id: 'a', code: 'FSO-A', status: 'ON_HOLD', createdAt: '2026-11-03T00:00:00+00' },
+      { id: 'b', code: 'FSO-B', status: 'ON_HOLD', createdAt: '2026-11-01T00:00:00+00' },
+      { id: 'c', code: 'FSO-C', status: 'ON_HOLD', createdAt: '2026-11-02T00:00:00+00' }
+    ]));
+    expect((await loadRepresentativeQueue([A])).tasks.map((task) => task.orderCode)).toEqual(['FSO-B', 'FSO-C', 'FSO-A']);
+  });
+
+  it('L-4: cuts at the same per-kind limit as the server queue, the earliest first, and says so', async () => {
+    const rows = Array.from({ length: REPRESENTATIVE_QUEUE_KIND_LIMIT + 5 }, (_, index) => ({ id: `h${index}`, code: `H-${String(index).padStart(3, '0')}`, status: 'ON_HOLD', createdAt: `2026-11-01T00:00:${String(index % 60).padStart(2, '0')}+00` }));
+    callApi.mockResolvedValue(table([...rows, { id: 'd1', code: 'D-1', status: 'DUAL_APPROVED', createdAt: '2026-11-02T00:00:00+00' }]));
+    const result = await loadRepresentativeQueue([A]);
+    expect(result.tasks.filter((task) => task.status === 'ON_HOLD')).toHaveLength(REPRESENTATIVE_QUEUE_KIND_LIMIT);
+    expect(result.tasks.filter((task) => task.status === 'DUAL_APPROVED')).toHaveLength(1);
+    expect(result.cap).toEqual({ limit: REPRESENTATIVE_QUEUE_KIND_LIMIT, kinds: [REPRESENTATIVE_WORK.ON_HOLD] });
+    expect(queueCapNote(result)).toContain(`種類ごとに${REPRESENTATIVE_QUEUE_KIND_LIMIT}件まで`);
+  });
+
+  it('L-4: at exactly the limit nothing is cut and no note is made', async () => {
+    const rows = Array.from({ length: REPRESENTATIVE_QUEUE_KIND_LIMIT }, (_, index) => ({ id: `h${index}`, code: `H-${index}`, status: 'ON_HOLD', createdAt: `2026-11-01T00:00:00+00` }));
+    callApi.mockResolvedValue(table(rows));
+    const result = await loadRepresentativeQueue([A]);
+    expect(result.tasks).toHaveLength(REPRESENTATIVE_QUEUE_KIND_LIMIT);
+    expect(result.cap).toBeNull();
   });
 });

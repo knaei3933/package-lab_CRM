@@ -124,6 +124,16 @@ describe('HomeScreen: representative (承認箱)', () => {
     expect(html).not.toContain('作業はありません');
   });
 
+  it('p7/queue M-1: says the queue is cut when the server answers truncated, and not otherwise', async () => {
+    const answer = (truncated: boolean) => ok({ items: [qitem('maker_po_ceo_approval')], blocked: [], counts: { items: 1, blocked: 0, byKind: { maker_po_ceo_approval: 100 } }, limit: 100, truncated });
+    callApi.mockResolvedValue(answer(true));
+    const cut = await home();
+    expect(cut).toContain('一部しか出ていません（種類ごとに100件まで・古いものから）。');
+    expect(cut).toContain('上限に達した種類: 代表承認。');
+    callApi.mockResolvedValue(answer(false));
+    expect(await home()).not.toContain('一部しか出ていません');
+  });
+
   it('falls back to the order table (and says so) when the server queue route is missing', async () => {
     callApi.mockImplementation(async (path: string) => path === '/api/representative-queue'
       ? fail(404, null)

@@ -1,7 +1,7 @@
 import { DataTable } from './DataTable';
 import { isRouteCode, orderPath, projectPath } from '../lib/project-route';
 import { QueueRowExtras } from './QueueRowExtras';
-import { queueRowKey, queueRowTitle } from '../lib/representative-queue';
+import { queueCapNote, queueRowKey, queueRowTitle } from '../lib/representative-queue';
 import type { RepresentativeQueue } from '../lib/representative-queue';
 import { noteStyle, tdStyle, thStyle } from '../lib/ui';
 
@@ -20,6 +20,7 @@ export function RepresentativeQueuePanel({
   now?: Date | undefined;
 }) {
   const notes = [
+    queueCapNote(queue),
     queue.unreadProjects.length > 0 ? `読み込めなかった案件: ${queue.unreadProjects.join('、')}。` : null,
     queue.skippedProjects > 0 ? `案件が多いため、ほかの${queue.skippedProjects}件は表示していません（各案件の画面で確認してください）。` : null
   ].filter((note): note is string => note !== null);

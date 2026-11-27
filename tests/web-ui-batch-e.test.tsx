@@ -273,6 +273,16 @@ describe('F-23: the representative queue across projects', () => {
     const tasks = representativeTasks({ id: 'p1', code: 'P-1', name: '合成案件' }, orders);
     expect(tasks).toEqual([{ projectId: 'p1', projectCode: 'P-1', orderId: 'a', projectLabel: 'P-1（合成案件）', orderCode: 'FSO-A', status: 'ON_HOLD', work: REPRESENTATIVE_WORK.ON_HOLD, step: null }]);
   });
+  it('p7/queue M-1: the panel says the queue is cut when it is, and says nothing when it is not', () => {
+    const task = { projectId: 'p1', projectCode: 'P-1', orderId: 'a', projectLabel: 'P-1（合成案件）', orderCode: 'FSO-A', status: 'ON_HOLD', work: '保留の解除（理由の確認）' };
+    const cut = renderToString(<RepresentativeQueuePanel queue={{ tasks: [task], unreadProjects: [], skippedProjects: 0, cap: { limit: 100, kinds: ['保留の解除'] } }} currentProjectId={null} />);
+    expect(cut).toContain('一部しか出ていません（種類ごとに100件まで・古いものから）。');
+    expect(cut).toContain('上限に達した種類: 保留の解除。');
+    const whole = renderToString(<RepresentativeQueuePanel queue={{ tasks: [task], unreadProjects: [], skippedProjects: 0, cap: null }} currentProjectId={null} />);
+    expect(whole).not.toContain('一部しか出ていません');
+    const absent = renderToString(<RepresentativeQueuePanel queue={{ tasks: [task], unreadProjects: [], skippedProjects: 0 }} currentProjectId={null} />);
+    expect(absent).not.toContain('一部しか出ていません');
+  });
   it('the panel: a row per task that links to the order (P1 R25 deep link), and a plain line when nothing waits', () => {
     const queue = { tasks: [{ projectId: 'p1', projectCode: 'P-1', orderId: 'a', projectLabel: 'P-1（合成案件）', orderCode: 'FSO-A', status: 'ON_HOLD', work: '保留の解除（理由の確認）' }], unreadProjects: ['P-9'], skippedProjects: 0 };
     const html = renderToString(<RepresentativeQueuePanel queue={queue} currentProjectId={null} />);

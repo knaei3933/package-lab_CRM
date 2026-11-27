@@ -107,6 +107,24 @@ export interface RepresentativeQueue {
   blocked?: RepresentativeTask[] | undefined;
   /** Where the queue came from: the server's own queue (complete) or the web's per-project read. */
   source?: 'server' | 'web' | undefined;
+  /**
+   * p7/queue (review M-1 / L-4): the queue was cut at `limit` rows per kind of work — what is listed is the oldest
+   * waiting, not everything. `kinds` names (in the row's own words) the kinds that reached the limit; empty when the
+   * server only said `truncated` (then the note says it for the queue as a whole).
+   */
+  cap?: { limit: number | null; kinds: string[] } | null | undefined;
+}
+
+/** The server's per-kind row limit when the web's fallback queue cuts the same way (L-4). */
+export const REPRESENTATIVE_QUEUE_KIND_LIMIT = 100;
+
+/** p7/queue (M-1 / L-4): the sentence that says the queue is cut, or null when it is not. Shown wherever the queue is. */
+export function queueCapNote(queue: Pick<RepresentativeQueue, 'cap'>): string | null {
+  const cap = queue.cap;
+  if (!cap) return null;
+  const limit = cap.limit !== null ? `種類ごとに${cap.limit}件まで・古いものから` : '種類ごとの上限まで・古いものから';
+  const kinds = cap.kinds.length > 0 ? `上限に達した種類: ${cap.kinds.join('、')}。` : '';
+  return `一部しか出ていません（${limit}）。${kinds}残りは各案件の画面で確認してください。`;
 }
 
 /** P1 R25: the step each kind of representative work opens (/p/{案件}/o/{発注}?step=N). */
@@ -331,13 +349,31 @@ export async function loadServerRepresentativeQueue(): Promise<RepresentativeQue
   const data = record(result.data);
   const items = Array.isArray(data.items) ? data.items : [];
   const blocked = Array.isArray(data.blocked) ? data.blocked : [];
+  const tasks = items.map((item) => taskFromServerItem(item)).filter((task): task is RepresentativeTask => task !== null);
+  const blockedTasks = blocked.map((item) => taskFromServerItem(item, true)).filter((task): task is RepresentativeTask => task !== null);
   return {
-    tasks: items.map((item) => taskFromServerItem(item)).filter((task): task is RepresentativeTask => task !== null),
-    blocked: blocked.map((item) => taskFromServerItem(item, true)).filter((task): task is RepresentativeTask => task !== null),
+    tasks,
+    blocked: blockedTasks,
     unreadProjects: [],
     skippedProjects: 0,
-    source: 'server'
+    source: 'server',
+    cap: data.truncated === true ? serverCap(data, [...tasks, ...blockedTasks]) : null
   };
+}
+
+/**
+ * M-1: the answer's `truncated` flag with the kinds that reached its per-kind `limit` (counts.byKind), named by the
+ * row's own label. The API says only "truncated" for the answer as a whole, so a kind at the limit is the one that may be cut.
+ */
+function serverCap(data: Record<string, unknown>, tasks: readonly RepresentativeTask[]): { limit: number | null; kinds: string[] } {
+  const limit = typeof data.limit === 'number' && Number.isInteger(data.limit) && data.limit > 0 ? data.limit : null;
+  const byKind = record(record(data.counts).byKind);
+  const kinds = limit === null
+    ? []
+    : Object.entries(byKind)
+      .filter(([, count]) => typeof count === 'number' && count >= limit)
+      .map(([kind]) => tasks.find((task) => task.kind === kind)?.work ?? kind);
+  return { limit, kinds: [...new Set(kinds)] };
 }
 
 /** Review M1: the queue when the project list read failed. */
@@ -356,18 +392,21 @@ const STATUS_STEP: Readonly<Record<string, number | null>> = {
 
 /** The id, code and status of each order row of the project's order table; null when a row has no status (the read is not trusted). */
 function orderRowsOf(rows: readonly unknown[]): Array<{ id: string; code: string; status: string }> | null {
-  const orders: Array<{ id: string; code: string; status: string }> = [];
+  const orders: Array<{ id: string; code: string; status: string; createdAt: string }> = [];
   for (const value of rows) {
     const row = record(value);
     const id = str(row.id);
     const status = str(row.status);
     if (!id || !status) return null;
-    orders.push({ id, code: str(row.code) ?? '（コード未記録）', status });
+    orders.push({ id, code: str(row.code) ?? '（コード未記録）', status, createdAt: str(row.createdAt) ?? '' });
   }
-  return orders;
+  // L-3: the table answers by code; the queue lists a project's orders in the order they were created (as the audit replay did).
+  // Timestamps are PostgreSQL ISO text of one zone, so the text order is the time order; id breaks a tie.
+  orders.sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return orders.map(({ id, code, status }) => ({ id, code, status }));
 }
 
-/** The tasks of one project's orders, in the order the orders were created. */
+/** The tasks of one project's orders, in the order given (the fallback gives them in creation order). */
 export function representativeTasks(
   project: Pick<ProjectSummary, 'id' | 'code' | 'name'>,
   orders: ReadonlyArray<{ id: string; code: string; status: string }>
@@ -413,5 +452,22 @@ export async function loadRepresentativeQueue(
     }
     tasks.push(...representativeTasks(project, orders));
   });
-  return { tasks, unreadProjects, skippedProjects: Math.max(0, projects.length - read.length), source: 'web' };
+  // L-4: the same cut as the server's queue — REPRESENTATIVE_QUEUE_KIND_LIMIT rows per kind of work (here, per status),
+  // the earliest first — and the same note, so the two routes show alike and say so when they cut.
+  const perStatus = new Map<string, number>();
+  const capped: RepresentativeTask[] = [];
+  const cutWork = new Set<string>();
+  for (const task of tasks) {
+    const seen = (perStatus.get(task.status) ?? 0) + 1;
+    perStatus.set(task.status, seen);
+    if (seen <= REPRESENTATIVE_QUEUE_KIND_LIMIT) capped.push(task);
+    else cutWork.add(task.work);
+  }
+  return {
+    tasks: capped,
+    unreadProjects,
+    skippedProjects: Math.max(0, projects.length - read.length),
+    source: 'web',
+    cap: cutWork.size > 0 ? { limit: REPRESENTATIVE_QUEUE_KIND_LIMIT, kinds: [...cutWork] } : null
+  };
 }
