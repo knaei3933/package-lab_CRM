@@ -285,7 +285,13 @@ cleanup() {
 }
 # Prevent overlapping daily runs. The lock is taken before anything else is
 # touched: a refused run changes no state file, work folder, or destination.
-exec 9>"$state_dir/backup.lock"
+# A lock file that is a symbolic link would be followed by the redirection and its target truncated (a key file, a
+# dump). Refuse a link before opening anything, and open for append so an existing regular file is never emptied.
+if [[ -L "$state_dir/backup.lock" ]]; then
+  echo "refused: $state_dir/backup.lock is a symbolic link" >&2
+  exit 2
+fi
+exec 9>>"$state_dir/backup.lock"
 if ! flock -n 9; then
   echo 'another backup is already running' >&2
   exit 2
@@ -310,7 +316,11 @@ if (( ${#preflight_tmp} > 60 )); then
 fi
 # The sweep below removes stale work folders in TMPDIR, so TMPDIR needs its own lock: two runs with
 # different state folders but the same TMPDIR must not delete each other's work folders.
-exec 8>"$tmp_root/.kanei-backup-tmp.lock"
+if [[ -L "$tmp_root/.kanei-backup-tmp.lock" ]]; then
+  failure_reason="refused: $tmp_root/.kanei-backup-tmp.lock is a symbolic link"
+  { echo "$failure_reason" >&2; exit 2; }
+fi
+exec 8>>"$tmp_root/.kanei-backup-tmp.lock"
 if ! flock -n 8; then
   refused_quietly=true
   echo 'another backup is using this TMPDIR' >&2

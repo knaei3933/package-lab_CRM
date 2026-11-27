@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { cpus, loadavg, tmpdir } from 'node:os';
 import path from 'node:path';
@@ -331,6 +331,9 @@ async function runBackup(extra: Record<string, string> = {}, options: { limitMs?
   let stdout = '';
   let stderr = '';
   let pending = '';
+  // Made right after spawn: 'close' can fire before 'exit' resolves, and a listener added only afterwards would then wait the
+  // whole 2 s fallback below (L-22: a run took ~70 s longer in total).
+  const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
   child.stdout.on('data', chunk => {
     stdout += String(chunk);
     pending += String(chunk);
@@ -355,7 +358,7 @@ async function runBackup(extra: Record<string, string> = {}, options: { limitMs?
     const { code, signal } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => child.once('exit', (exitCode, exitSignal) => resolve({ code: exitCode, signal: exitSignal })));
     // The script is gone. Its output normally ends with it; a leftover of its that still holds the pipes (a stand-in pg_dump) must not keep this
     // run waiting (the test would hang until its ceiling): give the streams 2 s to end, then close them.
-    await Promise.race([new Promise<void>(resolve => child.once('close', () => resolve())), new Promise<void>(resolve => setTimeout(resolve, 2_000))]);
+    await Promise.race([closed, new Promise<void>(resolve => setTimeout(resolve, 2_000))]);
     child.stdout.destroy();
     child.stderr.destroy();
     mark(`finished code=${code} signal=${signal ?? ''}`);
@@ -1484,6 +1487,31 @@ describe('backup and restore runtime operations', () => {
       expect((await lastAttempt()).reason).toContain('TMPDIR is not a usable directory');
       expect(await databaseExists(verifyDb)).toBe(false);
     }, BACKUP_TEST_CEILING_MS);
+
+    // D3: the lock files are opened for writing before anything else; through a symbolic link that would truncate
+    // whatever the link points at (a key file, a database dump). A link is refused, and its target is left as it was.
+    for (const [label, linkPath] of [
+      ['the run lock in the state folder', () => path.join(state, 'backup.lock')],
+      ['the TMPDIR lock', () => path.join(root, '.kanei-backup-tmp.lock')]
+    ] as const) {
+      it(`refuses a symbolic link in place of ${label} and does not touch what it points at`, async () => {
+        const victim = path.join(root, `victim-${label.replace(/\W+/g, '-')}.txt`);
+        await writeFile(victim, 'precious bytes that must survive\n', { mode: 0o600 });
+        await mkdir(state, { mode: 0o700, recursive: true });
+        await rm(linkPath(), { force: true });
+        await symlink(victim, linkPath());
+        try {
+          const refused = await runBackup({ TMPDIR: root }).then(() => null, (error: { code?: number; stderr?: string; stdout?: string }) => error);
+          expect(refused?.code).toBe(2);
+          expect(refused?.stderr).toContain('symbolic link');
+          expect(refused?.stdout ?? '').not.toContain('backup stage');
+          expect(await readFile(victim, 'utf8')).toBe('precious bytes that must survive\n');
+          expect(await databaseExists(verifyDb)).toBe(false);
+        } finally {
+          await rm(linkPath(), { force: true });
+        }
+      }, BACKUP_TEST_CEILING_MS);
+    }
 
     it('rejects a too-long preflight directory before any database work', async () => {
       const longName = path.join(root, 'x'.repeat(70));
