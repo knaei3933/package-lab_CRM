@@ -19,12 +19,15 @@ export default async function Page({
   const route = await resolveRouteProject((await params).project);
   if (route.kind !== 'open') return <RouteGate route={route} />;
   if (route.project.status === 'ARCHIVED') return <ProjectOverviewScreen projectId={route.project.id} projectCode={route.project.code} projectStatus={route.project.status} />;
-  const cursor = (await searchParams).cursor;
+  const query = await searchParams;
+  const cursor = query.cursor;
+  const exportNotice = query.export;
   return (
     <OrdersScreen
       projectId={route.project.id}
       projectCode={route.project.code}
       filmOrderCursor={typeof cursor === 'string' ? cursor : null}
+      exportNotice={typeof exportNotice === 'string' ? exportNotice : null}
     />
   );
 }

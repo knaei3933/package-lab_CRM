@@ -8,4 +8,6 @@ export interface ProjectScreenProps {
   projectCode: string;
   /** P7 R06: opaque keyset cursor for the film-order list's next page. */
   filmOrderCursor?: string | null;
+  /** P7 csv: the refusal reason a CSV export came back with (?export=…), shown as a notice. */
+  exportNotice?: string | null;
 }

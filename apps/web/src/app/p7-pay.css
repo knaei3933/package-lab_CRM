@@ -27,3 +27,7 @@
     min-height: 44px;
   }
 }
+
+/* P7 csv: the export actions above the order list. */
+.p7-csv-actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 8px 0; }
+.p7-csv-audit { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }

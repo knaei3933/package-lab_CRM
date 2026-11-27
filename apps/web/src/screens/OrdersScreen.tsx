@@ -41,6 +41,7 @@ import { HIDDEN_BY_ROLE_LABEL, HIDDEN_BY_ROLE_SHORT } from '../lib/redaction';
 import { formatTimestamp, unitChoices, VERIFICATION_STATUS_LABELS } from '../lib/vocabulary';
 import { formatQuantityWithUnit } from '../lib/number-format';
 import { Bilingual } from '../components/Bilingual';
+import { exportHref, exportRefusalMessage } from '../lib/export-download';
 
 
 /** UI batch A: per-screen tab title (layout template adds 「｜KANEI CRM」). */
@@ -56,7 +57,7 @@ async function representativeQueueFor(openProjectId: string | null) {
   return loadRepresentativeQueue(list.projects.filter((project) => project.id !== openProjectId), { server: true });
 }
 
-export async function OrdersScreen({ projectId, projectCode, filmOrderCursor }: ProjectScreenProps) {
+export async function OrdersScreen({ projectId, projectCode, filmOrderCursor, exportNotice }: ProjectScreenProps) {
   // UI batch E (F-23, review M3): the other projects' waiting decisions (this project's are in
   // 「次にやること」 below), read alongside the workspace, admin only.
   const [user, workspace, representativeQueue] = await Promise.all([
@@ -128,6 +129,20 @@ export async function OrdersScreen({ projectId, projectCode, filmOrderCursor }: 
       <Card>
         <VStack gap={3}>
         <Heading level={2}>フィルム発注 一覧</Heading>
+        {exportRefusalMessage(exportNotice) ? <Banner status="error" title={exportRefusalMessage(exportNotice) ?? ''} /> : null}
+        {/* P7 csv: plain links (no prefetch); the API shapes the rows and columns by role. */}
+        <div className="p7-csv-actions">
+          <a className="ui-button" href={exportHref('film-supply-orders', projectId, projectCode)}>発注台帳をCSVで書き出す</a>
+          {role === 'admin' ? (
+            <form method="get" action="/api/exports/audit-events" className="p7-csv-audit">
+              <input type="hidden" name="projectId" value={projectId} />
+              <input type="hidden" name="code" value={projectCode} />
+              <label>期間 から <input type="date" name="from" /></label>
+              <label>まで <input type="date" name="to" /></label>
+              <button type="submit" className="ui-button">監査記録をCSVで書き出す</button>
+            </form>
+          ) : null}
+        </div>
         <Text as="p" type="supporting">
           この一覧は閲覧用です。記録・状態の変更・保留や取消は、行の「発注の画面」で行います。
         </Text>
