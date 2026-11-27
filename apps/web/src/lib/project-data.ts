@@ -780,9 +780,20 @@ export async function loadWorkspace(
       filmOrders.set(row.id, filmOrderViewFromListRow(row, role));
     }
   }
+  // p7/queue (review M-2): with the table read, the table owns each order's existence and status (and 支払条件,
+  // updatedAt); the audit replay below only adds the role-shaped detail of the events in its window (hold reason,
+  // 支払条件の履歴, what the role may read). Without the table (read failed) the replay is the whole source, as before.
+  const tableOwned = orderList !== null;
   for (const event of filmOrderEvents.events) {
     const after = state(event.afterState);
-    if (event.action === 'FILM_SUPPLY_ORDER_CREATED') {
+    if (tableOwned && !filmOrders.has(event.entityId)) continue; // an order the table does not hold (deleted) stays out
+    if (event.action === 'FILM_SUPPLY_ORDER_CREATED' && tableOwned) {
+      const row = filmOrders.get(event.entityId)!;
+      row.detailsHidden = isFieldHiddenByRole(event, 'lineCount');
+      row.statusHidden = isStateWithheld(event);
+      row.lastNormalStatus = row.statusHidden ? null : normalStatusOrNull(row.status);
+      row.paymentTermsHidden = isFieldHiddenByRole(event, 'paymentTerms');
+    } else if (event.action === 'FILM_SUPPLY_ORDER_CREATED') {
       filmOrders.set(event.entityId, {
         id: event.entityId,
         code: displayText(event, 'code', '（コード未記録）'),
@@ -815,13 +826,13 @@ export async function loadWorkspace(
           reason: text(metadata, 'reason') ?? text(after, 'reason')
         });
         if (recorded) {
-          current.paymentTerms = recorded;
+          if (!tableOwned) current.paymentTerms = recorded;
           current.paymentTermsHidden = false;
         } else if (isFieldHiddenByRole(event, 'paymentTerms', { emptyMeansTrimmed: true })) {
           current.paymentTerms = null;
           current.paymentTermsHidden = true;
         }
-        current.updatedAt = event.occurredAt;
+        if (!tableOwned) current.updatedAt = event.occurredAt;
       }
     } else if (
       event.action === 'FILM_SUPPLY_ORDER_TRANSITIONED'
@@ -837,12 +848,14 @@ export async function loadWorkspace(
     ) {
       const current = filmOrders.get(event.entityId);
       if (current) {
-        current.status = requiredText(state(event.afterState), 'status', current.status);
+        const movedTo = requiredText(state(event.afterState), 'status', current.status);
+        if (!tableOwned) current.status = movedTo;
         current.statusHidden = isStateWithheld(event);
         // UI batch E (F-11): the latest move into ON_HOLD carries the reason; any later move ends it.
-        current.hold = current.statusHidden
+        // With the table read, the reason is shown only while the table still says ON_HOLD.
+        current.hold = current.statusHidden || (tableOwned && current.status !== 'ON_HOLD')
           ? null
-          : current.status === 'ON_HOLD'
+          : movedTo === 'ON_HOLD'
             ? {
               reason: text(state(event.afterState), 'holdReason'),
               reasonHidden: isFieldHiddenByRole(event, 'holdReason'),
@@ -855,7 +868,7 @@ export async function loadWorkspace(
             ?? normalStatusOrNull(text(state(event.beforeState), 'status'))
             ?? current.lastNormalStatus;
         }
-        current.updatedAt = event.occurredAt;
+        if (!tableOwned) current.updatedAt = event.occurredAt;
       }
     }
   }
