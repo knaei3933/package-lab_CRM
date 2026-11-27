@@ -208,12 +208,42 @@ describe('web csv relay: the ordinary download is unchanged', () => {
     expect(payload).toBe(2 * 1024 * 1024);
   });
 
-  it('does not cut a slow client that keeps reading (stall limit injected short, client slower than a chunk per tick but steady)', async () => {
-    vi.stubEnv('KANEI_EXPORT_RELAY_STALL_MS', '1500');
-    fx = await fixture({ totalMb: 1, routePath: path });
-    const { body, ended } = await download(fx.webPort, { bytes: 65536, everyMs: 60 });
+  /** Decodes a chunked body; returns the payload size and whether the terminating 0-chunk arrived. */
+  function chunked(body: Buffer): { payload: number; complete: boolean } {
+    let payload = 0;
+    let offset = 0;
+    for (;;) {
+      const lineEnd = body.indexOf('\r\n', offset);
+      if (lineEnd < 0) return { payload, complete: false };
+      const size = parseInt(body.subarray(offset, lineEnd).toString('latin1'), 16);
+      if (Number.isNaN(size)) return { payload, complete: false };
+      if (size === 0) return { payload, complete: true };
+      payload += size;
+      offset = lineEnd + 2 + size + 2;
+    }
+  }
+
+  it('L-T1: a download that takes much longer than the stall limit, with every chunk taken in time, is not cut (the timer is stopped when the client takes a chunk)', async () => {
+    // stall limit 400 ms; the API gives a chunk every 100 ms for 20 chunks: the whole file takes ~2 s (5x the
+    // limit) while no chunk ever waits for the client longer than a few ms. A timer that is not stopped at the
+    // next pull fires 400 ms after the first chunk and cuts every such download.
+    vi.stubEnv('KANEI_EXPORT_RELAY_STALL_MS', '400');
+    fx = await fixture({ totalMb: 1.25, paceMs: 100, routePath: path });
+    const started = Date.now();
+    const { body, ended } = await download(fx.webPort);
+    expect(Date.now() - started).toBeGreaterThan(3 * 400);
     expect(ended).toBe('eof');
-    expect(body.toString('latin1').endsWith('0\r\n\r\n')).toBe(true);
+    expect(chunked(body)).toEqual({ payload: 1.25 * 1024 * 1024, complete: true });
+  });
+
+  it('L-T2: an upstream that is slower than the stall limit between chunks is not cut while the client keeps reading (the timer measures waiting for the client, not for the API)', async () => {
+    // stall limit 300 ms; the API takes 700 ms for each of 4 chunks. The client reads at once, so nothing waits
+    // for it. A timer armed before the upstream read fires after 300 ms and cuts a correct, merely slow, export.
+    vi.stubEnv('KANEI_EXPORT_RELAY_STALL_MS', '300');
+    fx = await fixture({ totalMb: 0.25, paceMs: 700, routePath: path });
+    const { body, ended } = await download(fx.webPort);
+    expect(ended).toBe('eof');
+    expect(chunked(body)).toEqual({ payload: 0.25 * 1024 * 1024, complete: true });
   });
 
   it('stops reading the API when the client goes away', async () => {
