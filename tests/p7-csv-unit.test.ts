@@ -249,16 +249,151 @@ describe('p7 csv: the web relay helpers', () => {
 });
 
 describe('p7 csv: the audit entity-type allowlist (L-1b) stays in step with the code', () => {
-  it('lists every entityType literal the application writes to the audit record', async () => {
-    const { AUDIT_ENTITY_TYPES } = await import('../apps/api/src/export-routes.js');
-    const written = new Set<string>();
-    for (const dir of ['apps/api/src', 'packages/core/src', 'packages/db/src']) {
-      for (const name of readdirSync(dir).filter((file) => file.endsWith('.ts'))) {
-        for (const match of readFileSync(`${dir}/${name}`, 'utf8').matchAll(/entityType: '([a-z_]+)'/g)) written.add(match[1]!);
+  /** Every .ts/.mjs/.sql file under the folders, any depth; node_modules, .next, dist and dot-folders are not read. */
+  function filesUnder(dir: string): string[] {
+    const found: string[] = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === '.next' || entry.name === 'dist' || entry.name.startsWith('.')) continue;
+      const path = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) found.push(...filesUnder(path));
+      else if (/\.(ts|mjs|sql)$/.test(entry.name)) found.push(path);
+    }
+    return found;
+  }
+
+  /** Splits at top-level commas (not inside quotes or brackets). */
+  function splitTopLevel(text: string): string[] {
+    const parts: string[] = [];
+    let depth = 0;
+    let quote: string | null = null;
+    let current = '';
+    for (const char of text) {
+      if (quote !== null) {
+        current += char;
+        if (char === quote) quote = null;
+      } else if (char === "'" || char === '"') {
+        quote = char;
+        current += char;
+      } else if (char === '(' || char === '[') {
+        depth += 1;
+        current += char;
+      } else if (char === ')' || char === ']') {
+        depth -= 1;
+        current += char;
+      } else if (char === ',' && depth === 0) {
+        parts.push(current.trim());
+        current = '';
+      } else current += char;
+    }
+    parts.push(current.trim());
+    return parts;
+  }
+
+  /** The text of the parenthesised group that starts at `open` (an index of '('), and the index after it. */
+  function group(text: string, open: number): { inner: string; end: number } {
+    let depth = 0;
+    let quote: string | null = null;
+    for (let index = open; index < text.length; index += 1) {
+      const char = text[index]!;
+      if (quote !== null) {
+        if (char === quote) quote = null;
+      } else if (char === "'" || char === '"') quote = char;
+      else if (char === '(') depth += 1;
+      else if (char === ')') {
+        depth -= 1;
+        if (depth === 0) return { inner: text.slice(open + 1, index), end: index + 1 };
       }
     }
+    return { inner: text.slice(open + 1), end: text.length };
+  }
+
+  /** entity_type literals written by `insert into audit_events (…cols…) values (…) / select …` statements. */
+  function sqlEntityTypes(source: string): string[] {
+    const types: string[] = [];
+    for (const match of source.matchAll(/insert\s+into\s+audit_events\s*\(/gi)) {
+      const columns = group(source, match.index! + match[0].length - 1);
+      const column = splitTopLevel(columns.inner).map((name) => name.trim().toLowerCase()).indexOf('entity_type');
+      if (column < 0) continue;
+      const rest = source.slice(columns.end);
+      const values = /^\s*values\s*\(/i.exec(rest);
+      let cells: string[] | null = null;
+      if (values) cells = splitTopLevel(group(rest, values[0].length - 1).inner);
+      else {
+        const select = /^\s*select\b/i.exec(rest);
+        if (select) cells = splitTopLevel(rest.slice(select[0].length).split(/\bfrom\b/i)[0]!);
+      }
+      const literal = cells?.[column]?.match(/^'([a-z_]+)'(?:::\w+)?$/i);
+      if (literal) types.push(literal[1]!);
+    }
+    return types;
+  }
+
+  it('lists every entity type the application, packages and scripts write to the audit record', async () => {
+    const { AUDIT_ENTITY_TYPES } = await import('../apps/api/src/export-routes.js');
+    const written = new Set<string>();
+    const viaSql = new Set<string>();
+    for (const dir of ['apps', 'packages', 'scripts']) {
+      for (const file of filesUnder(dir)) {
+        const source = readFileSync(file, 'utf8');
+        for (const match of source.matchAll(/entityType:\s*['"`]([a-z_]+)['"`]/g)) written.add(match[1]!);
+        for (const type of sqlEntityTypes(source)) viaSql.add(type);
+      }
+    }
+    // the scan really sees the script writers (SQL in .mjs, and an INSERT … SELECT in .sql), not nothing
+    expect([...viaSql]).toEqual(expect.arrayContaining(['project', 'login_guard', 'film_supply_order_line']));
     expect(written.size).toBeGreaterThan(15);
-    for (const type of written) expect(AUDIT_ENTITY_TYPES, type).toContain(type);
+    for (const type of [...written, ...viaSql]) expect(AUDIT_ENTITY_TYPES, type).toContain(type);
     for (const type of AUDIT_ENTITY_TYPES) expect(/^[a-z_]+$/.test(type), type).toBe(true);
+  });
+
+  it('walks folders below the first level, and skips node_modules / .next / dist', () => {
+    const files = filesUnder('packages');
+    expect(files.some((file) => file.startsWith('packages/db/drizzle/') && file.endsWith('.sql'))).toBe(true);
+    expect(files.some((file) => file.includes('/node_modules/') || file.includes('/.next/') || file.includes('/dist/'))).toBe(false);
+  });
+
+  it('reads the entity_type cell of VALUES and of INSERT … SELECT statements', () => {
+    expect(sqlEntityTypes("insert into audit_events (id, action, entity_type, entity_id) values ($1,'A','kind_one',$2)")).toEqual(['kind_one']);
+    expect(sqlEntityTypes("INSERT INTO audit_events (\n id,\n entity_type,\n x\n) SELECT gen_random_uuid(), 'kind_two', m.id::text FROM t m")).toEqual(['kind_two']);
+    expect(sqlEntityTypes("insert into audit_events(a,b,entity_type) values(null,'x, y','kind_three')")).toEqual(['kind_three']);
+  });
+});
+
+describe('p7 csv: a failed snapshot errors the stream at once (Low-4)', () => {
+  it('errors the stream when the failure listener fires, without any read, and releases once', async () => {
+    let fire: ((error: Error) => void) | undefined;
+    const onClose = vi.fn();
+    const stream = csvStream({
+      header: ['n'], maxRows: 10, batchSize: 2,
+      fetchBatch: async () => ({ rows: [], last: null }),
+      toCells: (n: number) => [n],
+      onClose,
+      onFailure: (listener) => { fire = listener; }
+    });
+    const reader = stream.getReader();
+    expect(fire).toBeDefined();
+    fire!(new Error('snapshot lost'));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await expect(reader.read()).rejects.toThrow('snapshot lost');
+    await expect(reader.closed).rejects.toThrow('snapshot lost');
+  });
+
+  it('ignores a failure that arrives after the file ended', async () => {
+    let fire: ((error: Error) => void) | undefined;
+    const stream = csvStream({ header: ['n'], maxRows: 1, fetchBatch: async () => ({ rows: [], last: null }), toCells: (n: number) => [n], onFailure: (listener) => { fire = listener; } });
+    const reader = stream.getReader();
+    for (;;) if ((await reader.read()).done) break;
+    expect(() => fire!(new Error('late'))).not.toThrow();
+  });
+});
+
+describe('p7 csv: the two 429 notices (Low-6)', () => {
+  it('tells "you already have an export running" from "the system is busy"', () => {
+    expect(exportRefusalForStatus(429, 'EXPORT_ALREADY_RUNNING')).toBe('busy_own');
+    expect(exportRefusalForStatus(429, 'TOO_MANY_REQUESTS')).toBe('busy');
+    expect(exportRefusalForStatus(429, null)).toBe('busy');
+    expect(exportRefusalMessage('busy_own')).toContain('すでに書き出し中');
+    expect(exportRefusalMessage('busy')).toContain('混み合っています');
+    expect(exportRefusalMessage('busy_own')).not.toBe(exportRefusalMessage('busy'));
   });
 });
