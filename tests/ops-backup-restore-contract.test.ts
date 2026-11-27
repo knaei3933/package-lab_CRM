@@ -17,6 +17,14 @@ describe('backup/restore operational contract', () => {
     // p7/queue M-2: the run-lock fds (9, 8) are closed for every command the script starts, so no child keeps the lock.
     expect(backup).toContain('if ! client_version_output=$("$pg_dump_cmd" --version 9>&- 8>&-); then');
     expect(backup).toContain('"$connection_database" 9>&- 8>&- \\');
+    // The other long-lived children keep the lock fds closed too: the snapshot node inside the coproc, both gpg encryptions,
+    // the document tar and the restore proof. (The stop's tree wait is a second guard; a lost closure should still be seen.)
+    expect(backup).toContain('node --input-type=module -e "$snapshot_js" "$expected_rows_file" 9>&- 8>&-');
+    expect(backup).toContain('--output "$db_gpg" --encrypt 9>&- 8>&- &');
+    expect(backup).toContain('--output "$docs_gpg" --encrypt 9>&- 8>&- &');
+    expect(backup).toContain('tar --create --directory="$DOCUMENT_STORAGE_DIR" --numeric-owner . 9>&- 8>&- \\');
+    expect(backup).toContain('"$restore_script" 9>&- 8>&-');
+    expect((backup.match(/9>&- 8>&-/g) ?? []).length).toBeGreaterThanOrEqual(18);
   });
 
   it('restores via stdin and libpq environment without a credential URL argument', () => {
