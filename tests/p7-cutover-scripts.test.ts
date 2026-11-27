@@ -387,6 +387,29 @@ describe('NAS cutover scripts', () => {
     expect(output.split('\n').filter(line => line.trim().length > 0).length).toBeLessThanOrEqual(3);
   });
 
+  // D6: an entry whose tag is a string but not a valid migration name (empty, wrong shape) or whose SQL file is missing
+  // used to end in a Node stack trace and rc 1; it is the same kind of refusal as the cases above: one short line, rc 2.
+  it.each([
+    ['an empty tag', '{"entries":[{"tag":""}]}', /migration journal is invalid: invalid journal tag/],
+    ['a tag of the wrong shape', '{"entries":[{"tag":"not-a-migration"}]}', /migration journal is invalid: invalid journal tag/],
+    ['a tag with no SQL file', '{"entries":[{"tag":"0099_missing_sql"}]}', /migration journal is invalid: journal SQL missing: 0099_missing_sql/]
+  ])('fails briefly (rc 2, no stack, no migrate call) when a journal entry has %s', async (title, journalText, expected) => {
+    const work = path.join(root, `journal-tag-${title.replace(/\W+/g, '-')}`);
+    const migrations = path.join(work, 'drizzle');
+    mkdirSync(path.join(migrations, 'meta'), { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(migrations, 'meta/_journal.json'), journalText, { mode: 0o600 });
+    prepareFakeCutover(work);
+    const error = await expectFailure(execFileAsync(cutover, ['full'], {
+      cwd: repo,
+      env: baseEnv({ __root: work, CUTOVER_MIGRATIONS_DIR: migrations })
+    }), expected);
+    const failure = error as { code?: unknown; stdout?: string; stderr?: string };
+    expect(failure.code).toBe(2);
+    const output = `${failure.stdout ?? ''}\n${failure.stderr ?? ''}`;
+    expect(output).not.toMatch(/Error:\s+invalid journal|TypeError|SyntaxError|\n\s+at\s+/);
+    expect(existsSync(path.join(work, 'npx-calls.tsv'))).toBe(false);
+  });
+
   it.each([
     ['null entry', '{"entries":[null]}'],
     ['numeric entry', '{"entries":[3]}'],

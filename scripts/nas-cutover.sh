@@ -122,16 +122,23 @@ if (journal.entries.some(entry => !entry || typeof entry !== 'object' || typeof 
   console.error('migration journal entry is invalid');
   process.exit(2);
 }
-const tags = journal.entries.map(entry => {
-  if (!/^[0-9]{4}_[a-z0-9_]+$/.test(entry.tag)) throw new Error(`invalid journal tag: ${entry.tag}`);
-  if (!existsSync(join(dir, `${entry.tag}.sql`))) throw new Error(`journal SQL missing: ${entry.tag}`);
-  return entry.tag;
-});
-if (new Set(tags).size !== tags.length) throw new Error('duplicate journal tag');
-const files = readdirSync(dir).filter(name => /^[0-9]{4}_[a-z0-9_]+\.sql$/.test(name));
-const extra = files.filter(name => !tags.includes(name.replace(/\.sql$/, '')));
-if (files.length !== tags.length || extra.length > 0) {
-  throw new Error(`journal/SQL count mismatch: journal=${tags.length} sql=${files.length} extra=${extra.length}`);
+let tags;
+try {
+  tags = journal.entries.map(entry => {
+    if (!/^[0-9]{4}_[a-z0-9_]+$/.test(entry.tag)) throw new Error(`invalid journal tag: ${entry.tag}`);
+    if (!existsSync(join(dir, `${entry.tag}.sql`))) throw new Error(`journal SQL missing: ${entry.tag}`);
+    return entry.tag;
+  });
+  if (new Set(tags).size !== tags.length) throw new Error('duplicate journal tag');
+  const files = readdirSync(dir).filter(name => /^[0-9]{4}_[a-z0-9_]+\.sql$/.test(name));
+  const extra = files.filter(name => !tags.includes(name.replace(/\.sql$/, '')));
+  if (files.length !== tags.length || extra.length > 0) {
+    throw new Error(`journal/SQL count mismatch: journal=${tags.length} sql=${files.length} extra=${extra.length}`);
+  }
+} catch (error) {
+  // One short line and rc 2, like the other journal refusals: never a stack trace.
+  console.error(`migration journal is invalid: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(2);
 }
 console.log(tags.length);
 JS
