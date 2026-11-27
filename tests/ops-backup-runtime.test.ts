@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { cpus, loadavg, tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -239,11 +239,35 @@ function backupEnv(extra: Record<string, string>) {
   };
 }
 
-async function runBackup(extra: Record<string, string> = {}) {
-  try {
-    return await execFileAsync(path.join(repo, 'scripts/backup-kanei.sh'), [], {
-      cwd: repo,
-      env: {
+/**
+ * How much slower than an idle machine this one is right now, from its own load average (measured, p7/queue 5th fix: the
+ * retention test takes 5.6 s idle, 18.8 s at load ~25 and 36.8 s at load ~100 on 20 cores; the slow part is the restore proof,
+ * which keeps making progress — it is slow, not stuck). 1 when idle; at most 6.
+ */
+function slownessFactor(): number {
+  const load = Math.max(loadavg()[0]!, loadavg()[1]!) / Math.max(1, cpus().length);
+  return Math.min(6, Math.max(1, Math.ceil(1 + 2 * load)));
+}
+
+/** The longest a test that runs the whole backup script may take: far above the watchdog in runBackup, which is the real limit. */
+const BACKUP_TEST_CEILING_MS = 480_000;
+
+/**
+ * Runs the backup script and returns what execFile would (stdout, stderr; a failure rejects with `code`, `stdout`, `stderr`).
+ * Every stage line the script prints is written at once, with the milliseconds since the start, to this process's stderr
+ * (`[ops-backup-timing]`), so a run that is slow or never ends still shows WHICH stage it was in (a timed-out test keeps
+ * no stdout of its own). The script is stopped (SIGTERM, then SIGKILL) after `limitMs`.
+ */
+async function runBackup(extra: Record<string, string> = {}, options: { limitMs?: number } = {}) {
+  // The watchdog: 60 s on an idle machine, longer in proportion to how slow the machine is right now. A script that makes
+  // no end of it within that time is stopped, and the stage lines above say where it was.
+  const limitMs = options.limitMs ?? 60_000 * slownessFactor();
+  const began = Date.now();
+  const mark = (text: string) => process.stderr.write(`[ops-backup-timing] +${Date.now() - began}ms ${text}\n`);
+  mark(`start: load ${loadavg().map(value => value.toFixed(1)).join('/')}, ${cpus().length} cores, watchdog ${limitMs}ms`);
+  const child = spawn(path.join(repo, 'scripts/backup-kanei.sh'), [], {
+    cwd: repo,
+    env: {
       ...process.env,
       DATABASE_URL: sourceUrl,
       DOCUMENT_STORAGE_DIR: documents,
@@ -260,13 +284,38 @@ async function runBackup(extra: Record<string, string> = {}) {
       KANEI_PREFLIGHT_TMPDIR: gpgParent, // short directory: tsx's unix socket must fit in 107 bytes
       PATH: process.env.PATH!,
       ...extra
-      },
-      timeout: 60_000
-    });
+    },
+    stdio: ['ignore', 'pipe', 'pipe']
+  });
+  let stdout = '';
+  let stderr = '';
+  let pending = '';
+  child.stdout.on('data', chunk => {
+    stdout += String(chunk);
+    pending += String(chunk);
+    for (let newline = pending.indexOf('\n'); newline >= 0; newline = pending.indexOf('\n')) {
+      const line = pending.slice(0, newline);
+      pending = pending.slice(newline + 1);
+      if (line.startsWith('backup stage:')) mark(line);
+    }
+  });
+  child.stderr.on('data', chunk => { stderr += String(chunk); });
+  const timer = setTimeout(() => {
+    mark(`limit of ${limitMs}ms reached: SIGTERM`);
+    child.kill('SIGTERM');
+    setTimeout(() => { mark('still running 15 s after SIGTERM: SIGKILL'); child.kill('SIGKILL'); }, 15_000).unref();
+  }, limitMs);
+  try {
+    const { code, signal } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => child.once('close', (exitCode, exitSignal) => resolve({ code: exitCode, signal: exitSignal })));
+    mark(`finished code=${code} signal=${signal ?? ''}`);
+    if (code === 0) return { stdout, stderr };
+    throw Object.assign(new Error(`backup exited with ${code ?? signal}`), { code, signal, killed: signal !== null, stdout, stderr });
   } catch (error) {
     const failure = error as { stdout?: string; stderr?: string };
     console.error(`backup stdout:\n${failure.stdout ?? ''}\nbackup stderr:\n${failure.stderr ?? ''}`);
     throw error;
+  } finally {
+    clearTimeout(timer);
   }
 }
 async function lastAttempt() {
@@ -358,7 +407,7 @@ describe('backup and restore runtime operations', () => {
     expect(await databaseExists(verifyDb)).toBe(false);
     expect((await readFile(alertFile, 'utf8')).includes('completed')).toBe(true);
     expect(await stat(path.join(state, 'backup.lock')).then(value => value.isFile())).toBe(true);
-  }, 120_000);
+  }, BACKUP_TEST_CEILING_MS);
 
   it('retains current verified backups and plans rather than silently deleting old sets', async () => {
     await execFileAsync(path.join(repo, 'scripts/prune-kanei-backups.sh'), ['--timestamp', successTimestamp], {
@@ -403,7 +452,7 @@ describe('backup and restore runtime operations', () => {
     expect((await readdir(path.dirname(root))).filter(name => name === path.basename(root))).toHaveLength(1);
     successTimestamp = success.timestamp;
     successArtifacts = publishedArtifacts;
-  }, 120_000);
+  }, BACKUP_TEST_CEILING_MS);
 
   it('cleans a restore drill database and work folder on success', async () => {
     const report = path.join(root, 'drill-success.json');
@@ -464,7 +513,7 @@ describe('backup and restore runtime operations', () => {
     expect(await databaseExists(verifyDb)).toBe(false);
     successTimestamp = ciSuccess.timestamp;
     successArtifacts = ciSuccess.primary;
-  }, 120_000);
+  }, BACKUP_TEST_CEILING_MS);
 
   it('fails when a restored table has fewer rows than the backup manifest', async () => {
     await dropDatabase(rowDb);
@@ -707,6 +756,17 @@ describe('backup and restore runtime operations', () => {
     expect(result.stderr).not.toContain('stays held');
   }, 120_000);
 
+  it('the runBackup watchdog stops a script that does not finish (a stand-in pg_dump that never ends) and the lock is free after', async () => {
+    const stub = path.join(root, 'never-ending-dump.js');
+    await writeSlowStopDump(stub, path.join(root, 'never-ending-started'));
+    expect(await waitLockFree(40_000)).toBe(true);
+    const began = Date.now();
+    await expect(runBackup({ PG_DUMP_CMD: stub, STUB_STOP_DELAY_MS: '300' }, { limitMs: 3_000 })).rejects.toMatchObject({ code: 143 });
+    expect(Date.now() - began).toBeLessThan(30_000);
+    expect(await waitLockFree(40_000)).toBe(true);
+    expect((await lastAttempt()).reason).toBe('terminated by SIGTERM');
+  }, BACKUP_TEST_CEILING_MS);
+
   it('removes exact owned stale work folders at startup', async () => {
     const staleDir = path.join(root, 'kanei-backup-work-20260101000000.abcd12');
     await mkdir(staleDir, { mode: 0o700 });
@@ -714,7 +774,7 @@ describe('backup and restore runtime operations', () => {
     await writeFile(path.join(staleDir, 'pgpass.password'), 'fixture-only', { mode: 0o600 });
     await expect(runBackup({ BACKUP_GPG_PUBLIC_KEY: path.join(root, 'missing-public.asc'), TMPDIR: root })).rejects.toBeTruthy();
     expect(existsSync(staleDir)).toBe(false);
-  }, 60_000);
+  }, BACKUP_TEST_CEILING_MS);
 
   it('rejects document hash drift before publishing and preserves the prior success', async () => {
     let documentPath = '';
@@ -735,7 +795,7 @@ describe('backup and restore runtime operations', () => {
     expect((await lastAttempt()).status).toBe('failed');
     expect((await lastAttempt()).reason).toContain('isolated restore verification failed');
     await writeFile(documentPath, original, { mode: 0o600 });
-  }, 120_000);
+  }, BACKUP_TEST_CEILING_MS);
 
   it('rejects protected restore target names in shell and mjs guards', async () => {
     const protectedName: string = 'prod_guard_scratch';
@@ -765,7 +825,7 @@ describe('backup and restore runtime operations', () => {
     await expect(runBackup({ BACKUP_VERIFY_DATABASE_URL: databaseUrl })).rejects.toBeTruthy();
     expect((await lastAttempt()).status).toBe('failed');
     expect((await lastAttempt()).reason).toContain('restore verification target must be a kanei_backup_verify_ scratch database');
-  }, 60_000);
+  }, BACKUP_TEST_CEILING_MS);
 
   it('fails health inspection when the verified success is stale', async () => {
     await runBackup({ BACKUP_PRUNE_ENABLED: 'false' });
@@ -793,7 +853,7 @@ describe('backup and restore runtime operations', () => {
     });
     const healthy = JSON.parse(await readFile(path.join(state, 'last-health.json'), 'utf8'));
     expect(healthy.passed).toBe(true);
-  }, 30_000);
+  }, BACKUP_TEST_CEILING_MS);
 
   it('prunes complete primary and secondary sets only after every verified gate', async () => {
     const createFixture = async (name: string, options: { verified?: boolean; corruptPrimary?: boolean; corruptSecondary?: boolean }) => {
@@ -875,7 +935,7 @@ describe('backup and restore runtime operations', () => {
     expect(attempt.reason).toContain('pg_dump');
     expect(await failedAlertCount()).toBe(alertsBefore + 1);
     await expectNoSuccess();
-  }, 60_000);
+  }, BACKUP_TEST_CEILING_MS);
 
   it('rejects an invalid encryption key before publishing', async () => {
     const alertsBefore = await failedAlertCount();
@@ -885,7 +945,7 @@ describe('backup and restore runtime operations', () => {
     expect((await lastAttempt()).status).toBe('failed');
     expect(await failedAlertCount()).toBe(alertsBefore + 1);
     await expectNoSuccess();
-  }, 60_000);
+  }, BACKUP_TEST_CEILING_MS);
 
   it('rejects an unavailable secondary destination and never marks success', async () => {
     const alertsBefore = await failedAlertCount();
@@ -893,7 +953,7 @@ describe('backup and restore runtime operations', () => {
     expect((await lastAttempt()).status).toBe('failed');
     expect(await failedAlertCount()).toBe(alertsBefore + 1);
     await expectNoSuccess();
-  }, 60_000);
+  }, BACKUP_TEST_CEILING_MS);
 
   it('rejects a real free-space shortage (df with its header) on the primary destination', async () => {
     const alertsBefore = await failedAlertCount();
@@ -909,7 +969,7 @@ describe('backup and restore runtime operations', () => {
     expect((await lastAttempt()).reason).toContain('insufficient free space');
     expect(await failedAlertCount()).toBe(alertsBefore + 1);
     await expectNoSuccess();
-  }, 60_000);
+  }, BACKUP_TEST_CEILING_MS);
 
   it('rejects a corrupted archive, a truncated archive, and a wrong restore keyring', async () => {
     const fixtures = path.join(root, 'corrupt');
@@ -1048,7 +1108,7 @@ describe('backup and restore runtime operations', () => {
       const attempt = await lastAttempt();
       expect(attempt.status).toBe('success');
       expect(await workDirs()).toHaveLength(0);
-    }, 120_000);
+    }, BACKUP_TEST_CEILING_MS);
 
     it('passes when a row is written after counting and before pg_dump, and holds no open transaction afterwards', async () => {
       const insert = `psql -w -q -d ${JSON.stringify(sourceDb)} -c "insert into audit_events (id, action, entity_type, entity_id) values (gen_random_uuid(), 'race', 'ops', 'snapshot')" >/dev/null`;
@@ -1062,7 +1122,7 @@ describe('backup and restore runtime operations', () => {
       const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
       successTimestamp = success.timestamp;
       successArtifacts = { database: success.primary.database, documents: success.primary.documents, manifest: success.primary.manifest };
-    }, 120_000);
+    }, BACKUP_TEST_CEILING_MS);
 
     it('leaves no snapshot session after a failed dump or a SIGTERM', async () => {
       const dumpFail = path.join(root, 'snapshot-dump-fail.sh');
@@ -1082,7 +1142,7 @@ describe('backup and restore runtime operations', () => {
       expect((await execFileAsync('ps', ['-eo', 'args'])).stdout.includes(slow)).toBe(false); // the dump wrapper was stopped too
       await waitFor(async () => Number(await queryScalar('postgres', `select count(*) from pg_stat_activity where datname = '${sourceDb}' and state like 'idle in transaction%'`)) === 0, 'snapshot holder to close');
       await waitFor(async () => !(await databaseExists(verifyDb)), 'verification database cleanup');
-    }, 120_000);
+    }, BACKUP_TEST_CEILING_MS);
 
     it('keeps the password out of every file, the process list, and SIGKILL residue', async () => {
       const slow = await sleepingDump('slow-cred-dump.sh', 5);
@@ -1114,7 +1174,7 @@ describe('backup and restore runtime operations', () => {
       const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
       successTimestamp = success.timestamp;
       successArtifacts = { database: success.primary.database, documents: success.primary.documents, manifest: success.primary.manifest };
-    }, 120_000);
+    }, BACKUP_TEST_CEILING_MS);
 
     it('stops before creating anything when the work area lacks free space, and checks it when it has enough', async () => {
       const calls = path.join(root, 'df-calls.txt');
@@ -1139,7 +1199,7 @@ describe('backup and restore runtime operations', () => {
       const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
       successTimestamp = success.timestamp;
       successArtifacts = { database: success.primary.database, documents: success.primary.documents, manifest: success.primary.manifest };
-    }, 120_000);
+    }, BACKUP_TEST_CEILING_MS);
 
     it('warns about an old set that exists on only one destination and keeps it', async () => {
       const lonely = '20250101000000';
@@ -1184,7 +1244,7 @@ describe('backup and restore runtime operations', () => {
       expect((await lastAttempt()).status).toBe('success');
       expect(await databaseExists(verifyDb)).toBe(false);
       await recordSuccess();
-    }, 120_000);
+    }, BACKUP_TEST_CEILING_MS);
 
     it('lets two runs with different state folders share a TMPDIR only by refusing the second one', async () => {
       const stateB = path.join(root, 'state-b');
@@ -1206,7 +1266,7 @@ describe('backup and restore runtime operations', () => {
       expect(result.code).toBe(0);
       expect((await lastAttempt()).status).toBe('success');
       await recordSuccess();
-    }, 120_000);
+    }, BACKUP_TEST_CEILING_MS);
 
     it('never writes the password to any file while the restore stage runs', async () => {
       const hits = new Set<string>();
@@ -1229,7 +1289,7 @@ describe('backup and restore runtime operations', () => {
       }
       expect([...hits]).toEqual([]);
       await recordSuccess();
-    }, 120_000);
+    }, BACKUP_TEST_CEILING_MS);
 
     it('counts from the same snapshot even when a row commits while the count waits on a lock', async () => {
       const url = withDatabase(sourceDb);
@@ -1273,7 +1333,7 @@ describe('backup and restore runtime operations', () => {
         expect(error?.stderr).toContain('secondary backup copy hash mismatch');
         expect((await readdir(primary)).filter(name => name.endsWith('.gpg')).sort()).toEqual(before);
         await expectNoSuccess();
-      }, 120_000);
+      }, BACKUP_TEST_CEILING_MS);
     }
 
     for (const place of ['primary', 'secondary', 'tmp'] as const) {
@@ -1286,7 +1346,7 @@ describe('backup and restore runtime operations', () => {
         expect(await workDirs()).toHaveLength(0);
         expect((await lastAttempt()).status).toBe('failed');
         await expectNoSuccess();
-      }, 60_000);
+      }, BACKUP_TEST_CEILING_MS);
     }
 
     it('names the missing TMPDIR folder instead of only saying the backup failed', async () => {
@@ -1296,7 +1356,7 @@ describe('backup and restore runtime operations', () => {
       expect(refused?.stderr).toContain(`TMPDIR is not a usable directory: ${missing}`);
       expect((await lastAttempt()).reason).toContain('TMPDIR is not a usable directory');
       expect(await databaseExists(verifyDb)).toBe(false);
-    }, 60_000);
+    }, BACKUP_TEST_CEILING_MS);
 
     it('rejects a too-long preflight directory before any database work', async () => {
       const longName = path.join(root, 'x'.repeat(70));
@@ -1309,7 +1369,7 @@ describe('backup and restore runtime operations', () => {
       expect(await workDirs()).toHaveLength(0);
       expect(Date.now() - started).toBeLessThan(5000);
       expect(await databaseExists(verifyDb)).toBe(false);
-    }, 60_000);
+    }, BACKUP_TEST_CEILING_MS);
 
     it('stops when the schema preflight report does not pass', async () => {
       const wrapper = path.join(root, 'failing-preflight-restore.sh');
@@ -1325,6 +1385,6 @@ describe('backup and restore runtime operations', () => {
       expect((await lastAttempt()).status).toBe('failed');
       expect((await readdir(primary)).filter(name => name.endsWith('.gpg')).sort()).toEqual(before);
       await expectNoSuccess();
-    }, 120_000);
+    }, BACKUP_TEST_CEILING_MS);
   });
 });
