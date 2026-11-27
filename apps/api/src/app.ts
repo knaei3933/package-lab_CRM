@@ -9205,7 +9205,15 @@ export function createApp({
       poUpdatedAt: makerPurchaseOrders.updatedAt,
       creatorId: users.id,
       creatorName: users.displayName,
-      provisionalAt: sql<Date | null>`(select max(e.recorded_at) from maker_po_events e where e.maker_purchase_order_id = ${makerPurchaseOrders.id} and e.provisional = true)`
+      provisionalAt: sql<Date | null>`(select max(e.recorded_at) from maker_po_events e where e.maker_purchase_order_id = ${makerPurchaseOrders.id} and e.provisional = true)`,
+      // "Waiting since" of the paper kinds is the time of the RECORD that put the paper into the waiting state (never the
+      // paper row's updated_at, which moves with any later edit); null when no such record exists (old data).
+      // Sent: the newest proven send (an EML check that passed, or a confirmed manual verification).
+      sentAt: sql<Date | null>`greatest(
+        (select max(e.recorded_at) from maker_po_events e where e.maker_purchase_order_id = ${makerPurchaseOrders.id} and e.event_type = 'SEND_EVIDENCE_REGISTERED' and e.verification_status = 'VERIFIED'),
+        (select max(v.recorded_at) from maker_po_send_manual_verifications v where v.maker_purchase_order_id = ${makerPurchaseOrders.id} and v.result = 'confirmed'))`,
+      // Cancelled: the record of the cancellation.
+      cancelledAt: sql<Date | null>`(select max(e.recorded_at) from maker_po_events e where e.maker_purchase_order_id = ${makerPurchaseOrders.id} and e.event_type = 'MAKER_PO_CANCELLED')`
     };
     const provenSendSql = sql`(exists (select 1 from maker_po_events e where e.maker_purchase_order_id = ${makerPurchaseOrders.id} and e.event_type = 'SEND_EVIDENCE_REGISTERED' and e.verification_status = 'VERIFIED') or exists (select 1 from maker_po_send_manual_verifications v where v.maker_purchase_order_id = ${makerPurchaseOrders.id} and v.result = 'confirmed'))`;
     const papersWhere = async (condition: ReturnType<typeof and>) => capped(await db.select(paperColumns).from(makerPurchaseOrders)
@@ -9293,7 +9301,7 @@ export function createApp({
         order: orderOf(row),
         makerPurchaseOrder: paperOf(row),
         subjectId: row.poId,
-        waitingSince: row.provisionalAt ?? row.poUpdatedAt,
+        waitingSince: row.provisionalAt ?? row.sentAt ?? null,
         requestedBy: null,
         detail: { provisionalAcceptanceRecorded: row.provisionalAt !== null, provisionalRecordedAt: row.provisionalAt },
         deepLink: link('acceptance', row, {
@@ -9312,7 +9320,7 @@ export function createApp({
         order: orderOf(row),
         makerPurchaseOrder: paperOf(row),
         subjectId: row.poId,
-        waitingSince: row.poUpdatedAt,
+        waitingSince: row.cancelledAt ?? null,
         requestedBy: null,
         detail: {},
         deepLink: link('cancellation_ack', row, {
@@ -9325,11 +9333,18 @@ export function createApp({
 
     // 6–8. order states that wait for the representative. One bounded query
     // per kind (P1 review M8), the exception origins read in one batch.
-    const ordersWhere = async (condition: ReturnType<typeof and>) => capped(await db.select(orderColumns).from(filmSupplyOrders)
+    const ordersWhere = async <X extends Record<string, ReturnType<typeof sql>>>(condition: ReturnType<typeof and>, extra?: X) => capped(await db.select({ ...orderColumns, ...(extra ?? ({} as X)) }).from(filmSupplyOrders)
       .innerJoin(projects, eq(projects.id, filmSupplyOrders.projectId))
       .where(and(liveOrder, condition))
       .orderBy(asc(filmSupplyOrders.updatedAt), asc(filmSupplyOrders.id))
       .limit(limit + 1));
+    // Waiting to create a maker paper since: the newest record that moved the order into MAKER_PO_READY (its audit row),
+    // or the newest cancellation of a paper of this order (a new paper is then needed) — whichever is later; null for old data.
+    const readySince = sql<Date | null>`greatest(
+      (select max(a.occurred_at) from audit_events a where a.entity_type = 'film_supply_order' and a.entity_id = ${filmSupplyOrders.id}::text
+        and a.action = 'FILM_SUPPLY_ORDER_TRANSITIONED' and a.after_state ->> 'status' = 'MAKER_PO_READY'),
+      (select max(e.recorded_at) from maker_po_events e join maker_purchase_orders m on m.id = e.maker_purchase_order_id
+        where m.film_supply_order_id = ${filmSupplyOrders.id} and e.event_type = 'MAKER_PO_CANCELLED'))`;
     const creationOrders = await ordersWhere(and(
       sql`${filmSupplyOrders.status}::text = 'MAKER_PO_READY'`,
       sql`not exists (select 1 from maker_purchase_orders m where m.film_supply_order_id = ${filmSupplyOrders.id} and m.status <> 'CANCELLED' and m.deleted_at is null)`,
@@ -9337,7 +9352,7 @@ export function createApp({
         and (exists (select 1 from maker_po_events e where e.maker_purchase_order_id = m.id and e.event_type = 'SEND_EVIDENCE_REGISTERED' and e.verification_status = 'VERIFIED')
           or exists (select 1 from maker_po_send_manual_verifications v where v.maker_purchase_order_id = m.id and v.result = 'confirmed'))
         and not exists (select 1 from maker_po_events e where e.maker_purchase_order_id = m.id and e.event_type = 'MAKER_CANCELLATION_ACKNOWLEDGED'))`
-    ));
+    ), { readySince });
     for (const row of creationOrders) {
       const paymentGate = evaluatePaymentGate({ paymentTerms: row.paymentTerms });
       items.push({
@@ -9348,7 +9363,7 @@ export function createApp({
         order: orderOf(row),
         makerPurchaseOrder: null,
         subjectId: row.orderId,
-        waitingSince: row.orderUpdatedAt,
+        waitingSince: row.readySince ?? null,
         requestedBy: null,
         detail: { blockers: paymentGate.ok ? [] : [{ code: paymentGate.code, message: paymentGate.message }] },
         deepLink: link('maker_po', row, {
@@ -9525,10 +9540,18 @@ export function createApp({
     // are over (PAYMENT_TERMS_ATTENTION_CLOSED_STATES) leave the list. Until P4
     // only DUAL_APPROVED / MAKER_PO_READY were listed, so a new 未定 order reached
     // the home screen only once it already blocked the approval.
+    // Undetermined since: the newest record that set the term to 未定 (its audit row); when the term was never changed
+    // it is still the value the order was created with, so the creation time; null when the trail has only other
+    // changes (old data).
+    const undeterminedSince = sql<Date | null>`coalesce(
+      (select max(a.occurred_at) from audit_events a where a.entity_type = 'film_supply_order' and a.entity_id = ${filmSupplyOrders.id}::text
+        and a.action = 'FILM_SUPPLY_ORDER_PAYMENT_TERMS_UPDATED' and a.after_state ->> 'paymentTerms' = 'undetermined'),
+      case when not exists (select 1 from audit_events a where a.entity_type = 'film_supply_order' and a.entity_id = ${filmSupplyOrders.id}::text
+        and a.action = 'FILM_SUPPLY_ORDER_PAYMENT_TERMS_UPDATED') then ${filmSupplyOrders.createdAt} end)`;
     const blockedRows = (await ordersWhere(and(
       notInArray(sql`${filmSupplyOrders.status}::text`, [...PAYMENT_TERMS_ATTENTION_CLOSED_STATES]),
       sql`coalesce(${filmSupplyOrders.paymentTerms}, 'undetermined') = 'undetermined'`
-    ))).filter((row) => paymentTermsAttention({ orderStatus: row.orderStatus, paymentTerms: row.paymentTerms }).length > 0);
+    ), { undeterminedSince })).filter((row) => paymentTermsAttention({ orderStatus: row.orderStatus, paymentTerms: row.paymentTerms }).length > 0);
     // Whether the PATCH in deepLink.action can succeed now (P-5: frozen states
     // and a CEO-approved paper lock the term). One batch query, no amounts.
     const blockedApprovedPapers = blockedRows.length === 0 ? [] : await db.select({ filmSupplyOrderId: makerPurchaseOrders.filmSupplyOrderId })
@@ -9553,7 +9576,7 @@ export function createApp({
           // `paymentTermsLock` then says why, and the PATCH would answer 422 PAYMENT_TERMS_LOCKED.
           paymentTermsEditable: termsChange.ok,
           paymentTermsLock: termsChange.ok ? null : { code: termsChange.code, reason: termsChange.reason, message: termsChange.message },
-          waitingSince: row.orderUpdatedAt,
+          waitingSince: row.undeterminedSince ?? null,
           deepLink: link('payment_terms', row, {
             subjectId: row.orderId,
             action: { method: 'PATCH', path: `/api/film-supply-orders/${row.orderId}/payment-terms` }
