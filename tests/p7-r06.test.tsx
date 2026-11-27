@@ -10,7 +10,6 @@ import {
   sessions, users, uuidv7
 } from '@kanei/db';
 import { createApp } from '../apps/api/src/app.js';
-import { RECORDS_PER_TYPE_LIMIT } from '../apps/api/src/records-routes.js';
 import { issueToken, SESSION_COOKIE, sessionTokenHashForRole } from '../apps/api/src/auth.js';
 import { STAFF_VISIBLE_STATE_KEYS, VIEWER_VISIBLE_STATE_KEYS } from '../apps/web/src/lib/redaction.js';
 
@@ -189,7 +188,7 @@ beforeAll(async () => {
   await db.execute(sql`insert into film_supply_orders (id, project_id, code, status, seven_purchase_order_id, payment_terms, created_by_user_id)
     values (${capOrder}, ${ids.capProject}, 'FSO-R06-CAP', 'DRAFT', ${ids.capSevenPo}, 'on_delivery', ${ids.staff})`);
   await db.execute(sql`insert into film_supply_order_lines (id, film_supply_order_id, line_number, description, ordered_quantity, unit)
-    select gen_random_uuid(), ${capOrder}::uuid, n, 'cap', 1, 'sheets' from generate_series(1, ${RECORDS_PER_TYPE_LIMIT + 1}) as n`);
+    select gen_random_uuid(), ${capOrder}::uuid, n, 'cap', 1, 'sheets' from generate_series(1, 2001) as n`);
   // A deleted project the staff user is still assigned to.
   await db.insert(projects).values({ ...base, id: ids.goneProject, code: 'R06.GONE', name: '合成削除', status: 'ACTIVE', endCustomerAccountId: ids.cust, sevenAccountId: ids.seven, makerAccountId: ids.maker, deletedAt: new Date() });
   await db.insert(projectAssignments).values({ id: uuidv7(), userId: ids.staff, projectId: ids.goneProject });
@@ -249,7 +248,9 @@ describe('records read: every row, from the tables', () => {
     const answer = await records('admin', ids.capProject);
     expect(answer.status).toBe(200);
     expect(answer.body.truncated).toEqual(['film_supply_order_line']);
-    expect(ofType(answer.body, 'film_supply_order_line')).toHaveLength(RECORDS_PER_TYPE_LIMIT);
+    // the cap is 2000 rows per type (far above the 500 / 200 of the audit windows), pinned as a number
+    expect(ofType(answer.body, 'film_supply_order_line')).toHaveLength(2000);
+    expect((answer.body as unknown as { limitPerType: number }).limitPerType).toBe(2000);
     const note = visible(await render(RecordsTruncatedNote({ workspace: { recordsTruncated: answer.body.truncated } })));
     expect(note).toContain('発注の明細');
     expect(note).toContain('続きがあります');
