@@ -223,6 +223,10 @@ describe('p7 csv: audit record is the representative only', () => {
     expect(rows[0]).toEqual(['発生日時', '操作者', '操作者の役割', '操作', '対象の種類', '対象ID', '変更前', '変更後', '要求の記録']);
     // 2 creations + 1 project-bound profile row + 1 company-wide profile row of this project's customer.
     expect(rows.slice(1).filter((row) => row[3] === 'PARTNER_PROFILE_UPDATED')).toHaveLength(2);
+    const created = rows.slice(1).find((row) => row[3] === 'FILM_SUPPLY_ORDER_CREATED')!;
+    expect(created[1]).toBe('合成CSV-staff');
+    expect(created[2]).toBe('staff');
+    expect(created[4]).toBe('film_supply_order');
   });
 
   it('applies the action, entity and Japan-day filters', async () => {

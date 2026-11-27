@@ -7,7 +7,7 @@
  *   double quotes and its quotes are doubled. Rows end with CRLF.
  * - The file starts with a UTF-8 BOM so Excel opens Japanese text correctly.
  */
-export const CSV_BOM = '﻿';
+export const CSV_BOM = '\uFEFF';
 export const CSV_LINE_END = '\r\n';
 
 const FORMULA_LEADERS = new Set(['=', '+', '-', '@', '\t', '\r']);
