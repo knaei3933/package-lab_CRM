@@ -75,6 +75,12 @@ export interface Snapshot {
   failure: () => Error | null;
   /** Throws when the snapshot has failed or been released: a batch must never read from a dead connection. */
   assertOpen: () => void;
+  /**
+   * Registers what to do when the snapshot FAILS (connection lost, idle timeout, lifetime): the stream
+   * is errored at once, so the HTTP response is torn down by the server even if the client never reads.
+   * Called immediately when the snapshot has already failed.
+   */
+  onFailure: (listener: (error: Error) => void) => void;
   release: () => void;
 }
 export interface SnapshotOptions { idleTimeoutMs: number; maxLifetimeMs: number }
@@ -110,19 +116,27 @@ export async function openSnapshot(
   let failure: Error | null = null;
   let released = false;
   let timer: NodeJS.Timeout | undefined;
+  const failureListeners: Array<(error: Error) => void> = [];
   const release = (cause?: Error) => {
     if (released) return;
     released = true;
     if (cause !== undefined && failure === null) failure = cause;
     if (timer !== undefined) clearTimeout(timer);
-    client.removeListener('error', onError);
-    // A failed connection is destroyed (release(error)); a healthy one rolls back and goes back to the pool.
-    const done = () => client.release(failure !== null ? failure : undefined);
+    if (failure !== null) for (const listener of failureListeners.splice(0)) listener(failure);
+    // A failed connection is destroyed (release(error)) and NEVER reused. Its error listener stays on: one
+    // lost connection can emit 'error' twice (the server's termination notice, then "Connection terminated
+    // unexpectedly" when the socket closes), and the second would be unhandled — an ended process — once the
+    // listener is gone. A healthy connection rolls back, loses the listener and goes back to the pool.
+    const done = () => {
+      if (failure === null) client.removeListener('error', onError);
+      client.release(failure !== null ? failure : undefined);
+    };
     if (failure !== null) done();
     else client.query('ROLLBACK').catch(() => { failure = failure ?? new Error('rollback failed'); }).finally(done);
     giveBackSlots();
   };
   const onError = (error: Error) => {
+    if (released) return; // a later error on a connection that is already given up
     console.error('[export] snapshot connection lost:', error.message);
     release(error);
   };
@@ -143,6 +157,10 @@ export async function openSnapshot(
       if (failure !== null) throw failure;
       if (released) throw new Error('export snapshot already released');
     },
+    onFailure: (listener) => {
+      if (failure !== null) listener(failure);
+      else failureListeners.push(listener);
+    },
     release: () => release()
   };
 }
@@ -158,10 +176,11 @@ export function takeSlot(userId: string): Response | null {
 
 function busy(own: boolean): Response {
   return Response.json({
+    // Two codes so a screen can tell "you already have an export running" from "the system is busy".
     error: own
       ? 'すでに書き出し中です。いまの書き出しが終わってから、もう一度書き出してください'
       : '書き出しが混み合っています。しばらく待ってから、もう一度書き出してください',
-    code: 'TOO_MANY_REQUESTS'
+    code: own ? 'EXPORT_ALREADY_RUNNING' : 'TOO_MANY_REQUESTS'
   }, { status: 429, headers: { 'retry-after': '5', 'cache-control': 'no-store' } });
 }
 
@@ -288,6 +307,7 @@ export function registerExportRoutes(app: Hono<any>, { db, recordAuditEvent, sna
         header,
         maxRows: limit,
         onClose: snapshot.release,
+        onFailure: snapshot.onFailure,
         fetchBatch: async (after, size) => {
           snapshot.assertOpen();
           const rows: OrderRow[] = await snapshot.tx.select({
@@ -421,6 +441,7 @@ export function registerExportRoutes(app: Hono<any>, { db, recordAuditEvent, sna
         header,
         maxRows: limit,
         onClose: snapshot.release,
+        onFailure: snapshot.onFailure,
         fetchBatch: async (after, size) => {
           snapshot.assertOpen();
           const rows: AuditRow[] = await snapshot.tx.select({

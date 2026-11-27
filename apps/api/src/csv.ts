@@ -87,6 +87,12 @@ export function csvStream<TRow, TKey>(options: {
   batchSize?: number;
   /** Called once when the stream ends, fails or is cancelled (release the snapshot here). */
   onClose?: () => void;
+  /**
+   * Registers a listener that fails the stream from outside (the snapshot's connection was lost). The stream is
+   * errored at once, not at the next read: a consumer that has stopped reading (its socket buffer is full)
+   * would otherwise keep the HTTP response — and its memory — open until it reads again.
+   */
+  onFailure?: (listener: (error: Error) => void) => void;
 }): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   const batchSize = options.batchSize ?? 500;
@@ -132,6 +138,14 @@ export function csvStream<TRow, TKey>(options: {
   }
 
   return new ReadableStream<Uint8Array>({
+    start(controller) {
+      options.onFailure?.((error) => {
+        if (closed) return;
+        done = true;
+        close();
+        controller.error(error);
+      });
+    },
     cancel() {
       close();
     },

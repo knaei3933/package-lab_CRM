@@ -19,7 +19,7 @@ const ids = {
   admin: uuidv7(), staff: uuidv7(), viewer: uuidv7(), auditor: uuidv7(), outsider: uuidv7(),
   customer: uuidv7(), seven: uuidv7(), maker: uuidv7(),
   project: uuidv7(), small: uuidv7(), empty: uuidv7(), sevenPo: uuidv7(),
-  otherCustomer: uuidv7(), quiet: uuidv7(), raceAudit: uuidv7(), raceOrders: uuidv7(), l5: uuidv7(), slots: uuidv7()
+  otherCustomer: uuidv7(), quiet: uuidv7(), bigAudit: uuidv7(), bigOrders: uuidv7(), raceAudit: uuidv7(), raceOrders: uuidv7(), l5: uuidv7(), slots: uuidv7()
 };
 const tokens: Record<string, string> = {};
 
@@ -116,8 +116,21 @@ beforeAll(async () => {
       (${ids.raceAudit}, 'P7CSV.RACEA', '合成競合監査', 'F1', 'F1', 'KANEI', ${ids.quiet}, ${ids.seven}, ${ids.maker}, ${ids.admin}),
       (${ids.raceOrders}, 'P7CSV.RACEO', '合成競合発注', 'F1', 'F1', 'KANEI', ${ids.customer}, ${ids.seven}, ${ids.maker}, ${ids.admin}),
       (${ids.l5}, 'P7CSV.L5', '合成記録数', 'F1', 'F1', 'KANEI', ${ids.quiet}, ${ids.seven}, ${ids.maker}, ${ids.admin}),
-      (${ids.slots}, 'P7CSV.SLOTS', '合成枠', 'F1', 'F1', 'KANEI', ${ids.customer}, ${ids.seven}, ${ids.maker}, ${ids.admin})
+      (${ids.slots}, 'P7CSV.SLOTS', '合成枠', 'F1', 'F1', 'KANEI', ${ids.customer}, ${ids.seven}, ${ids.maker}, ${ids.admin}),
+      (${ids.bigAudit}, 'P7CSV.BIGA', '合成大きい監査', 'F1', 'F1', 'KANEI', ${ids.quiet}, ${ids.seven}, ${ids.maker}, ${ids.admin}),
+      (${ids.bigOrders}, 'P7CSV.BIGO', '合成大きい台帳', 'F1', 'F1', 'KANEI', ${ids.quiet}, ${ids.seven}, ${ids.maker}, ${ids.admin})
   `);
+  // Bodies of ~10 MB, larger than the socket buffers, so a client that stops reading really backs the server up.
+  await db.execute(sql`
+    insert into audit_events (id, project_id, actor_user_id, action, entity_type, entity_id, after_state, occurred_at)
+    select gen_random_uuid(), ${ids.bigAudit}, ${ids.staff}, 'FILM_SUPPLY_ORDER_CREATED', 'film_supply_order', 'B-' || lpad(n::text, 4, '0'),
+           jsonb_build_object('pad', repeat('x', 12000)), timestamptz '2026-11-05 00:00:00+00' + n * interval '1 second'
+    from generate_series(1, 900) as n`);
+  await db.execute(sql`
+    insert into film_supply_orders (id, project_id, code, payment_terms, created_by_user_id, created_at, updated_at)
+    select gen_random_uuid(), ${ids.bigOrders}, 'BO-' || lpad(n::text, 4, '0') || repeat('y', 2500), 'prepaid', ${ids.staff},
+           timestamptz '2026-11-05 00:00:00+00' + n * interval '1 second', timestamptz '2026-11-05 00:00:00+00'
+    from generate_series(1, 4000) as n`);
   await db.execute(sql`
     insert into audit_events (id, project_id, actor_user_id, action, entity_type, entity_id, after_state, occurred_at)
     select gen_random_uuid(), ${ids.raceAudit}, ${ids.staff}, 'FILM_SUPPLY_ORDER_CREATED', 'film_supply_order', 'E-' || lpad(n::text, 4, '0'),
@@ -456,7 +469,7 @@ describe('p7 csv: the number of exports at once (a held snapshot is a pooled con
       const own = await call('admin', ordersPath(ids.project));
       expect(own.status).toBe(429);
       const ownAnswer = (await own.json()) as { code: string; error: string };
-      expect(ownAnswer.code).toBe('TOO_MANY_REQUESTS');
+      expect(ownAnswer.code).toBe('EXPORT_ALREADY_RUNNING');
       expect(ownAnswer.error).toContain('すでに書き出し中');
       expect(own.headers.get('retry-after')).toBe('5');
       // Other people are not held up by the admin's open export.
@@ -468,7 +481,9 @@ describe('p7 csv: the number of exports at once (a held snapshot is a pooled con
       // Three are open: a fourth person is refused on the total.
       const crowded = await call('auditor', ordersPath(ids.project));
       expect(crowded.status).toBe(429);
-      expect(((await crowded.json()) as { error: string }).error).toContain('混み合って');
+      const crowdedAnswer = (await crowded.json()) as { error: string; code: string };
+      expect(crowdedAnswer.error).toContain('混み合って');
+      expect(crowdedAnswer.code).toBe('TOO_MANY_REQUESTS');
     } finally {
       for (const response of open) await response.body!.cancel();
     }
@@ -509,29 +524,34 @@ async function waitFor(check: () => Promise<boolean>, ms = 8000): Promise<boolea
 
 describe('p7 csv: a snapshot connection that the database closes ends that export only (H-1)', () => {
   /** Opens an export, never reads it, and lets the server close its connection by `cut`. */
-  async function lostSnapshot(target: ReturnType<typeof createApp>, cut: () => Promise<void>) {
+  async function lostSnapshot(target: ReturnType<typeof createApp>, path: string, cut: () => Promise<void>) {
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const as = (key: string, p: string) => target.request(p, { method: 'GET', headers: { cookie: `${SESSION_COOKIE}=${tokens[key]}` } });
     try {
-      const response = await target.request(ordersPath(ids.raceOrders), { method: 'GET', headers: { cookie: `${SESSION_COOKIE}=${tokens.admin}` } });
+      const response = await as('admin', path);
       expect(response.status).toBe(200);
       expect(await exportBackends()).toBe(1);
       await cut();
       // (d) the connection is gone and the process is still here (an unhandled 'error' would end the test run)
       expect(await waitFor(async () => (await exportBackends()) === 0)).toBe(true);
       expect(await waitFor(async () => error.mock.calls.some((call) => String(call[0]).includes('[export] snapshot connection lost')))).toBe(true);
+      // (d') the slots are back BEFORE the stalled client reads anything: onError itself must release,
+      // not the later failed read. The same person can export again at once.
+      const nextOwn = await as('admin', ordersPath(ids.project));
+      expect(nextOwn.status).toBe(200);
+      await nextOwn.arrayBuffer();
       // (b) other requests are answered
-      const other = await target.request(ordersPath(ids.project), { method: 'GET', headers: { cookie: `${SESSION_COOKIE}=${tokens.staff}` } });
+      const other = await as('staff', ordersPath(ids.project));
       expect(other.status).toBe(200);
       await other.arrayBuffer();
-      const me = await target.request('/api/me', { method: 'GET', headers: { cookie: `${SESSION_COOKIE}=${tokens.admin}` } });
-      expect(me.status).toBe(200);
+      expect((await as('admin', '/api/me')).status).toBe(200);
       // (c) the interrupted download ends as a failure, never as a short file
       await expect(response.arrayBuffer()).rejects.toThrow();
-      // (d) the slots are back: the same person exports again, and three people at once still fit
+      // (d) three people at once still fit
       const again: Response[] = [];
       try {
         for (const key of ['admin', 'staff', 'viewer']) {
-          const next = await target.request(ordersPath(ids.project), { method: 'GET', headers: { cookie: `${SESSION_COOKIE}=${tokens[key]}` } });
+          const next = await as(key, ordersPath(ids.project));
           expect(next.status, key).toBe(200);
           again.push(next);
         }
@@ -543,17 +563,75 @@ describe('p7 csv: a snapshot connection that the database closes ends that expor
       error.mockRestore();
     }
   }
+  const terminateExportBackends = async () => {
+    await db.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'kanei-csv-export' and datname = current_database()`);
+  };
 
   it('idle in transaction: the server closes a reader that stopped (timeout injected short; the default stays 300 s)', async () => {
     const fast = createApp({ db, exportSnapshotIdleTimeoutMs: 400 });
-    await lostSnapshot(fast, async () => undefined);
+    await lostSnapshot(fast, ordersPath(ids.raceOrders), async () => undefined);
   });
 
   it('pg_terminate_backend: an operator or failover cutting the connection ends that export only', async () => {
     const plain = createApp({ db });
-    await lostSnapshot(plain, async () => {
-      await db.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'kanei-csv-export' and datname = current_database()`);
-    });
+    await lostSnapshot(plain, ordersPath(ids.raceOrders), terminateExportBackends);
+  });
+
+  it('the audit-record route survives a lost connection the same way (Low-2: its own batch path)', async () => {
+    const plain = createApp({ db });
+    await lostSnapshot(plain, auditPath(ids.raceAudit), terminateExportBackends);
+  });
+
+  it('the audit-record route: idle in transaction (timeout injected short)', async () => {
+    const fast = createApp({ db, exportSnapshotIdleTimeoutMs: 400 });
+    await lostSnapshot(fast, auditPath(ids.raceAudit), async () => undefined);
+  });
+
+  /**
+   * Low-4: the server side of a failed export must close its HTTP connection by itself. A real HTTP server,
+   * a client that sends the request and then stops reading (its socket is paused, so the ~10 MB body backs up),
+   * the database cutting the snapshot — and the server must tear the connection down within a few seconds,
+   * without the client ever reading. (Before: the failure was only noticed at the next read, so the connection
+   * and the buffered batch stayed until the client came back.)
+   */
+  async function serverClosesStalledConnection(path: string, cut: () => Promise<void>, appOptions: Parameters<typeof createApp>[0]) {
+    const { serve } = await import('@hono/node-server');
+    const net = await import('node:net');
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const sockets: import('node:net').Socket[] = [];
+    const server = serve({ fetch: createApp(appOptions).fetch, port: 0, hostname: '127.0.0.1' });
+    server.on('connection', (socket) => sockets.push(socket));
+    await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+    const port = (server.address() as import('node:net').AddressInfo).port;
+    const client = net.connect(port, '127.0.0.1');
+    try {
+      await new Promise<void>((resolve) => client.once('connect', () => resolve()));
+      client.pause();
+      client.write(`GET ${path} HTTP/1.1\r\nHost: x\r\nCookie: ${SESSION_COOKIE}=${tokens.admin}\r\n\r\n`);
+      const serverSide = (): import('node:net').Socket => sockets[0]!;
+      // the server has started writing and is backed up on the client that does not read
+      expect(await waitFor(async () => sockets.length === 1 && serverSide().bytesWritten > 100_000 && serverSide().writableLength > 0, 15000)).toBe(true);
+      expect(serverSide().destroyed).toBe(false);
+      const cutAt = Date.now();
+      await cut();
+      const closed = await waitFor(async () => serverSide().destroyed, 6000);
+      expect(closed, 'the server closed the HTTP connection of the failed export without the client reading').toBe(true);
+      expect(Date.now() - cutAt).toBeLessThan(6000);
+      expect(await waitFor(async () => (await exportBackends()) === 0)).toBe(true);
+    } finally {
+      client.destroy();
+      server.close();
+      quiet.mockRestore();
+    }
+  }
+
+  it('Low-4: the audit-record export whose snapshot is cut is closed by the server although the client never reads', async () => {
+    await serverClosesStalledConnection(auditPath(ids.bigAudit), terminateExportBackends, { db });
+  });
+
+  it('Low-4: the same for the order ledger (and for the idle timeout)', async () => {
+    process.env.KANEI_EXPORT_MAX_ROWS = '30000';
+    await serverClosesStalledConnection(ordersPath(ids.bigOrders), async () => undefined, { db, exportSnapshotIdleTimeoutMs: 1500 });
   });
 
   it('the 15-minute lifetime (injected short) ends a snapshot that is still held, the same way', async () => {
