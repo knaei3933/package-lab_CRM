@@ -41,7 +41,7 @@ import { HIDDEN_BY_ROLE_LABEL, HIDDEN_BY_ROLE_SHORT } from '../lib/redaction';
 import { formatTimestamp, unitChoices, VERIFICATION_STATUS_LABELS } from '../lib/vocabulary';
 import { formatQuantityWithUnit } from '../lib/number-format';
 import { Bilingual } from '../components/Bilingual';
-import { exportHref, exportRefusalMessage } from '../lib/export-download';
+import { EXPORT_TIME_LIMIT_HELP, exportHref, exportRefusalMessage } from '../lib/export-download';
 
 
 /** UI batch A: per-screen tab title (layout template adds 「｜KANEI CRM」). */
@@ -143,6 +143,7 @@ export async function OrdersScreen({ projectId, projectCode, filmOrderCursor, ex
             </form>
           ) : null}
         </div>
+        <Text as="p" type="supporting">{EXPORT_TIME_LIMIT_HELP}</Text>
         <Text as="p" type="supporting">
           この一覧は閲覧用です。記録・状態の変更・保留や取消は、行の「発注の画面」で行います。
         </Text>

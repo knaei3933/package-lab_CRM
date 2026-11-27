@@ -45,13 +45,15 @@ export function exportUpstreamPath(kind: ExportKind, params: URLSearchParams): s
   return `/api/projects/${encodeURIComponent(projectId)}/exports/${kind}.csv${query === '' ? '' : `?${query}`}`;
 }
 
-export type ExportRefusal = 'login' | 'forbidden' | 'missing' | 'too_large' | 'invalid' | 'unavailable';
+export type ExportRefusal = 'login' | 'forbidden' | 'missing' | 'too_large' | 'busy_own' | 'busy' | 'invalid' | 'unavailable';
 
 export const EXPORT_REFUSAL_MESSAGES: Readonly<Record<ExportRefusal, string>> = {
   login: 'ログインの有効期限が切れました。もう一度ログインしてから、書き出してください。',
   forbidden: 'この書き出しをする権限がありません（監査記録の書き出しは代表者だけです）。',
   missing: '案件が見つかりません。案件の一覧から開きなおしてください。',
   too_large: '書き出す行数が上限をこえています。状態・期間などで絞りこんでから、もう一度書き出してください。',
+  busy_own: 'すでに書き出し中です。いまの書き出しが終わってから、もう一度書き出してください（1 人が同時に書き出せるのは 1 本までです）。',
+  busy: '書き出しが混み合っています。しばらく待ってから、もう一度書き出してください。',
   invalid: '書き出しの条件が正しくありません。条件を見なおしてください。',
   unavailable: '書き出せませんでした。時間をおいてもう一度お試しください。'
 };
@@ -61,6 +63,7 @@ export function exportRefusalForStatus(status: number, code: string | null): Exp
   if (status === 403) return 'forbidden';
   if (status === 404) return 'missing';
   if (status === 422) return code === 'EXPORT_TOO_LARGE' ? 'too_large' : 'invalid';
+  if (status === 429) return code === 'EXPORT_ALREADY_RUNNING' ? 'busy_own' : 'busy';
   if (status === 400) return 'invalid';
   return 'unavailable';
 }
@@ -100,3 +103,6 @@ export function isOwnSiteRequest(request: Request, url: URL): boolean {
   const ownHost = request.headers.get('host') ?? url.host;
   return claimedHost === ownHost;
 }
+
+/** One line of help under the export buttons: how long one export may take at most (the snapshot lifetime). */
+export const EXPORT_TIME_LIMIT_HELP = '書き出しは 1 本あたり最長 15 分で打ち切られます（ふつうのファイルは数秒で終わります）。';

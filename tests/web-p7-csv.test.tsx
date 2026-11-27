@@ -90,6 +90,19 @@ describe('web csv: the order list buttons', () => {
     }
   });
 
+  it('item 6: says on the screen that one export lasts at most 15 minutes', async () => {
+    for (const role of ['admin', 'staff']) expect(await renderScreen(role)).toContain('最長 15 分で打ち切られます');
+  });
+
+  it('Low-6: shows two different notices for an export of your own that is still running and for a busy system', async () => {
+    const own = await renderScreen('admin', 'busy_own');
+    const busy = await renderScreen('admin', 'busy');
+    expect(own).toContain('すでに書き出し中です');
+    expect(busy).toContain('混み合っています');
+    expect(own).not.toContain('混み合っています');
+    expect(busy).not.toContain('すでに書き出し中です');
+  });
+
   it('shows the refusal notice written by the relay and ignores anything else', async () => {
     expect(await renderScreen('admin', 'too_large')).toContain('上限をこえています');
     expect(await renderScreen('admin', '<b>x</b>')).not.toContain('<b>x</b>');
@@ -135,6 +148,10 @@ describe('web csv: the relay', () => {
     expect(tooLarge.headers.get('location')).toBe('/p/PRJ/orders?export=too_large');
     const forbidden = await relay('audit-events', base, () => Response.json({ code: 'FORBIDDEN' }, { status: 403 }));
     expect(forbidden.headers.get('location')).toBe('/p/PRJ/orders?export=forbidden');
+    const own = await relay('audit-events', base, () => Response.json({ code: 'EXPORT_ALREADY_RUNNING' }, { status: 429 }));
+    expect(own.headers.get('location')).toBe('/p/PRJ/orders?export=busy_own');
+    const crowded = await relay('audit-events', base, () => Response.json({ code: 'TOO_MANY_REQUESTS' }, { status: 429 }));
+    expect(crowded.headers.get('location')).toBe('/p/PRJ/orders?export=busy');
     const down = await relay('audit-events', base, () => { throw new Error('down'); });
     expect(down.headers.get('location')).toBe('/p/PRJ/orders?export=unavailable');
   });
