@@ -193,8 +193,16 @@ stop_children() {
   collect_descendants "$$"
   if (( ${#stop_pids[@]} == 0 )); then
     # Nothing was found. If /proc could not be read (hidepid, a restricted mount) there may still be children: the shell
-    # knows its own background jobs (the pipelines and the coproc), so they get TERM. With no job either, there is nothing to stop.
-    for pid in $(jobs -p); do kill -TERM "$pid" 2>/dev/null || true; done
+    # knows its own background jobs (the pipelines and the coproc): each was started in its own process group (set -m above),
+    # so one signal to that group reaches every member and every descendant of the job. Why this cannot hit anything else:
+    # `jobs -p` lists only this shell's own jobs, a job's group id is the pid of that job's leader (a live child of this
+    # script), and a pid is never both a live process and the id of another group. This script's group, its parent's and any other
+    # worker's groups have other ids, so they are never signalled, however the script was started (a terminal, cron, systemd).
+    # If the group is gone or was never made, the leader alone gets TERM.
+    for pid in $(jobs -p); do
+      [[ "$pid" =~ ^[0-9]+$ && "$pid" != "$$" ]] || continue
+      kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    done
     return 0
   fi
   # The whole tree, listed before the first signal (a child that dies must not hide its own children).
@@ -483,12 +491,17 @@ db_gpg="$work/database.dump.gpg"
 docs_gpg="$work/documents.tar.gpg"
 manifest="$work/MANIFEST.json"
 expected_rows_file="$work/expected-table-rows.json"
+# Each background job below is started with job control on, so it gets its OWN process group (its leader is a child of this
+# script, never this script's group): the /proc-less fallback in stop_children can then stop a whole job, pipeline members and
+# coproc descendants alike, with one signal to that group.
+set -m
 coproc SNAPSHOT {
   env PGHOST="$connection_host" PGPORT="$connection_port" PGDATABASE="$connection_database" \
     PGUSER="$connection_user" PGPASSWORD="$connection_password" \
     PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
     node --input-type=module -e "$snapshot_js" "$expected_rows_file" 9>&- 8>&-
 }
+set +m
 snapshot_pid=$SNAPSHOT_PID
 snapshot_in=${SNAPSHOT[1]}
 snapshot_line=
@@ -499,6 +512,7 @@ if ! IFS= read -r -t "${BACKUP_SNAPSHOT_TIMEOUT:-120}" -u "${SNAPSHOT[0]}" snaps
 fi
 snapshot_id=${snapshot_line#snapshot }
 echo 'backup stage: database dump and encryption'
+set -m
 env PGHOST="$connection_host" PGPORT="$connection_port" \
   PGUSER="$connection_user" PGPASSWORD="$connection_password" \
   PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
@@ -506,6 +520,7 @@ env PGHOST="$connection_host" PGPORT="$connection_port" \
   | gpg --batch --yes --trust-model always --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
     --output "$db_gpg" --encrypt 9>&- 8>&- &
 dump_pipeline_pid=$!
+set +m
 if ! wait "$dump_pipeline_pid"; then
   stop_children
   failure_reason='pg_dump or database encryption failed'
@@ -515,10 +530,12 @@ close_snapshot
 [[ -s "$db_gpg" ]] || { failure_reason='encrypted database segment is empty'; { echo "$failure_reason" >&2; exit 2; }; }
 
 echo 'backup stage: document archive and encryption'
+set -m
 tar --create --directory="$DOCUMENT_STORAGE_DIR" --numeric-owner . 9>&- 8>&- \
   | gpg --batch --yes --trust-model always --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
     --output "$docs_gpg" --encrypt 9>&- 8>&- &
 docs_pipeline_pid=$!
+set +m
 if ! wait "$docs_pipeline_pid"; then
   stop_children
   failure_reason='document archive or encryption failed'

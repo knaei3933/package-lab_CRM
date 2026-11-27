@@ -149,16 +149,26 @@ async function migrateDatabase(url: string) {
  * whose parent (the backup script) is gone. A process counts only if its command line names this run's own work folder
  * (the unique mkdtemp `root`), so nothing of another test or worker can be touched. Returns the pids it stopped.
  */
-async function reapOwnProcesses(): Promise<number[]> {
+const OWN_PROGRAMS = ['node', 'gpg', 'sleep', 'sh'];
+
+/** The pids of this run's own leftovers (see reapOwnProcesses): a process whose command line names this run's work folder. */
+async function listOwnProcesses(): Promise<number[]> {
   if (!root) return [];
-  const stopped: number[] = [];
+  const found: number[] = [];
   for (const entry of await readdir('/proc')) {
     if (!/^\d+$/.test(entry) || Number(entry) === process.pid) continue;
     let commandLine = '';
     try { commandLine = readFileSync(`/proc/${entry}/cmdline`, 'utf8'); } catch { continue; }
     const program = path.basename(commandLine.split('\0')[0] ?? '');
-    if (!commandLine.includes(root) || !['node', 'gpg', 'sleep', 'sh'].includes(program)) continue;
-    try { process.kill(Number(entry), 'SIGKILL'); stopped.push(Number(entry)); } catch { /* gone */ }
+    if (commandLine.includes(root) && OWN_PROGRAMS.includes(program)) found.push(Number(entry));
+  }
+  return found;
+}
+
+async function reapOwnProcesses(): Promise<number[]> {
+  const stopped: number[] = [];
+  for (const pid of await listOwnProcesses()) {
+    try { process.kill(pid, 'SIGKILL'); stopped.push(pid); } catch { /* gone */ }
   }
   return stopped;
 }
@@ -261,8 +271,8 @@ function backupEnv(extra: Record<string, string>) {
 /**
  * How much slower than an idle machine this one is right now, from its own load average (measured, p7/queue 5th fix: the
  * retention test takes 5.6 s idle, 18.8 s at load ~25 and 36.8 s at load ~100 on 20 cores; the slow part is the restore proof,
- * which keeps making progress — it is slow, not stuck). From the load per core: 1 while it is below one half (an idle or lightly
- * used machine), 2 from one half, 3 from one, ... at most 6 (load 2.5 per core and up).
+ * which keeps making progress — it is slow, not stuck). From the load per core: 1 up to and including one half (an idle or lightly
+ * used machine), 2 above one half, 3 above one, 4 above one and a half, 5 above two, and the cap of 6 above two and a half.
  */
 function slownessFactor(): number {
   const load = Math.max(loadavg()[0]!, loadavg()[1]!) / Math.max(1, cpus().length);
@@ -808,6 +818,24 @@ describe('backup and restore runtime operations', () => {
     const marksAfterFinish = timingMarks.length;
     await new Promise(resolve => setTimeout(resolve, 16_500));
     expect(timingMarks.slice(marksAfterFinish).filter(line => line.includes('SIGKILL'))).toEqual([]);
+  }, BACKUP_TEST_CEILING_MS);
+
+  it('the reaper leaves none of this run\'s processes behind: its own leftovers, and the stand-ins of a stop whose TERM does not reach them', async () => {
+    // leftovers of the kind a test can leave: processes that name this run's work folder and never end by themselves
+    const own = [
+      spawn('node', ['-e', 'setInterval(() => undefined, 1000)', path.join(root, 'leftover-a')], { stdio: 'ignore', detached: true }),
+      spawn('node', ['-e', 'setInterval(() => undefined, 1000)', path.join(root, 'leftover-b')], { stdio: 'ignore', detached: true })
+    ];
+    // and a real stop whose TERM does not get to the stand-in (it ignores TERM), as the stubborn tests do
+    const stub = path.join(root, 'reaper-check-dump.js');
+    await writeSlowStopDump(stub, path.join(root, 'reaper-check-started'));
+    const result = await stopScenario({ name: 'reaper-check', dump: stub, env: { STUB_IGNORE_TERM: '1', BACKUP_STOP_WAIT_SECONDS: '1' } });
+    expect(result.code).toBe(143);
+    for (const child of own) expect(child.pid && processIsRunning(child.pid)).toBe(true);
+    expect((await listOwnProcesses()).length).toBeGreaterThanOrEqual(2); // there IS something to reap
+    expect((await reapOwnProcesses()).length).toBeGreaterThanOrEqual(2);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(await listOwnProcesses()).toEqual([]); // nothing of this run is left running
   }, BACKUP_TEST_CEILING_MS);
 
   it('removes exact owned stale work folders at startup', async () => {

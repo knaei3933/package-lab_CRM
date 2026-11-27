@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -48,6 +48,8 @@ let treeHarness = '';
 let guardHarness = '';
 let runningHarness = '';
 let jobsHarness = '';
+let groupsHarness = '';
+let zombieHarness = '';
 
 beforeAll(async () => {
   dir = await mkdtemp(path.join(tmpdir(), 'kanei-stop-tree-'));
@@ -102,6 +104,38 @@ beforeAll(async () => {
     'wait 2>/dev/null || true',
     'true'
   ]);
+  groupsHarness = await harness('groups', [
+    '# /proc cannot be read, and the jobs are started the way the script starts them: with job control on, in their own groups',
+    'proc_fields() { return 1; }',
+    'set -m',
+    '# a coproc whose child is a grandchild, and a pipeline of two',
+    'coproc HOLDER { sleep 20 >/dev/null 2>&1; }',
+    'sleep 20 >/dev/null 2>&1 | sleep 20 >/dev/null 2>&1 &',
+    'set +m',
+    'sleep 0.5',
+    'before=$(ps -eo args | grep -c "^sleep 20" || true)',
+    'echo "own sleeps before: $before"',
+    'BACKUP_STOP_WAIT_SECONDS=0 stop_children',
+    'for i in $(seq 1 20); do n=$(ps -eo pid,pgid,args | awk -v me="$$" \'$3=="sleep" && $4=="20" {c++} END {print c+0}\'); [[ "$n" == "0" ]] && break; sleep 0.1; done',
+    'echo "own sleeps left: $n"',
+    '# this shell and a process of ours outside the jobs are still here',
+    'echo "shell: alive"',
+    'kill -0 "${BYSTANDER:?}" 2>/dev/null && echo "bystander: alive" || echo "bystander: KILLED"',
+    'true'
+  ]);
+  zombieHarness = await harness('zombie', [
+    '# a process that has ended but whose parent has not collected it (a zombie)',
+    'dir=$(mktemp -d)',
+    '( sleep 0.3 & echo $! > "$dir/pid"; exec sleep 5 ) >/dev/null 2>&1 &',
+    'sleep 0.2',
+    'z=$(cat "$dir/pid")',
+    'start=$(real_start "$z")',
+    'sleep 0.7',
+    'echo "state: $(ps -o stat= -p "$z" | tr -d " ")"',
+    'pid_is_running "$z:$start" && echo "zombie: running" || echo "zombie: not running"',
+    'kill $! 2>/dev/null; wait 2>/dev/null; rm -rf "$dir"',
+    'true'
+  ]);
 }, 30_000);
 
 afterAll(async () => {
@@ -133,6 +167,24 @@ describe('backup stop: waiting for the leftovers', () => {
     expect(stdout).toContain('same process: running');
     expect(stdout).toContain('reused pid: not running');
     expect(stdout).toContain('ended: not running');
+  });
+
+  it('with /proc unreadable, a coproc\'s child and every member of a pipeline are stopped too, and nothing outside the jobs is', async () => {
+    const bystander = spawn('sleep', ['25'], { stdio: 'ignore' });
+    try {
+      const { stdout } = await execFileAsync('bash', [groupsHarness], { env: { ...process.env, SCRIPT: path.join(process.cwd(), 'scripts/backup-kanei.sh'), BYSTANDER: String(bystander.pid) }, timeout: 30_000 });
+      expect(stdout).toContain('own sleeps left: 0');
+      expect(stdout).toContain('shell: alive');
+      expect(stdout).toContain('bystander: alive');
+    } finally {
+      bystander.kill();
+    }
+  });
+
+  it('a zombie (ended, not yet collected by its parent) does not count as running', async () => {
+    const stdout = await run(zombieHarness);
+    expect(stdout).toContain('state: Z');
+    expect(stdout).toContain('zombie: not running');
   });
 
   it('with /proc unreadable, the script\'s own background jobs still get TERM', async () => {
