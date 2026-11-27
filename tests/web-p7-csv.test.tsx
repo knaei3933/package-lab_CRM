@@ -1,7 +1,7 @@
 import { cloneElement, isValidElement } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
  * P7 csv (web): the relay passes the API's file through untouched with only the session cookie
@@ -40,6 +40,7 @@ vi.mock('next/navigation', () => ({
 const { OrdersScreen } = await import('../apps/web/src/screens/OrdersScreen.js');
 const { RenderedContextProvider } = await import('../apps/web/src/components/RenderedContext.js');
 
+const originalFetch = globalThis.fetch;
 const PROJECT_ID = '01a21130-0000-7000-8000-000000000001';
 const BOM_CSV = '﻿a,b\r\n1,2\r\n';
 
@@ -96,19 +97,22 @@ describe('web csv: the order list buttons', () => {
 });
 
 describe('web csv: the relay', () => {
-  const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+  const calls: Array<{ url: string; headers: Record<string, string>; redirect: RequestRedirect | undefined }> = [];
   async function relay(kind: string, query: string, upstream: () => Response, headers: Record<string, string> = {}) {
     calls.length = 0;
-    globalThis.fetch = (async (url: string, request: RequestInit) => {
-      calls.push({ url: String(url), headers: { ...(request.headers as Record<string, string>) } });
+    // stubGlobal + unstubAllGlobals (afterEach below): a replaced fetch must never outlive this file
+    // (the suite runs every file in one process; a leaked stub broke web-ui-batch-f-login-parity).
+    vi.stubGlobal('fetch', (async (url: string, request: RequestInit) => {
+      calls.push({ url: String(url), headers: { ...(request.headers as Record<string, string>) }, redirect: request.redirect });
       return upstream();
-    }) as typeof fetch;
+    }) as typeof fetch);
     const { GET } = await import('../apps/web/src/app/api/exports/[kind]/route.js');
-    return GET(new Request(`http://web/api/exports/${kind}?${query}`, { headers }), { params: Promise.resolve({ kind }) });
+    return GET(new Request(`http://web/api/exports/${kind}?${query}`, { headers: { 'sec-fetch-site': 'same-origin', ...headers } }), { params: Promise.resolve({ kind }) });
   }
   const base = `projectId=${PROJECT_ID}&code=PRJ`;
 
   beforeEach(() => { session.token = 'tok-csv'; });
+  afterEach(() => { vi.unstubAllGlobals(); });
 
   it('passes the file through with BOM bytes intact, the API file name, no-store, and only the session cookie going up', async () => {
     const response = await relay('film-supply-orders', `${base}&status=DRAFT&evil=1`, () => new Response(BOM_CSV, {
@@ -147,5 +151,44 @@ describe('web csv: the relay', () => {
     const badProject = await relay('audit-events', 'projectId=../x&code=PRJ', () => new Response('x'));
     expect(badProject.headers.get('location')).toContain('export=invalid');
     expect(calls).toHaveLength(0);
+  });
+
+  it('W2: never follows an upstream redirect (the session cookie must not travel on)', async () => {
+    await relay('film-supply-orders', base, () => new Response(BOM_CSV, { status: 200, headers: { 'content-disposition': 'attachment; filename="a.csv"' } }));
+    expect(calls[0]!.redirect).toBe('manual');
+  });
+
+  it('W1: a file that is not marked as an attachment by the API is made one', async () => {
+    const response = await relay('film-supply-orders', base, () => new Response(BOM_CSV, { status: 200, headers: { 'content-disposition': 'inline' } }));
+    expect(response.headers.get('content-disposition')).toBe('attachment; filename="export.csv"');
+    const missing = await relay('film-supply-orders', base, () => new Response(BOM_CSV, { status: 200 }));
+    expect(missing.headers.get('content-disposition')).toBe('attachment; filename="export.csv"');
+  });
+
+  it('L-3: same-site and header-less requests are decided by Origin, then Referer; same-origin and typed addresses pass', async () => {
+    const ok = () => new Response(BOM_CSV, { status: 200, headers: { 'content-disposition': 'attachment; filename="a.csv"' } });
+    const refused = async (headers: Record<string, string>) => {
+      const response = await relay('audit-events', base, ok, headers);
+      return response.status === 303 && calls.length === 0;
+    };
+    expect((await relay('audit-events', base, ok, { 'sec-fetch-site': 'same-site', origin: 'http://web' })).status).toBe(200);
+    expect((await relay('audit-events', base, ok, { 'sec-fetch-site': 'none' })).status).toBe(200);
+    expect(await refused({ 'sec-fetch-site': 'same-site' })).toBe(true);
+    expect(await refused({ 'sec-fetch-site': 'same-site', origin: 'http://evil.example' })).toBe(true);
+    // a request without Sec-Fetch-Site (older browser)
+    const bare = async (headers: Record<string, string>) => {
+      calls.length = 0;
+      vi.stubGlobal('fetch', (async () => ok()) as typeof fetch);
+      const { GET } = await import('../apps/web/src/app/api/exports/[kind]/route.js');
+      return GET(new Request(`http://web/api/exports/audit-events?${base}`, { headers }), { params: Promise.resolve({ kind: 'audit-events' }) });
+    };
+    expect((await bare({ referer: 'http://web/p/PRJ/orders' })).status).toBe(200);
+    expect((await bare({ origin: 'http://web' })).status).toBe(200);
+    expect((await bare({ origin: 'http://evil.example', referer: 'http://web/' })).status).toBe(303);
+    expect((await bare({})).status).toBe(303);
+  });
+
+  it('M-1: leaves the real fetch behind (a leaked stub broke web-ui-batch-f-login-parity)', () => {
+    expect(globalThis.fetch).toBe(originalFetch);
   });
 });

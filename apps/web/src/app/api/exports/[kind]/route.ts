@@ -6,6 +6,7 @@ import {
   isExportKind
 } from '../../../../lib/export-download';
 import type { ExportRefusal } from '../../../../lib/export-download';
+import { isOwnSiteRequest } from '../../../../lib/export-download';
 
 /**
  * P7 csv: same-origin relay for the CSV exports (lib/export-download). Only the
@@ -29,7 +30,7 @@ export async function GET(
   const url = new URL(request.url);
   const code = url.searchParams.get('code');
   // A link on another site must not make the API write an export record in the operator's name.
-  if (request.headers.get('sec-fetch-site') === 'cross-site') return backToList('invalid', code);
+  if (!isOwnSiteRequest(request, url)) return backToList('invalid', code);
   const { kind } = await params;
   if (!isExportKind(kind)) return backToList('invalid', code);
   const upstreamPath = exportUpstreamPath(kind, url.searchParams);

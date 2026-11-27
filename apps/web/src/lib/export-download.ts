@@ -78,3 +78,25 @@ export function exportRefusalLocation(reason: ExportRefusal, projectCode: string
     ? `/p/${encodeURIComponent(projectCode)}/orders?export=${reason}`
     : `/?export=${reason}`;
 }
+
+/**
+ * Is this GET one the operator made on this site? `Sec-Fetch-Site`: same-origin (a button here) and none
+ * (typed address, bookmark) pass; cross-site is refused. same-site (a sibling site or another port of the
+ * same host) and a missing header (an older browser) are decided by Origin, or Referer when there is no
+ * Origin: its host must be this request's host. Neither header present means it cannot be shown, so refuse.
+ */
+export function isOwnSiteRequest(request: Request, url: URL): boolean {
+  const fetchSite = request.headers.get('sec-fetch-site');
+  if (fetchSite === 'same-origin' || fetchSite === 'none') return true;
+  if (fetchSite === 'cross-site') return false;
+  const claimed = request.headers.get('origin') ?? request.headers.get('referer');
+  if (claimed === null) return false;
+  let claimedHost: string;
+  try {
+    claimedHost = new URL(claimed).host;
+  } catch {
+    return false;
+  }
+  const ownHost = request.headers.get('host') ?? url.host;
+  return claimedHost === ownHost;
+}
