@@ -94,3 +94,62 @@ export async function updateRecipientAddressAction(_prev: ActionState | null, fo
   if (!change) return missing('変更の内容を読み取れませんでした。画面を再読み込みしてください。');
   return send(formData, 'PATCH', `/api/maker-recipient-addresses/${encodeURIComponent(addressId)}`, change.body, change.success);
 }
+
+/** Characters as code points, the way the API counts the name (an emoji is one). */
+function codePoints(value: string): number {
+  return [...value].length;
+}
+
+/**
+ * P7 maker lifecycle: rename a maker account (PATCH /api/maker-accounts/:id/identity). Only the name —
+ * the 取引先コード is not changed here, so it is never sent. The earlier name stays in the audit history.
+ */
+export async function updateMakerIdentityAction(_prev: ActionState | null, formData: FormData): Promise<ActionState> {
+  const accountId = field(formData, 'accountId');
+  const name = field(formData, 'name');
+  if (!isUuidLike(accountId)) return missing('メーカーを読み取れませんでした。画面を再読み込みしてください。');
+  if (name.length === 0) return missing('メーカーの名前を入力してください。');
+  if (codePoints(name) > 200) return missing('メーカーの名前は200文字までです。');
+  const result = await callApi(`/api/maker-accounts/${encodeURIComponent(accountId)}/identity`, {
+    method: 'PATCH',
+    body: { name },
+    idempotencyKey: idempotencyKeyOf(formData)
+  });
+  if (result.ok) {
+    revalidatePath('/makers');
+    const changed = (result.data as { changed?: unknown } | null)?.changed !== false;
+    return {
+      ok: true,
+      message: changed ? 'メーカーの名前を保存しました。前の名前は履歴に残ります。' : '変更はありません（同じ名前がすでに登録されています）。',
+      changedId: recordIdOf(result.data)
+    };
+  }
+  if (refreshesListOn(result.code)) revalidatePath('/makers');
+  return refusalState(result);
+}
+
+/** P7 maker lifecycle: stop or resume a maker account (PATCH /api/maker-accounts/:id/activation). */
+export async function updateMakerActivationAction(_prev: ActionState | null, formData: FormData): Promise<ActionState> {
+  const accountId = field(formData, 'accountId');
+  const activation = field(formData, 'activation');
+  if (!isUuidLike(accountId)) return missing('メーカーを読み取れませんでした。画面を再読み込みしてください。');
+  if (activation !== 'stop' && activation !== 'restart') return missing('使用停止か再開かを読み取れませんでした。画面を再読み込みしてください。');
+  const result = await callApi(`/api/maker-accounts/${encodeURIComponent(accountId)}/activation`, {
+    method: 'PATCH',
+    body: { isActive: activation === 'restart' },
+    idempotencyKey: idempotencyKeyOf(formData)
+  });
+  if (result.ok) {
+    revalidatePath('/makers');
+    const changed = (result.data as { changed?: unknown } | null)?.changed !== false;
+    return {
+      ok: true,
+      message: changed
+        ? (activation === 'stop' ? 'このメーカーを使用停止にしました。新しい案件には選べません。' : 'このメーカーの使用を再開しました。')
+        : '変更はありません（すでにその状態です）。',
+      changedId: recordIdOf(result.data)
+    };
+  }
+  if (refreshesListOn(result.code)) revalidatePath('/makers');
+  return refusalState(result);
+}

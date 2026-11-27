@@ -3,6 +3,7 @@ import { redirect } from 'next/navigation';
 import { MakerMasterNotice, MakerMasterScreen, MAKERS_TITLE } from '../../components/MakerMaster';
 import { loadSession } from '../../lib/api';
 import { loadMakerAccounts } from '../../lib/maker-master';
+import { displayLanguage } from '../../lib/locale-server';
 
 export const dynamic = 'force-dynamic';
 
@@ -18,5 +19,6 @@ export default async function MakersPage() {
   if (session.kind === 'anonymous') redirect('/');
   if (session.kind !== 'user') return null;
   if (session.user.role !== 'admin') return <MakerMasterNotice />;
-  return <MakerMasterScreen read={await loadMakerAccounts()} />;
+  const display = await displayLanguage(session.user);
+  return <MakerMasterScreen read={await loadMakerAccounts()} showKorean={display.showKorean} />;
 }

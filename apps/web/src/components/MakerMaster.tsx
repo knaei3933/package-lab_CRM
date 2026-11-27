@@ -1,7 +1,7 @@
 import { ActionForm } from './ActionForm';
 import { Bilingual } from './Bilingual';
 import { CheckboxField, TextField } from './fields';
-import { addRecipientAddressAction, createMakerAccountAction, updateRecipientAddressAction } from '../app/makers/actions';
+import { addRecipientAddressAction, createMakerAccountAction, updateMakerActivationAction, updateMakerIdentityAction, updateRecipientAddressAction } from '../app/makers/actions';
 import type { MakerAccountsRead, MakerAccountView, MakerRecipientAddressView } from '../lib/maker-master';
 
 /**
@@ -35,7 +35,7 @@ export function MakerMasterNotice() {
   );
 }
 
-export function MakerMasterScreen({ read }: { read: MakerAccountsRead }) {
+export function MakerMasterScreen({ read, showKorean = false }: { read: MakerAccountsRead; showKorean?: boolean }) {
   if (read.kind === 'forbidden') return <MakerMasterNotice />;
   return (
     <section className="p1-home p2-makers" aria-labelledby="makers-title">
@@ -47,14 +47,14 @@ export function MakerMasterScreen({ read }: { read: MakerAccountsRead }) {
       ) : read.makers.length === 0 ? (
         <p className="p1-muted">メーカーがまだありません。下の「メーカーを追加」から登録します。</p>
       ) : (
-        read.makers.map((maker) => <MakerPanel key={maker.id} maker={maker} />)
+        read.makers.map((maker) => <MakerPanel key={maker.id} maker={maker} showKorean={showKorean} />)
       )}
       {read.kind === 'error' ? null : <AddMakerPanel />}
     </section>
   );
 }
 
-function MakerPanel({ maker }: { maker: MakerAccountView }) {
+function MakerPanel({ maker, showKorean }: { maker: MakerAccountView; showKorean?: boolean }) {
   const headingId = `maker-${maker.id}`;
   return (
     <section className="p1-panel p2-maker" aria-labelledby={headingId}>
@@ -70,6 +70,46 @@ function MakerPanel({ maker }: { maker: MakerAccountView }) {
           {maker.recipientAddresses.map((address) => <AddressRow key={address.id} address={address} />)}
         </ul>
       )}
+      <div className="p2-maker-add">
+        <ActionForm action={updateMakerIdentityAction} submitLabel="名前を保存する" submitContext={maker.name}
+          hint="前の名前は監査履歴に残ります。取引先コードは、ここでは変えられません。発行ずみの書類・送信記録は書きかえません。"
+          hintKo="이전 이름은 감사 이력에 남습니다. 거래처 코드는 여기서 바꿀 수 없습니다. 이미 발행된 서류·송신 기록은 바꾸지 않습니다.">
+          <input type="hidden" readOnly name="accountId" value={maker.id} />
+          <TextField name="name" label="メーカーの名前" required width={420} autoComplete="off"
+            defaultValue={maker.name} hint="200文字まで。同じ名前のメーカーは登録できません。" />
+        </ActionForm>
+      </div>
+      <div className="p2-maker-add" data-maker-activation={maker.isActive ? 'active' : 'inactive'}>
+        <p className="p1-muted">
+          {maker.isActive
+            ? '終わっていない案件がなければ、使用停止にできます。'
+            : '使用停止中です。新しい案件のメーカーには選べません。既存の案件・履歴・書類は読めます。'}
+        </p>
+        {maker.isActive ? (
+          <ActionForm action={updateMakerActivationAction} submitLabel="使用停止にする" submitContext={maker.name} tone="danger"
+            submitLabelKo={showKorean ? '사용을 정지합니다' : undefined}
+            confirm={{
+              title: 'このメーカーの使用を止めますか？',
+              body: `${maker.name} を新しい案件のメーカーには選べなくします。既存の案件・履歴・書類・宛先は消しません。終わっていない案件があるメーカーは、使用停止にできません。`,
+              bodyKo: showKorean
+                ? '이 제조사를 새 안건의 제조사로는 선택할 수 없습니다. 기존 안건·이력·서류·수신처는 삭제하지 않습니다. 끝나지 않은 안건이 있는 제조사는 사용을 정지할 수 없습니다.'
+                : undefined,
+              confirmLabelKo: showKorean ? '사용을 정지합니다' : undefined,
+              cancelLabelKo: showKorean ? '취소' : undefined
+            }}
+            hintKo="사용 정지 중인 제조사는 새 안건에 선택되지 않습니다.">
+            <input type="hidden" readOnly name="accountId" value={maker.id} />
+            <input type="hidden" readOnly name="activation" value="stop" />
+          </ActionForm>
+        ) : (
+          <ActionForm action={updateMakerActivationAction} submitLabel="使用を再開する" submitContext={maker.name} quiet
+            submitLabelKo={showKorean ? '사용을 다시 시작합니다' : undefined}
+            hintKo="다시 사용하면 새 안건에 선택할 수 있게 됩니다.">
+            <input type="hidden" readOnly name="accountId" value={maker.id} />
+            <input type="hidden" readOnly name="activation" value="restart" />
+          </ActionForm>
+        )}
+      </div>
       <div className="p2-maker-add">
         <h3 className="p2-maker-add-title">宛先を追加</h3>
         <ActionForm action={addRecipientAddressAction} submitLabel="宛先を追加する">
