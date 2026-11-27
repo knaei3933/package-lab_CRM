@@ -191,7 +191,7 @@ function processIsRunning(pid: number): boolean {
  * the exit code, stderr, whether the stand-in's own process is still alive and whether the run lock is free right after the
  * script has exited (one look, not polled). A script that does not stop within 40 s is killed so a regression cannot hang the run.
  */
-async function stopScenario(options: { name: string; dump: string; env?: Record<string, string>; signal?: NodeJS.Signals }) {
+async function stopScenario(options: { name: string; dump: string; env?: Record<string, string>; signal?: NodeJS.Signals; waitUntilGone?: boolean }) {
   const started = path.join(root, `${options.name}-started`);
   await rm(started, { force: true });
   expect(await waitLockFree(40_000)).toBe(true); // start from a free lock, whatever the test before left
@@ -204,14 +204,22 @@ async function stopScenario(options: { name: string; dump: string; env?: Record<
   for (let tenth = 0; tenth < 600 && !existsSync(started); tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
   expect(existsSync(started)).toBe(true);
   const standInPid = Number(readFileSync(started, 'utf8'));
+  const began = Date.now();
   child.kill(options.signal ?? 'SIGTERM');
   const timer = setTimeout(() => child.kill('SIGKILL'), 40_000);
   const { code, signal } = await exited;
   clearTimeout(timer);
+  const elapsedMs = Date.now() - began;
   const lockFree = await lockIsFree();
   const standInAlive = processIsRunning(standInPid);
+  // A stand-in that was sent TERM must end by itself (not be left running for good): look for that, bounded.
+  let endedByItself = !standInAlive;
+  for (let tenth = 0; options.waitUntilGone && !endedByItself && tenth < 150; tenth += 1) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    endedByItself = !processIsRunning(standInPid);
+  }
   if (standInAlive) { try { process.kill(standInPid, 'SIGKILL'); } catch { /* gone */ } }
-  return { code: signal === 'SIGKILL' ? 137 : code, stderr, lockFree, standInAlive, standInPid };
+  return { code: signal === 'SIGKILL' ? 137 : code, stderr, lockFree, standInAlive, standInPid, elapsedMs, endedByItself };
 }
 
 function backupEnv(extra: Record<string, string>) {
@@ -631,7 +639,7 @@ describe('backup and restore runtime operations', () => {
     expect(attempt.reason).toBe('terminated by SIGTERM');
   }, 120_000);
 
-  it('SIGTERM with a valid BACKUP_STOP_WAIT_SECONDS (0, 3, 3600) is taken as given (read as decimal: 0008 is 8) and says nothing about it', async () => {
+  it('SIGTERM with a valid BACKUP_STOP_WAIT_SECONDS (3, 3600, 0003, 0008) is taken as given (leading zeros read as decimal) and says nothing about it', async () => {
     const stub = path.join(root, 'stopwait-ok-dump.js');
     await writeSlowStopDump(stub, path.join(root, 'stopwait-ok-started'));
     for (const value of ['3', '3600', '0003', '0008']) {
@@ -642,6 +650,23 @@ describe('backup and restore runtime operations', () => {
       expect(result.lockFree, value).toBe(true);
     }
   }, 180_000);
+
+  it('SIGTERM with BACKUP_STOP_WAIT_SECONDS=0 sends TERM and does not wait: 143, the reason kept, the lock free, the child ends by itself', async () => {
+    const stub = path.join(root, 'stopwait-zero-dump.js');
+    await writeSlowStopDump(stub, path.join(root, 'stopwait-zero-started'));
+    // The stand-in needs 3 s to stop after TERM: a script that waited for it could not be done within 2.5 s.
+    const result = await stopScenario({ name: 'stopwait-zero', dump: stub, env: { STUB_STOP_DELAY_MS: '3000', BACKUP_STOP_WAIT_SECONDS: '0' }, waitUntilGone: true });
+    expect(result.code).toBe(143);
+    expect(result.elapsedMs).toBeLessThan(2500);
+    expect(result.standInAlive).toBe(true); // it was only told to stop: still on its way out when the script was gone
+    expect(result.endedByItself).toBe(true); // ...and it did stop (TERM was sent, not skipped)
+    expect(result.lockFree).toBe(true);
+    expect(result.stderr).not.toContain('using the default 10');
+    expect(result.stderr).toContain('still running after 0s');
+    const attempt = await lastAttempt();
+    expect(attempt.status).toBe('failed');
+    expect(attempt.reason).toBe('terminated by SIGTERM');
+  }, 120_000);
 
   it('SIGINT ends with 130 and reason terminated by SIGINT, the lock free', async () => {
     const stub = path.join(root, 'sigint-dump.js');
@@ -677,6 +702,9 @@ describe('backup and restore runtime operations', () => {
     expect(result.lockFree).toBe(true); // ...but it was not handed the lock
     expect(result.stderr).toContain('process tree (children and descendants) still running after 1s');
     expect(result.stderr).toContain(String(result.standInPid));
+    // The leftover was not handed the run lock (and the lock was free, above): the line says so, not the opposite.
+    expect(result.stderr).toContain('they were not handed the run lock, which is free once this script exits');
+    expect(result.stderr).not.toContain('stays held');
   }, 120_000);
 
   it('removes exact owned stale work folders at startup', async () => {

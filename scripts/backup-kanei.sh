@@ -132,15 +132,40 @@ stop_wait_seconds() {
   fi
 }
 
-# Every descendant of $1 (children, their children, ...) is appended to the global array stop_pids. A child that does
-# not exec (a wrapper script around pg_dump) or the node inside the coproc is a grandchild: only the whole tree is reached.
+# Every descendant of $1 (children, their children, ...) is appended to the global array stop_pids, as "pid:starttime".
+# A child that does not exec (a wrapper script around pg_dump) or the node inside the coproc is a grandchild: only the
+# whole tree is reached. The tree is read from /proc with shell builtins only, so no helper process of this script (a
+# `<(pgrep ...)` subshell, which is itself a child of $1) can show up in it, and no pid that is already gone is listed.
+# The start time is kept so that, just before a signal, a pid that has since been reused by another process is skipped.
+proc_fields() {
+  # $1 = pid; sets proc_ppid and proc_start from /proc/<pid>/stat (the fields after the "(comm)" part); returns 1 if gone
+  # or if the line does not have the expected numeric fields (a half-gone process is skipped, never allowed to stop the script).
+  local line rest
+  local -a fields
+  { IFS= read -r line < "/proc/$1/stat"; } 2>/dev/null || return 1
+  rest=${line##*) }
+  fields=($rest)
+  proc_ppid=${fields[1]-}
+  proc_start=${fields[19]-}
+  [[ "$proc_ppid" =~ ^[0-9]+$ && "$proc_start" =~ ^[0-9]+$ ]]
+}
+
 collect_descendants() {
-  local child
-  while read -r child; do
-    [[ -n "$child" && "$child" != "$BASHPID" ]] || continue
-    stop_pids+=("$child")
-    collect_descendants "$child"
-  done < <(pgrep -P "$1" 2>/dev/null)
+  local -A children=()
+  local entry pid proc_ppid proc_start child queue head=0
+  for entry in /proc/[0-9]*/stat; do
+    pid=${entry#/proc/}; pid=${pid%/stat}
+    proc_fields "$pid" || continue
+    children[$proc_ppid]+="$pid:$proc_start "
+  done
+  queue=("$1")
+  while (( head < ${#queue[@]} )); do
+    for child in ${children[${queue[head]}]-}; do
+      stop_pids+=("$child")
+      queue+=("${child%%:*}")
+    done
+    head=$(( head + 1 ))
+  done
 }
 
 pid_is_running() {
@@ -149,26 +174,35 @@ pid_is_running() {
   [[ -n "$state" && "$state" != Z* ]]
 }
 
+# The same process that was listed (same pid AND start time), not a newer one that took the pid.
+signal_listed_process() {
+  local entry=$1 proc_ppid proc_start
+  proc_fields "${entry%%:*}" || return 0
+  [[ "$proc_start" == "${entry#*:}" ]] || return 0
+  kill -TERM "${entry%%:*}" 2>/dev/null || true
+}
+
 stop_children() {
-  local seconds limit tenth pid running
+  local seconds limit tenth pid entry running
   seconds=$(stop_wait_seconds)
   limit=$(( seconds * 10 ))
   stop_pids=()
   collect_descendants "$$"
   (( ${#stop_pids[@]} > 0 )) || return 0
   # The whole tree, listed before the first signal (a child that dies must not hide its own children).
-  for pid in "${stop_pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+  for entry in "${stop_pids[@]}"; do signal_listed_process "$entry"; done
   # A process of the tree holds the run lock (a copy of fd 9) until it has really ended. Exiting before that frees the
   # lock late and lets the next run be refused with "another backup is already running". Wait for the tree, for a bounded time.
   for (( tenth = 0; tenth <= limit; tenth += 1 )); do
     running=
-    for pid in "${stop_pids[@]}"; do
+    for entry in "${stop_pids[@]}"; do
+      pid=${entry%%:*}
       if pid_is_running "$pid"; then running+="$pid "; fi
     done
     [[ -n "$running" ]] || return 0
     (( tenth < limit )) && sleep 0.1
   done
-  echo "backup process tree (children and descendants) still running after ${seconds}s: ${running}; the run lock stays held until they end" >&2
+  echo "backup process tree (children and descendants) still running after ${seconds}s: ${running}; they were not handed the run lock, which is free once this script exits" >&2
 }
 
 on_signal() {
