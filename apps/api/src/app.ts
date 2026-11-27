@@ -1,4 +1,5 @@
 import { Hono, type Context } from 'hono';
+import type { AuditEntityType } from './audit-entity-types.js';
 import { deleteCookie, setCookie } from 'hono/cookie';
 import { randomBytes } from 'node:crypto';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
@@ -477,7 +478,7 @@ interface AuditEventInput {
   id?: string;
   actorUserId: string | null;
   action: string;
-  entityType: string;
+  entityType: AuditEntityType;
   entityId: string;
   beforeState?: unknown;
   afterState?: unknown;
@@ -3535,7 +3536,9 @@ export function createApp({
           id: uuidv7(now),
           actorUserId: user.id,
           action: 'FILM_RECEIPT_ASSUMPTION_RECORDED',
-          entityType: 'film_supply_order',
+          // `as const`: this row is a variable, so without it the literal widens to string and no longer
+          // satisfies AuditEventInput.entityType (the allowed audit entity types).
+          entityType: 'film_supply_order' as const,
           entityId: orderId,
           beforeState: { status: order.status, receiptAssumedAt: current.receiptAssumedAt },
           afterState: {

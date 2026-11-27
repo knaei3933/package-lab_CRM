@@ -307,6 +307,40 @@ describe('p7 csv: the audit entity-type allowlist (L-1b) stays in step with the 
     return { inner: text.slice(open + 1), end: text.length };
   }
 
+  /**
+   * Every lower-case snake_case string literal in the expression after `entityType:` / `entityType =` — a plain
+   * literal, but also both arms of a ternary, `a ?? 'x'`, a union type… The expression ends at a top-level `,`
+   * `;` or at the bracket that closes the enclosing object.
+   */
+  function entityTypeLiterals(source: string): string[] {
+    const found: string[] = [];
+    for (const match of source.matchAll(/\bentityType\s*(?::|=(?!=))/g)) {
+      // the column definition in the schema (`entityType: text('entity_type')`) names a column, it writes no value
+      if (/^\s*text\(/.test(source.slice(match.index! + match[0].length, match.index! + match[0].length + 12))) continue;
+      let depth = 0;
+      let quote: string | null = null;
+      let literal = '';
+      for (let index = match.index! + match[0].length; index < source.length; index += 1) {
+        const char = source[index]!;
+        if (quote !== null) {
+          if (char === quote) {
+            if (/^[a-z_]+$/.test(literal)) found.push(literal);
+            quote = null;
+            literal = '';
+          } else literal += char;
+          continue;
+        }
+        if (char === "'" || char === '"' || char === '`') { quote = char; literal = ''; continue; }
+        if (char === '(' || char === '[' || char === '{') depth += 1;
+        else if (char === ')' || char === ']' || char === '}') {
+          if (depth === 0) break;
+          depth -= 1;
+        } else if ((char === ',' || char === ';') && depth === 0) break;
+      }
+    }
+    return found;
+  }
+
   /** entity_type literals written by `insert into audit_events (…cols…) values (…) / select …` statements. */
   function sqlEntityTypes(source: string): string[] {
     const types: string[] = [];
@@ -329,13 +363,13 @@ describe('p7 csv: the audit entity-type allowlist (L-1b) stays in step with the 
   }
 
   it('lists every entity type the application, packages and scripts write to the audit record', async () => {
-    const { AUDIT_ENTITY_TYPES } = await import('../apps/api/src/export-routes.js');
+    const { AUDIT_ENTITY_TYPES } = await import('../apps/api/src/audit-entity-types.js');
     const written = new Set<string>();
     const viaSql = new Set<string>();
     for (const dir of ['apps', 'packages', 'scripts']) {
       for (const file of filesUnder(dir)) {
         const source = readFileSync(file, 'utf8');
-        for (const match of source.matchAll(/entityType:\s*['"`]([a-z_]+)['"`]/g)) written.add(match[1]!);
+        for (const type of entityTypeLiterals(source)) written.add(type);
         for (const type of sqlEntityTypes(source)) viaSql.add(type);
       }
     }
@@ -344,6 +378,16 @@ describe('p7 csv: the audit entity-type allowlist (L-1b) stays in step with the 
     expect(written.size).toBeGreaterThan(15);
     for (const type of [...written, ...viaSql]) expect(AUDIT_ENTITY_TYPES, type).toContain(type);
     for (const type of AUDIT_ENTITY_TYPES) expect(/^[a-z_]+$/.test(type), type).toBe(true);
+  });
+
+  it('reads every literal of the expression after entityType: (ternary arms, fallbacks, unions), not only the first', () => {
+    expect(entityTypeLiterals("x({ entityType: 'a_one', entityId: 'zzz' })")).toEqual(['a_one']);
+    expect(entityTypeLiterals("x({ entityType: input.poId === null ? 'film_supply_order' : 'maker_po_recheck', entityId: 'zzz' })")).toEqual(['film_supply_order', 'maker_po_recheck']);
+    expect(entityTypeLiterals("const row = { entityType: kind ?? 'fallback_type' }")).toEqual(['fallback_type']);
+    expect(entityTypeLiterals("entityType: cond\n  ? 'multi_a'\n  : 'multi_b',\n  entityId: 'no'")).toEqual(['multi_a', 'multi_b']);
+    expect(entityTypeLiterals("interface X { entityType: string; entityId: 'not_this' }")).toEqual([]);
+    expect(entityTypeLiterals("let entityType = 'assigned_type'; other('skip_me')")).toEqual(['assigned_type']);
+    expect(entityTypeLiterals("entityType: text('entity_type').notNull(),")).toEqual([]);
   });
 
   it('walks folders below the first level, and skips node_modules / .next / dist', () => {

@@ -1,4 +1,5 @@
 import type { Hono } from 'hono';
+import type { AuditEntityType } from './audit-entity-types.js';
 import { hasUnsafePostgresText } from './input-validation.js';
 import { and, asc, desc, eq, inArray, isNotNull, isNull, ne } from 'drizzle-orm';
 import {
@@ -45,7 +46,7 @@ export interface AuditInput {
   id?: string;
   actorUserId: string | null;
   action: string;
-  entityType: string;
+  entityType: AuditEntityType;
   entityId: string;
   beforeState?: unknown;
   afterState?: unknown;

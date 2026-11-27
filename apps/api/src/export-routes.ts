@@ -9,6 +9,7 @@ import { canPerform, FILM_SUPPLY_ORDER_STATUS_LABELS, normalizePaymentTerms, PAY
 import { getSessionUser, toActor, type AppDatabase } from './auth.js';
 import type { AuditInput } from './p2-routes.js';
 import { csvStream, exportMaxRows, exportMaxRowsWarning, safeFilenamePart } from './csv.js';
+import { isAuditEntityType } from './audit-entity-types.js';
 
 /**
  * P7 csv: 発注台帳 and 監査記録 as CSV files (GAPS P05, export only).
@@ -54,19 +55,6 @@ const DEFAULT_SNAPSHOT_IDLE_TIMEOUT_MS = 300_000;
 const DEFAULT_SNAPSHOT_MAX_LIFETIME_MS = 900_000;
 let activeExports = 0;
 const activeByUser = new Map<string, number>();
-
-/**
- * The entity types the application writes to audit_events. Built from every `entityType: '…'` literal in
- * apps/ and packages/ (grep of the source at p7/csv; all writers pass a literal) — plus `csv_export`, this
- * file's own. A filter value outside this list is refused, so the export record can never carry free text.
- */
-export const AUDIT_ENTITY_TYPES: readonly string[] = [
-  'account', 'artwork_approval_event', 'artwork_revision', 'commission_readiness', 'csv_export',
-  'delivery_confirmation', 'document', 'document_version', 'film_delivery', 'film_supply_order',
-  'film_supply_order_line', 'filling_delivery', 'filling_order', 'filling_order_line', 'login_guard',
-  'maker_po_event', 'maker_purchase_order', 'maker_recipient_address', 'pre_order_reference', 'project',
-  'project_assignment', 'seven_purchase_order', 'user', 'user_account'
-];
 
 type Reader = Pick<AppDatabase, 'select' | 'execute'>;
 export interface Snapshot {
@@ -374,7 +362,7 @@ export function registerExportRoutes(app: Hono<any>, { db, recordAuditEvent, sna
     if (query.action !== undefined && (actions.length > 20 || !actions.every((name) => ACTION_PATTERN.test(name)))) {
       return validation('操作の指定が正しくありません');
     }
-    if (query.entityType !== undefined && !AUDIT_ENTITY_TYPES.includes(query.entityType)) return validation('対象の種類の指定が正しくありません');
+    if (query.entityType !== undefined && !isAuditEntityType(query.entityType)) return validation('対象の種類の指定が正しくありません');
     if (query.entityId !== undefined && !ENTITY_TEXT_PATTERN.test(query.entityId)) return validation('対象IDの指定が正しくありません');
     if ((query.from !== undefined && !validCalendarDate(query.from)) || (query.to !== undefined && !validCalendarDate(query.to))) {
       return validation('日付は YYYY-MM-DD で指定してください');
