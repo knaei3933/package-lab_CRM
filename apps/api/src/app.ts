@@ -10,6 +10,7 @@ import { orderFactsViewForRole, parseCalendarDate, registerP2Routes } from './p2
 import { registerP4Routes } from './p4-routes.js';
 import { registerP5Routes } from './p5-routes.js';
 import { registerUserRoutes } from './user-routes.js';
+import { registerExportRoutes } from './export-routes.js';
 import { decimalPlaces, hasMalformedUuidInput, hasUnsafePostgresText } from './input-validation.js';
 import {
   buildMakerPoSnapshot,
@@ -11626,6 +11627,7 @@ export function createApp({
   registerP4Routes(app, { db, recordAuditEvent });
   registerP5Routes(app, { db, recordAuditEvent });
   registerUserRoutes(app, { db, recordAuditEvent });
+  registerExportRoutes(app, { db, recordAuditEvent });
 
   return app;
 }

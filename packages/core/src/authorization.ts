@@ -66,7 +66,10 @@ export type Operation =
   // P7: create a customer and edit its postal code / address / telephone (representative only).
   | 'partner_account:manage'
   // P7 users: add, suspend, resume, reset a password and change a non-admin role (representative only).
-  | 'user_account:manage';
+  | 'user_account:manage'
+  // P7 csv: the whole audit record as a file is the representative's alone (the on-screen audit
+  // history stays role-shaped; a file leaves the system, so no other role gets one).
+  | 'audit_export:read';
 
 export interface AuthenticatedActor {
   id: string;
@@ -130,7 +133,9 @@ const P2_ADMIN_ONLY_OPERATIONS: readonly Operation[] = [
   'project:update',
   // P7 users: account lifecycle changes decide who can sign in and what a
   // signed-in person may do, so they stay with the representative.
-  'user_account:manage'
+  'user_account:manage',
+  // P7 csv: the audit-record CSV (never delegated; the auditor is refused by its read-only list).
+  'audit_export:read'
 ];
 
 /**

@@ -26,6 +26,7 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
   NOT_FOUND: '対象が見つかりません。削除されたか、別の案件の記録の可能性があります',
   CONFLICT: '他の操作と重なったため保存できませんでした。画面を再読み込みしてからやり直してください',
   TOO_MANY_REQUESTS: '操作が多すぎます。しばらく待ってから再試行してください',
+  EXPORT_TOO_LARGE: '書き出す行数が上限をこえています。条件で絞りこんでからもう一度書き出してください',
   PAYLOAD_TOO_LARGE: '送信データが大きすぎます。ファイルの大きさを確認してください',
   INTERNAL_ERROR: '予期しないエラーが発生しました。画面を再読み込みしても続く場合は代表者へ連絡してください',
   SERVICE_UNAVAILABLE: 'システムが一時的に利用できません。数分後に再読み込みしてください',
