@@ -76,7 +76,7 @@ function serveAs(role: 'admin' | 'staff' | 'viewer') {
       return { ok: true, status: 200, error: null, data: { filmSupplyOrderStates: [], makerPurchaseOrderStatuses: [], commissionReadinessStates: [], fillingDeliveryConfirmationStates: [], approvalOrganizations: [] } };
     }
     const entityType = new URL(path, 'http://x').searchParams.get('entityType');
-    const rows = ROWS.filter((row) => row.entityType === entityType);
+    const rows = path.includes('/records') ? ROWS : ROWS.filter((row) => row.entityType === entityType);
     // JSON round trip: absent keys stay absent, exactly as over HTTP.
     const events = JSON.parse(JSON.stringify(buildAuditViewForRole(role, rows)));
     return { ok: true, status: 200, error: null, data: { events } };

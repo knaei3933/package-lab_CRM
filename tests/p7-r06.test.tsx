@@ -39,7 +39,7 @@ const EVENT_COUNT = 250;
 const DECISION_COUNT = 230;
 const orderCode = (n: number) => `FSO-R06-${String(n).padStart(3, '0')}`;
 const closed = { order: '', paper: '', event: '' };
-const big = { order: '', line: '', docA: '', docB: '', versionA1: '', versionA2: '', versionB: '', revision: '', approval: '', delivery: '', paper: '', events: [] as string[], newestDecisionEvent: '' };
+const big = { revision2: '', order: '', line: '', docA: '', docB: '', versionA1: '', versionA2: '', versionB: '', revision: '', approval: '', delivery: '', paper: '', events: [] as string[], newestDecisionEvent: '' };
 const jar = vi.hoisted(() => ({ session: '' as string | null, project: '' as string | null }));
 const seen = vi.hoisted(() => ({ urls: [] as string[] }));
 vi.mock('next/headers', () => ({
@@ -72,7 +72,7 @@ async function render(node: unknown): Promise<string> {
 const visible = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
 const signIn = (who: Who) => { jar.session = tokens[who]!; jar.project = ids.project; };
 
-interface RecordEvent { id: string; action: string; entityType: string; entityId: string; afterState?: Record<string, unknown> | null }
+interface RecordEvent { id: string; action: string; entityType: string; entityId: string; occurredAt?: string; actor?: { id: string; displayName: string } | null; afterState?: Record<string, unknown> | null }
 interface RecordsAnswer { projectId: string; truncated: string[]; count: number; events: RecordEvent[] }
 async function records(who: Who | null, projectId: string = ids.project) {
   const response = await app.request(`/api/projects/${projectId}/records`, { headers: who ? { cookie: `${SESSION_COOKIE}=${tokens[who]!}` } : {} });
@@ -143,6 +143,8 @@ beforeAll(async () => {
     { id: big.versionB, documentId: big.docB, versionNumber: 1, sha256: hex('c'), byteSize: 12, storagePath: 'r06/b1', originalFilename: '承認メールR06.eml', declaredMimeType: 'message/rfc822', detectedMimeType: 'message/rfc822', sizeCheckPassed: true, typeCheckPassed: true, createdByUserId: ids.staff, createdAt: at }
   ]);
   await db.insert(artworkRevisions).values({ id: big.revision, filmSupplyOrderId: big.order, designKey: 'D1', revisionNo: 1, fileDocumentVersionId: big.versionA2, createdByUserId: ids.staff, createdAt: new Date(at.getTime() + 120_000) });
+  big.revision2 = uuidv7();
+  await db.insert(artworkRevisions).values({ id: big.revision2, filmSupplyOrderId: big.order, designKey: 'D1', revisionNo: 2, fileDocumentVersionId: big.versionA2, createdByUserId: ids.staff, createdAt: new Date(at.getTime() + 400_000) });
   await db.insert(artworkApprovalEvents).values({
     id: big.approval, artworkRevisionId: big.revision, organization: 'customer', decision: 'APPROVE', recordedByUserId: ids.staff,
     evidenceDocumentVersionId: big.versionB, evidenceSource: 'email', eventTime: new Date(at.getTime() + 180_000), recordedAt: new Date(at.getTime() + 180_000),
@@ -154,6 +156,10 @@ beforeAll(async () => {
     id: big.paper, filmSupplyOrderId: big.order, snapshot: {}, snapshotSha256: hex('d'), status: 'MAKER_PO_SENT_MANUALLY',
     ceoApprovedByUserId: ids.admin, ceoApprovedAt: at, createdByUserId: ids.staff, createdAt: at, updatedAt: at
   } as typeof makerPurchaseOrders.$inferInsert);
+  // Who held the newest order, and when: one audit row (history), the reason is the order row's own column.
+  await db.execute(sql`insert into audit_events (id, project_id, actor_user_id, action, entity_type, entity_id, before_state, after_state, occurred_at)
+    select gen_random_uuid(), ${ids.project}::uuid, ${ids.admin}::uuid, 'FILM_SUPPLY_ORDER_TRANSITIONED', 'film_supply_order', o.id::text,
+      '{"status":"DRAFT"}'::jsonb, '{"status":"ON_HOLD"}'::jsonb, timestamptz '2026-11-05 03:00:00+00' from film_supply_orders o where o.code = ${orderCode(ORDER_COUNT)}`);
   // Order 61: a cancelled maker paper whose one send was confirmed by the representative (a decision row, no audit row).
   const { rows: closedRows } = await db.execute(sql`select id from film_supply_orders where code = ${orderCode(BIG + 1)}`);
   closed.order = String(closedRows[0]!.id); closed.paper = uuidv7(); closed.event = uuidv7(new Date(at.getTime() + 500));
@@ -219,6 +225,9 @@ describe('records read: every row, from the tables', () => {
     const answer = (await records('admin')).body;
     const hold = answer.events.find((event) => event.action === 'FILM_SUPPLY_ORDER_TRANSITIONED');
     expect(hold?.afterState).toEqual({ status: 'ON_HOLD', holdReason: '合成の保留理由' });
+    // who held it and when comes from the one audit row of the hold, not from a window
+    expect(hold?.actor?.displayName).toBe('合成R06-admin');
+    expect(hold?.occurredAt).toBe('2026-11-05T03:00:00.000Z');
     expect(ofType(answer, 'document').filter((event) => event.action === 'DOCUMENT_CREATED').map((event) => event.afterState?.originalFilename).sort())
       .toEqual(['承認メールR06.eml', '校正ゲラR06.pdf']);
     expect(ofType(answer, 'document_version')).toHaveLength(3);
@@ -319,8 +328,10 @@ describe('web screens on the records read (real API, in-process)', () => {
     const proof = workspace.documents.find((doc) => doc.id === big.docA)!;
     expect(proof.versions.map((version) => version.versionNumber)).toEqual([1, 2]);
     expect(proof.filmSupplyOrderId).toBe(big.order);
-    expect(workspace.revisions).toHaveLength(1);
-    expect(workspace.revisions[0]).toMatchObject({ id: big.revision, designKey: 'D1', revisionNo: 1, invalidatedApprovals: false });
+    // revision 2 was registered after revision 1 had been approved: it invalidated that approval
+    expect(workspace.revisions).toHaveLength(2);
+    expect(workspace.revisions.find((revision) => revision.id === big.revision)).toMatchObject({ designKey: 'D1', revisionNo: 1, invalidatedApprovals: false });
+    expect(workspace.revisions.find((revision) => revision.id === big.revision2)).toMatchObject({ revisionNo: 2, invalidatedApprovals: true });
     expect(workspace.approvalEvents).toHaveLength(1);
     expect(workspace.approvalEvents[0]).toMatchObject({ organization: 'customer', decision: 'APPROVE' });
     expect(workspace.deliveries).toHaveLength(1);

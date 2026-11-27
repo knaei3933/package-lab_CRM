@@ -32,6 +32,7 @@ vi.mock('../apps/web/src/lib/api.js', () => ({
   loadSession: async () => ({ kind: 'anonymous' }),
   loadSessionUser: async () => null,
   callApi: async (path: string) => {
+    if (path.includes('/records')) return { ok: true, status: 200, data: { events: Object.values(events).flat(), truncated: [] }, error: null };
     const entity = /entityType=([a-z_]+)/.exec(path)?.[1];
     if (entity) return { ok: true, status: 200, data: { events: events[entity] ?? [] }, error: null };
     if (path.startsWith('/api/projects/')) return { ok: true, status: 200, data: { id: 'project-a', code: 'P', name: 'P', route: 'F1', status: 'active' }, error: null };

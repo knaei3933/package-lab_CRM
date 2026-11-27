@@ -190,9 +190,9 @@ describe('P7 project order list', () => {
         };
       }
       const url = new URL(path, 'http://x');
-      if (url.pathname === `/api/projects/${PROJECT_ID}/audit-history`) {
+      if (url.pathname === `/api/projects/${PROJECT_ID}/audit-history` || url.pathname === `/api/projects/${PROJECT_ID}/records`) {
         const entityType = url.searchParams.get('entityType');
-        const rows = entityType === 'film_supply_order' ? [oldEvent] : [];
+        const rows = entityType === 'film_supply_order' || url.pathname.endsWith('/records') ? [oldEvent] : [];
         return { ...result, data: { events: JSON.parse(JSON.stringify(buildAuditViewForRole('viewer', rows))) } };
       }
       return { ...result, data: {} };
@@ -235,7 +235,7 @@ describe('P7 project order list', () => {
         };
       }
       const url = new URL(path, 'http://x');
-      if (url.pathname === `/api/projects/${PROJECT_ID}/audit-history`) return { ...result, data: { events: [] } };
+      if (url.pathname === `/api/projects/${PROJECT_ID}/audit-history` || url.pathname === `/api/projects/${PROJECT_ID}/records`) return { ...result, data: { events: [] } };
       return { ...result, data: {} };
     });
 
@@ -285,7 +285,7 @@ describe('P7 project order list', () => {
         };
       }
       const url = new URL(path, 'http://x');
-      if (url.pathname === `/api/projects/${PROJECT_ID}/audit-history`) return { ...result, data: { events: [] } };
+      if (url.pathname === `/api/projects/${PROJECT_ID}/audit-history` || url.pathname === `/api/projects/${PROJECT_ID}/records`) return { ...result, data: { events: [] } };
       return { ...result, data: {} };
     });
 

@@ -249,7 +249,7 @@ describe('X3: the send evidence row says its send check and keeps the uploaded n
   function routes(documents: unknown[]) {
     callApi.mockImplementation(async (url: string) => {
       if (String(url).includes('/evidence-metadata')) return ok({ projectId: 'p-a', limit: 200, truncated: false, documents });
-      if (String(url).includes('/audit-history')) return ok({ events: [] });
+      if (String(url).includes('/audit-history') || String(url).includes('/records')) return ok({ events: [] });
       if (String(url).includes('/film-supply-orders')) return ok({ orders: [{ id: 'o-1', code: 'FSO-1' }] });
       return fail(404);
     });
@@ -345,7 +345,7 @@ describe('H10: the viewer\'s overview names the order beside its stage', () => {
   function serveViewer() {
     callApi.mockImplementation(async (url: string) => {
       const target = String(url);
-      if (target.includes('/audit-history')) {
+      if (target.includes('/audit-history') || target.includes('/records')) {
         const view = buildAuditViewForRole('viewer', ROWS.map((entry) => ({ ...entry, occurredAt: new Date(entry.occurredAt) })) as never);
         return ok({ events: JSON.parse(JSON.stringify(view)) });
       }

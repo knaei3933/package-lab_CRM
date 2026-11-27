@@ -95,6 +95,7 @@ export function registerRecordsRoutes(app: Hono<any>, deps: RecordsRouteDeps): v
       return context.json({ error: ERROR_MESSAGES_JA.FORBIDDEN, code: 'FORBIDDEN' }, 403);
     }
 
+    const rowActor = (id: string | null, name: string | null, role: unknown): Actor => (id && name !== null ? { id, displayName: name, role: role === null ? null : String(role) } : null);
     const cap = RECORDS_PER_TYPE_LIMIT + 1;
     const truncated: string[] = [];
     const take = <T>(type: string, rows: T[]): T[] => {
@@ -221,6 +222,19 @@ export function registerRecordsRoutes(app: Hono<any>, deps: RecordsRouteDeps): v
     ]);
 
     const orders = take('film_supply_order', orderRows);
+    // Who held an order and when is history: ONE point read of the newest hold row per held order (by entity id),
+    // not a window. The reason itself is the order row's own column.
+    const heldIds = orders.filter((order) => String(order.status) === 'ON_HOLD').map((order) => order.id);
+    const holdRows = heldIds.length === 0 ? [] : await db.selectDistinctOn([auditEvents.entityId], {
+      entityId: auditEvents.entityId, occurredAt: auditEvents.occurredAt,
+      actorId: users.id, actorName: users.displayName, actorRole: users.role
+    }).from(auditEvents).leftJoin(users, eq(users.id, auditEvents.actorUserId))
+      .where(and(
+        eq(auditEvents.projectId, projectId), eq(auditEvents.entityType, 'film_supply_order'),
+        inArray(auditEvents.entityId, heldIds), sql`${auditEvents.afterState}->>'status' = 'ON_HOLD'`
+      ))
+      .orderBy(auditEvents.entityId, desc(auditEvents.occurredAt), desc(auditEvents.id));
+    const heldBy = new Map(holdRows.map((row) => [row.entityId, row]));
     const lines = take('film_supply_order_line', lineRows);
     const fillings = take('filling_order', fillingRows);
     const fillingLines = take('filling_order_line', fillingLineRows);
@@ -235,7 +249,6 @@ export function registerRecordsRoutes(app: Hono<any>, deps: RecordsRouteDeps): v
     const decisions = take('maker_po_event', decisionRows);
     const cancels = take('maker_po_event', cancelRows);
     const pending: Pending[] = [];
-    const rowActor = (id: string | null, name: string | null, role: unknown): Actor => (id && name !== null ? { id, displayName: name, role: role === null ? null : String(role) } : null);
 
     for (const order of orders) {
       pending.push(record('film_supply_order', 'FILM_SUPPLY_ORDER_CREATED', order.id, order.createdAt, {
@@ -244,9 +257,10 @@ export function registerRecordsRoutes(app: Hono<any>, deps: RecordsRouteDeps): v
       }));
       // The reason of a hold lives on the order row (who held it and when is history, kept in the audit trail).
       if (String(order.status) === 'ON_HOLD') {
-        pending.push(record('film_supply_order', 'FILM_SUPPLY_ORDER_TRANSITIONED', order.id, order.updatedAt, {
+        const heldRow = heldBy.get(order.id);
+        pending.push(record('film_supply_order', 'FILM_SUPPLY_ORDER_TRANSITIONED', order.id, heldRow?.occurredAt ?? order.updatedAt, {
           status: 'ON_HOLD', holdReason: order.holdReason
-        }));
+        }, heldRow ? rowActor(heldRow.actorId, heldRow.actorName, heldRow.actorRole) : null));
       }
     }
     for (const line of lines) {

@@ -150,8 +150,8 @@ describe('Medium-3: cleanup of a cancelled or frozen order', () => {
       if (path === '/api/maker-purchase-orders/p-ack') {
         return { ok: true, status: 200, data: { purchaseOrder: { id: 'p-ack', status: 'CANCELLED' }, events: [send('e2', 'VERIFIED'), cancelEvent('c2'), ackEvent('k2')] }, error: null };
       }
-      if (path.startsWith('/api/projects/project/audit-history?entityType=maker_po_event&limit=200')) {
-        return { ok: true, status: 200, data: { events: [cancelAudit('c1', false)] }, error: null };
+      if (path === '/api/projects/project/records') {
+        return { ok: true, status: 200, data: { events: [cancelAudit('c1', false)], truncated: [] }, error: null };
       }
       throw new Error(`unexpected read ${path}`);
     });
@@ -159,7 +159,7 @@ describe('Medium-3: cleanup of a cancelled or frozen order', () => {
     expect(summary['o-live']).toMatchObject({ state: 'cleanup', livePapers: 1 });
     expect(summary['o-done']).toMatchObject({ state: 'none', livePapers: 0, acknowledgementPapers: 0 });
     expect(summary['o-fail']?.state).toBe('unknown');
-    // The window came back whole (1 < 200): no per-event read for e1.
+    // The records came back whole (not truncated): no per-event read for e1.
     expect(callApi.mock.calls.map(([path]) => path).filter((path: string) => path.includes('entityId='))).toEqual([]);
   });
 

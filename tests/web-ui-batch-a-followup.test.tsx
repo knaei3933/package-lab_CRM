@@ -170,6 +170,10 @@ function serveAs(role: Role) {
     if (apiPath === '/api/status-labels') {
       return { ok: true, status: 200, error: null, data: { filmSupplyOrderStates: [], makerPurchaseOrderStatuses: [], commissionReadinessStates: [], fillingDeliveryConfirmationStates: [], approvalOrganizations: [] } };
     }
+    // p7/search R06: the workspace reads the records (the same role-shaped rows, all entity types in one answer).
+    if (apiPath.includes('/records')) {
+      return { ok: true, status: 200, error: null, data: { events: JSON.parse(JSON.stringify(buildAuditViewForRole(role, ROWS))), truncated: [] } };
+    }
     if (apiPath.includes('/audit-history')) {
       const entityType = new URL(apiPath, 'http://x').searchParams.get('entityType');
       const rows = ROWS.filter((row) => row.entityType === entityType);
