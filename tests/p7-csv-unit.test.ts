@@ -1,3 +1,4 @@
+import { readFileSync, readdirSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import { CSV_BOM, csvCell, csvLine, csvStream, exportMaxRows, exportMaxRowsWarning, safeFilenamePart } from '../apps/api/src/csv.js';
 import {
@@ -244,5 +245,20 @@ describe('p7 csv: the web relay helpers', () => {
     expect(exportRefusalMessage('<script>')).toBeNull();
     expect(exportRefusalLocation('too_large', 'P7.MAIN')).toBe('/p/P7.MAIN/orders?export=too_large');
     expect(exportRefusalLocation('invalid', '../x')).toBe('/?export=invalid');
+  });
+});
+
+describe('p7 csv: the audit entity-type allowlist (L-1b) stays in step with the code', () => {
+  it('lists every entityType literal the application writes to the audit record', async () => {
+    const { AUDIT_ENTITY_TYPES } = await import('../apps/api/src/export-routes.js');
+    const written = new Set<string>();
+    for (const dir of ['apps/api/src', 'packages/core/src', 'packages/db/src']) {
+      for (const name of readdirSync(dir).filter((file) => file.endsWith('.ts'))) {
+        for (const match of readFileSync(`${dir}/${name}`, 'utf8').matchAll(/entityType: '([a-z_]+)'/g)) written.add(match[1]!);
+      }
+    }
+    expect(written.size).toBeGreaterThan(15);
+    for (const type of written) expect(AUDIT_ENTITY_TYPES, type).toContain(type);
+    for (const type of AUDIT_ENTITY_TYPES) expect(/^[a-z_]+$/.test(type), type).toBe(true);
   });
 });
