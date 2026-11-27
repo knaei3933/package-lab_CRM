@@ -110,9 +110,12 @@ export interface RepresentativeQueue {
   /**
    * p7/queue (review M-1 / L-4): the queue was cut at `limit` rows per kind of work — what is listed is the oldest
    * waiting, not everything. `kinds` names (in the row's own words) the kinds that reached the limit; empty when the
-   * server only said `truncated` (then the note says it for the queue as a whole).
+   * server only said `truncated` (then the note says it for the queue as a whole). The API gives one `truncated` flag
+   * for the whole answer, so `kinds` are the kinds that MAY be cut (listed up to the limit — a kind at exactly the limit
+   * may be complete), never a claim that a kind was cut. `cutKinds` are the kinds known to be cut (only the web's own
+   * fallback knows).
    */
-  cap?: { limit: number | null; kinds: string[] } | null | undefined;
+  cap?: { limit: number | null; kinds: string[]; cutKinds?: string[] | undefined } | null | undefined;
 }
 
 /** The server's per-kind row limit when the web's fallback queue cuts the same way (L-4). */
@@ -123,8 +126,9 @@ export function queueCapNote(queue: Pick<RepresentativeQueue, 'cap'>): string | 
   const cap = queue.cap;
   if (!cap) return null;
   const limit = cap.limit !== null ? `種類ごとに${cap.limit}件まで・古いものから` : '種類ごとの上限まで・古いものから';
-  const kinds = cap.kinds.length > 0 ? `上限に達した種類: ${cap.kinds.join('、')}。` : '';
-  return `一部しか出ていません（${limit}）。${kinds}残りは各案件の画面で確認してください。`;
+  const cut = cap.cutKinds && cap.cutKinds.length > 0 ? `上限で切れた種類: ${cap.cutKinds.join('、')}。` : '';
+  const kinds = cap.kinds.length > 0 ? `上限まで出ていて切れたかもしれない種類: ${cap.kinds.join('、')}。` : '';
+  return `一部しか出ていません（${limit}）。${cut}${kinds}残りは各案件の画面で確認してください。`;
 }
 
 /** P1 R25: the step each kind of representative work opens (/p/{案件}/o/{発注}?step=N). */
@@ -357,22 +361,28 @@ export async function loadServerRepresentativeQueue(): Promise<RepresentativeQue
     unreadProjects: [],
     skippedProjects: 0,
     source: 'server',
-    cap: data.truncated === true ? serverCap(data, [...tasks, ...blockedTasks]) : null
+    cap: data.truncated === true ? serverCap(data, tasks, blockedTasks.length) : null
   };
 }
 
+/** The label of the 支払条件 未定 rows the server lists apart (`blocked`), which `counts.byKind` does not count. */
+const BLOCKED_KIND_LABEL = '支払条件が未定の発注（止まっている）';
+
 /**
- * M-1: the answer's `truncated` flag with the kinds that reached its per-kind `limit` (counts.byKind), named by the
- * row's own label. The API says only "truncated" for the answer as a whole, so a kind at the limit is the one that may be cut.
+ * M-1 / L-A: the answer's `truncated` flag with the kinds that MAY be cut. The server cuts each query at `limit` rows and
+ * sets one flag for all of them, and rows it drops after the cut can hide a cut query, so no kind can be proved cut from the
+ * answer. A kind whose rows reach `limit` (counts.byKind, and the `blocked` rows beside it, counted by the same rule) is
+ * named as "may be cut"; a kind below the limit was read whole and is never named. With no such kind the note speaks
+ * for the queue as a whole.
  */
-function serverCap(data: Record<string, unknown>, tasks: readonly RepresentativeTask[]): { limit: number | null; kinds: string[] } {
+function serverCap(data: Record<string, unknown>, tasks: readonly RepresentativeTask[], blockedCount: number): { limit: number | null; kinds: string[] } {
   const limit = typeof data.limit === 'number' && Number.isInteger(data.limit) && data.limit > 0 ? data.limit : null;
+  if (limit === null) return { limit, kinds: [] };
   const byKind = record(record(data.counts).byKind);
-  const kinds = limit === null
-    ? []
-    : Object.entries(byKind)
-      .filter(([, count]) => typeof count === 'number' && count >= limit)
-      .map(([kind]) => tasks.find((task) => task.kind === kind)?.work ?? kind);
+  const kinds = Object.entries(byKind)
+    .filter(([, count]) => typeof count === 'number' && count >= limit)
+    .map(([kind]) => tasks.find((task) => task.kind === kind)?.work ?? kind);
+  if (blockedCount >= limit) kinds.push(BLOCKED_KIND_LABEL);
   return { limit, kinds: [...new Set(kinds)] };
 }
 
@@ -390,20 +400,53 @@ const STATUS_STEP: Readonly<Record<string, number | null>> = {
   CANCELLATION_REVIEW: null
 };
 
-/** The id, code and status of each order row of the project's order table; null when a row has no status (the read is not trusted). */
-function orderRowsOf(rows: readonly unknown[]): Array<{ id: string; code: string; status: string }> | null {
-  const orders: Array<{ id: string; code: string; status: string; createdAt: string }> = [];
+/** A moment read from an API timestamp: whole milliseconds, and the fraction digits for ties below a millisecond. */
+interface Instant { ms: number; fraction: string }
+
+/**
+ * L-D: an API timestamp read as a moment, not as text. Accepts `T` or a space before the time, 0–9 fraction digits and
+ * any of Z / +HH / +HHMM / +HH:MM; a value with no zone is read as UTC (the API always writes one). Anything else is null.
+ */
+export function parseInstant(value: unknown): Instant | null {
+  if (typeof value !== 'string') return null;
+  const match = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|z|[+-]\d{2}(?::?\d{2})?)?$/.exec(value.trim());
+  if (!match) return null;
+  const zone = match[4];
+  const offset = !zone || zone === 'Z' || zone === 'z' ? 'Z' : zone.length === 3 ? `${zone}:00` : zone.length === 5 ? `${zone.slice(0, 3)}:${zone.slice(3)}` : zone;
+  const ms = Date.parse(`${match[1]}T${match[2]}${offset}`);
+  return Number.isNaN(ms) ? null : { ms, fraction: (match[3] ?? '').padEnd(9, '0') };
+}
+
+/**
+ * L-D: earlier first; a value that cannot be read as a moment sorts after every readable one (so a bad row never
+ * jumps the queue); equal moments (and two unreadable values) fall to the id.
+ */
+export function compareInstantThenId(a: { at: unknown; id: string }, b: { at: unknown; id: string }): number {
+  const x = parseInstant(a.at);
+  const y = parseInstant(b.at);
+  if (x && y) {
+    if (x.ms !== y.ms) return x.ms < y.ms ? -1 : 1;
+    if (x.fraction !== y.fraction) return x.fraction < y.fraction ? -1 : 1;
+  } else if (x || y) {
+    return x ? -1 : 1;
+  }
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+interface OrderTableRow { id: string; code: string; status: string; createdAt: string | null; updatedAt: string | null }
+
+/** The rows of a project's order table in creation order; null when a row has no id or status (the read is not trusted). */
+function orderRowsOf(rows: readonly unknown[]): OrderTableRow[] | null {
+  const orders: OrderTableRow[] = [];
   for (const value of rows) {
     const row = record(value);
     const id = str(row.id);
     const status = str(row.status);
     if (!id || !status) return null;
-    orders.push({ id, code: str(row.code) ?? '（コード未記録）', status, createdAt: str(row.createdAt) ?? '' });
+    orders.push({ id, code: str(row.code) ?? '（コード未記録）', status, createdAt: str(row.createdAt), updatedAt: str(row.updatedAt) });
   }
-  // L-3: the table answers by code; the queue lists a project's orders in the order they were created (as the audit replay did).
-  // Timestamps are PostgreSQL ISO text of one zone, so the text order is the time order; id breaks a tie.
-  orders.sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return orders.map(({ id, code, status }) => ({ id, code, status }));
+  // L-3 / L-D: the table answers by code; the queue lists a project's orders in the order they were created.
+  return orders.sort((a, b) => compareInstantThenId({ at: a.createdAt, id: a.id }, { at: b.createdAt, id: b.id }));
 }
 
 /** The tasks of one project's orders, in the order given (the fallback gives them in creation order). */
@@ -441,7 +484,7 @@ export async function loadRepresentativeQueue(
   const answers = await Promise.all(read.map((project) => callApi<{ orders: unknown }>(
     `/api/projects/${encodeURIComponent(project.id)}/film-supply-orders`
   )));
-  const tasks: RepresentativeTask[] = [];
+  const entries: Array<{ task: RepresentativeTask; updatedAt: string | null }> = [];
   const unreadProjects: string[] = [];
   read.forEach((project, index) => {
     const answer = answers[index];
@@ -450,24 +493,30 @@ export async function loadRepresentativeQueue(
       unreadProjects.push(project.code);
       return;
     }
-    tasks.push(...representativeTasks(project, orders));
+    const updatedAtOf = new Map(orders.map((order) => [order.id, order.updatedAt]));
+    for (const task of representativeTasks(project, orders)) entries.push({ task, updatedAt: updatedAtOf.get(task.orderId) ?? null });
   });
-  // L-4: the same cut as the server's queue — REPRESENTATIVE_QUEUE_KIND_LIMIT rows per kind of work (here, per status),
-  // the earliest first — and the same note, so the two routes show alike and say so when they cut.
-  const perStatus = new Map<string, number>();
-  const capped: RepresentativeTask[] = [];
+  // L-4 / L-C: the same cut as the server's queue — REPRESENTATIVE_QUEUE_KIND_LIMIT rows per kind of work (here, per
+  // status) chosen the way the server chooses them: across all projects, by updatedAt then id, earliest first. The kept rows
+  // are listed in the project / creation order they were read in. (Only ON_HOLD and CANCELLATION_REVIEW are the server's own
+  // kinds; the other statuses are this fallback's own reading of the table, so for them there is no server row to match.)
+  const keep = new Set<RepresentativeTask>();
   const cutWork = new Set<string>();
-  for (const task of tasks) {
-    const seen = (perStatus.get(task.status) ?? 0) + 1;
-    perStatus.set(task.status, seen);
-    if (seen <= REPRESENTATIVE_QUEUE_KIND_LIMIT) capped.push(task);
-    else cutWork.add(task.work);
+  const byStatus = new Map<string, typeof entries>();
+  for (const entry of entries) byStatus.set(entry.task.status, [...(byStatus.get(entry.task.status) ?? []), entry]);
+  for (const group of byStatus.values()) {
+    const ranked = [...group].sort((a, b) => compareInstantThenId({ at: a.updatedAt, id: a.task.orderId }, { at: b.updatedAt, id: b.task.orderId }));
+    ranked.forEach((entry, rank) => {
+      if (rank < REPRESENTATIVE_QUEUE_KIND_LIMIT) keep.add(entry.task);
+      else cutWork.add(entry.task.work);
+    });
   }
+  const capped = entries.map((entry) => entry.task).filter((task) => keep.has(task));
   return {
     tasks: capped,
     unreadProjects,
     skippedProjects: Math.max(0, projects.length - read.length),
     source: 'web',
-    cap: cutWork.size > 0 ? { limit: REPRESENTATIVE_QUEUE_KIND_LIMIT, kinds: [...cutWork] } : null
+    cap: cutWork.size > 0 ? { limit: REPRESENTATIVE_QUEUE_KIND_LIMIT, kinds: [], cutKinds: [...cutWork] } : null
   };
 }

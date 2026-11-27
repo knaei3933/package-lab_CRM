@@ -277,7 +277,9 @@ describe('F-23: the representative queue across projects', () => {
     const task = { projectId: 'p1', projectCode: 'P-1', orderId: 'a', projectLabel: 'P-1（合成案件）', orderCode: 'FSO-A', status: 'ON_HOLD', work: '保留の解除（理由の確認）' };
     const cut = renderToString(<RepresentativeQueuePanel queue={{ tasks: [task], unreadProjects: [], skippedProjects: 0, cap: { limit: 100, kinds: ['保留の解除'] } }} currentProjectId={null} />);
     expect(cut).toContain('一部しか出ていません（種類ごとに100件まで・古いものから）。');
-    expect(cut).toContain('上限に達した種類: 保留の解除。');
+    expect(cut).toContain('上限まで出ていて切れたかもしれない種類: 保留の解除。');
+    // L-B: the note comes before the list.
+    expect(cut.indexOf('一部しか出ていません')).toBeLessThan(cut.indexOf('<table'));
     const whole = renderToString(<RepresentativeQueuePanel queue={{ tasks: [task], unreadProjects: [], skippedProjects: 0, cap: null }} currentProjectId={null} />);
     expect(whole).not.toContain('一部しか出ていません');
     const absent = renderToString(<RepresentativeQueuePanel queue={{ tasks: [task], unreadProjects: [], skippedProjects: 0 }} currentProjectId={null} />);

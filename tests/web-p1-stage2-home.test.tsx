@@ -129,7 +129,9 @@ describe('HomeScreen: representative (承認箱)', () => {
     callApi.mockResolvedValue(answer(true));
     const cut = await home();
     expect(cut).toContain('一部しか出ていません（種類ごとに100件まで・古いものから）。');
-    expect(cut).toContain('上限に達した種類: 代表承認。');
+    expect(cut).toContain('上限まで出ていて切れたかもしれない種類: 代表承認。');
+    // L-B: the note comes before the list of rows.
+    expect(cut.indexOf('一部しか出ていません')).toBeLessThan(cut.indexOf('p1-inbox-item'));
     callApi.mockResolvedValue(answer(false));
     expect(await home()).not.toContain('一部しか出ていません');
   });

@@ -19,13 +19,15 @@ export function RepresentativeQueuePanel({
   currentProjectId: string | null;
   now?: Date | undefined;
 }) {
+  const capNote = queueCapNote(queue);
   const notes = [
-    queueCapNote(queue),
     queue.unreadProjects.length > 0 ? `読み込めなかった案件: ${queue.unreadProjects.join('、')}。` : null,
     queue.skippedProjects > 0 ? `案件が多いため、ほかの${queue.skippedProjects}件は表示していません（各案件の画面で確認してください）。` : null
   ].filter((note): note is string => note !== null);
   return (
     <div>
+      {/* L-B: the cut is said before the list, where it cannot be missed. */}
+      {capNote ? <p style={noteStyle} role="status">{capNote}</p> : null}
       {queue.listError ? (
         // Review M1: a failed read is never 「ありません」 (DESIGN_RULES §10).
         <p style={noteStyle}>{`案件の一覧を読み込めなかったため、代表者の対応待ちを表示できません（${queue.listError}）。`}</p>

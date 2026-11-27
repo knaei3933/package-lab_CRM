@@ -14,7 +14,7 @@ vi.mock('../apps/web/src/lib/api.js', () => ({
 vi.mock('next/headers', () => ({ cookies: async () => ({ get: () => undefined, set: () => undefined }) }));
 
 const queue = await import('../apps/web/src/lib/representative-queue.js');
-const { taskFromServerItem, loadServerRepresentativeQueue, loadRepresentativeQueue, representativeTasks, REPRESENTATIVE_WORK, QUEUE_KIND_STEP, REPRESENTATIVE_QUEUE_PROJECT_LIMIT, REPRESENTATIVE_QUEUE_KIND_LIMIT, queueCapNote } = queue;
+const { taskFromServerItem, loadServerRepresentativeQueue, loadRepresentativeQueue, representativeTasks, REPRESENTATIVE_WORK, QUEUE_KIND_STEP, REPRESENTATIVE_QUEUE_PROJECT_LIMIT, REPRESENTATIVE_QUEUE_KIND_LIMIT, queueCapNote, parseInstant, compareInstantThenId } = queue;
 
 const item = (over: Record<string, unknown> = {}) => ({
   key: 'k', kind: 'maker_po_ceo_approval', label: '代表承認',
@@ -245,7 +245,7 @@ describe('p7/queue M-1: the server queue says when it is cut', () => {
     callApi.mockResolvedValue(answer({ truncated: true }));
     const result = (await loadServerRepresentativeQueue())!;
     expect(result.cap).toEqual({ limit: 100, kinds: ['メーカー発注書の作成'] });
-    expect(queueCapNote(result)).toBe('一部しか出ていません（種類ごとに100件まで・古いものから）。上限に達した種類: メーカー発注書の作成。残りは各案件の画面で確認してください。');
+    expect(queueCapNote(result)).toBe('一部しか出ていません（種類ごとに100件まで・古いものから）。上限まで出ていて切れたかもしれない種類: メーカー発注書の作成。残りは各案件の画面で確認してください。');
   });
 
   it('truncated:false carries no cap and no note, even when a kind sits exactly at the limit', async () => {
@@ -302,7 +302,8 @@ describe('p7/queue review L-1..L-4: the fallback over the order table', () => {
     const result = await loadRepresentativeQueue([A]);
     expect(result.tasks.filter((task) => task.status === 'ON_HOLD')).toHaveLength(REPRESENTATIVE_QUEUE_KIND_LIMIT);
     expect(result.tasks.filter((task) => task.status === 'DUAL_APPROVED')).toHaveLength(1);
-    expect(result.cap).toEqual({ limit: REPRESENTATIVE_QUEUE_KIND_LIMIT, kinds: [REPRESENTATIVE_WORK.ON_HOLD] });
+    expect(result.cap).toEqual({ limit: REPRESENTATIVE_QUEUE_KIND_LIMIT, kinds: [], cutKinds: [REPRESENTATIVE_WORK.ON_HOLD] });
+    expect(queueCapNote(result)).toContain(`上限で切れた種類: ${REPRESENTATIVE_WORK.ON_HOLD}。`);
     expect(queueCapNote(result)).toContain(`種類ごとに${REPRESENTATIVE_QUEUE_KIND_LIMIT}件まで`);
   });
 
@@ -312,5 +313,135 @@ describe('p7/queue review L-1..L-4: the fallback over the order table', () => {
     const result = await loadRepresentativeQueue([A]);
     expect(result.tasks).toHaveLength(REPRESENTATIVE_QUEUE_KIND_LIMIT);
     expect(result.cap).toBeNull();
+  });
+});
+
+describe('p7/queue L-A: the cut note names only kinds that may be cut, blocked rows counted by the same rule', () => {
+  const BLOCKED = '支払条件が未定の発注（止まっている）';
+  const rowOf = (kind: string, label: string, n: number) => item({ kind, label, order: { id: `${kind}-${n}`, code: `${kind}-${n}` } });
+  const many = (kind: string, label: string, count: number) => Array.from({ length: count }, (_, n) => rowOf(kind, label, n));
+  const blockedRows = (count: number) => Array.from({ length: count }, (_, n) => ({ kind: 'payment_terms_undetermined', project: { id: 'p1', code: 'PRS-A', name: 'A' }, order: { id: `b${n}`, code: `B-${n}` }, reason: { message: 'm' } }));
+  const answer = (items: unknown[], byKind: Record<string, number>, blocked: unknown[], truncated: boolean) => ok({
+    items, blocked, counts: { items: items.length, blocked: blocked.length, byKind }, limit: 100, truncated
+  });
+  const capOf = async (data: unknown) => { callApi.mockResolvedValue(data); return (await loadServerRepresentativeQueue())!.cap; };
+
+  it('S1: a kind at exactly the limit, nothing cut (truncated:false) → no note', async () => {
+    expect(await capOf(answer(many('hold_release', '保留の解除', 100), { hold_release: 100 }, [], false))).toBeNull();
+  });
+
+  it('S2: hold at exactly 100 and creation cut at 101 → both are "may be cut"; a kind below the limit is not named', async () => {
+    const items = [...many('hold_release', '保留の解除', 100), ...many('maker_po_creation', '発注書の作成', 100), ...many('send_verification', '送信確認', 99)];
+    const cap = await capOf(answer(items, { hold_release: 100, maker_po_creation: 100, send_verification: 99 }, [], true));
+    expect(cap).toEqual({ limit: 100, kinds: ['保留の解除', '発注書の作成'] });
+    expect(queueCapNote({ cap })).not.toContain('送信確認');
+    expect(queueCapNote({ cap })).not.toContain('上限で切れた種類');
+  });
+
+  it('S3: only one kind reaches the limit → it is named as "may be cut", never as cut', async () => {
+    const cap = await capOf(answer(many('hold_release', '保留の解除', 100), { hold_release: 100 }, [], true));
+    expect(cap).toEqual({ limit: 100, kinds: ['保留の解除'] });
+    expect(queueCapNote({ cap })).toContain('切れたかもしれない種類: 保留の解除。');
+  });
+
+  it('S4: only the blocked (支払条件が未定) rows reach the limit → they are named, no item kind is', async () => {
+    const cap = await capOf(answer(many('hold_release', '保留の解除', 3), { hold_release: 3 }, blockedRows(100), true));
+    expect(cap).toEqual({ limit: 100, kinds: [BLOCKED] });
+  });
+
+  it('S5: everything at exactly the limit and not truncated → no note', async () => {
+    expect(await capOf(answer([...many('hold_release', '保留の解除', 100), ...many('maker_po_creation', '発注書の作成', 100)], { hold_release: 100, maker_po_creation: 100 }, blockedRows(100), false))).toBeNull();
+  });
+
+  it('S6: hold 100, creation 100, blocked 100 and truncated → all three are named (the blocked rows too)', async () => {
+    const items = [...many('hold_release', '保留の解除', 100), ...many('maker_po_creation', '発注書の作成', 100)];
+    const cap = await capOf(answer(items, { hold_release: 100, maker_po_creation: 100 }, blockedRows(100), true));
+    expect(cap).toEqual({ limit: 100, kinds: ['保留の解除', '発注書の作成', BLOCKED] });
+  });
+
+  it('blocked rows below the limit are not named even when something else is cut', async () => {
+    const cap = await capOf(answer(many('hold_release', '保留の解除', 100), { hold_release: 100 }, blockedRows(99), true));
+    expect(cap).toEqual({ limit: 100, kinds: ['保留の解除'] });
+  });
+
+  it('K4: an answer without the truncated flag (or with a non-boolean one) carries no cap', async () => {
+    const full = answer(many('hold_release', '保留の解除', 100), { hold_release: 100 }, [], true) as { data: Record<string, unknown> };
+    const { truncated: _dropped, ...without } = full.data;
+    callApi.mockResolvedValue(ok(without));
+    expect((await loadServerRepresentativeQueue())!.cap).toBeNull();
+    callApi.mockResolvedValue(ok({ ...without, truncated: 'true' }));
+    expect((await loadServerRepresentativeQueue())!.cap).toBeNull();
+  });
+});
+
+describe('p7/queue L-C: the fallback keeps the rows the server would keep (updatedAt, then id, across projects)', () => {
+  const A = { id: 'p-a', code: 'PRS-A', name: 'A', status: 'ACTIVE' };
+  const B = { id: 'p-b', code: 'PRS-B', name: 'B', status: 'ACTIVE' };
+  const row = (id: string, createdAt: string, updatedAt: string) => ({ id, code: id, status: 'ON_HOLD', createdAt, updatedAt });
+
+  it('99 holds + one hold in each project (101): the one updated last is dropped, not the one created last', async () => {
+    // B's 99 holds were created last but updated first; B-LATE was created first and updated last.
+    const holds = Array.from({ length: 99 }, (_, n) => row(`S-H-${String(n + 1).padStart(4, '0')}`, `2026-11-02T00:${String(n % 60).padStart(2, '0')}:00.000Z`, `2026-11-02T01:00:${String(n % 60).padStart(2, '0')}.000Z`));
+    callApi.mockImplementation(async (path: string) => path.includes('p-a')
+      ? ok({ orders: [row('A-HOLD', '2026-11-03T00:00:00.000Z', '2026-11-03T01:00:00.000Z')] })
+      : ok({ orders: [...holds, row('B-LATE', '2026-10-01T00:00:00.000Z', '2026-11-04T00:00:00.000Z')] }));
+    const result = await loadRepresentativeQueue([A, B]);
+    const codes = result.tasks.map((task) => task.orderCode);
+    expect(codes).toHaveLength(100);
+    expect(codes).toContain('A-HOLD');
+    expect(codes).not.toContain('B-LATE');
+    expect(codes).toContain('S-H-0099');
+    expect(result.cap?.cutKinds).toEqual([REPRESENTATIVE_WORK.ON_HOLD]);
+  });
+
+  it('the kept rows are listed project by project in creation order, whatever order they were chosen in', async () => {
+    callApi.mockImplementation(async (path: string) => path.includes('p-a')
+      ? ok({ orders: [row('A-2', '2026-11-02T00:00:00.000Z', '2026-11-05T00:00:00.000Z'), row('A-1', '2026-11-01T00:00:00.000Z', '2026-11-06T00:00:00.000Z')] })
+      : ok({ orders: [row('B-1', '2026-11-01T00:00:00.000Z', '2026-11-01T00:00:00.000Z')] }));
+    expect((await loadRepresentativeQueue([A, B])).tasks.map((task) => task.orderCode)).toEqual(['A-1', 'A-2', 'B-1']);
+  });
+});
+
+describe('p7/queue L-D: moments are compared as moments', () => {
+  it('reads Z, +HH, +HHMM, +HH:MM and a space before the time; a missing zone is UTC; text that is no moment is null', () => {
+    const base = Date.parse('2026-11-01T00:00:00Z');
+    for (const text of ['2026-11-01T00:00:00Z', '2026-11-01T09:00:00+09', '2026-11-01 09:00:00+0900', '2026-11-01T09:00:00+09:00', '2026-10-31T19:00:00-05:00', '2026-11-01T00:00:00']) {
+      expect(parseInstant(text)?.ms, text).toBe(base);
+    }
+    for (const bad of ['', 'garbage', '2026-13-01T00:00:00Z', '2026-11-01', null, 12, undefined]) expect(parseInstant(bad), String(bad)).toBeNull();
+    expect(parseInstant('2026-11-01T00:00:00.12Z')!.fraction).toBe('120000000');
+  });
+
+  it('a +09:00 value of the same moment as an earlier-looking Z value sorts by the moment, not by the text', () => {
+    // 09:00+09:00 is 00:00Z — earlier than 01:00Z though its text is larger.
+    const early = { at: '2026-11-01T09:00:00+09:00', id: 'a' };
+    const late = { at: '2026-11-01T01:00:00Z', id: 'b' };
+    expect(compareInstantThenId(early, late)).toBeLessThan(0);
+    expect(compareInstantThenId(late, early)).toBeGreaterThan(0);
+  });
+
+  it('fraction digits of different length compare as numbers (.12 is before .123), microseconds break a millisecond tie', () => {
+    expect(compareInstantThenId({ at: '2026-11-01T00:00:00.12Z', id: 'z' }, { at: '2026-11-01T00:00:00.123Z', id: 'a' })).toBeLessThan(0);
+    expect(compareInstantThenId({ at: '2026-11-01T00:00:00.123001Z', id: 'z' }, { at: '2026-11-01T00:00:00.123002Z', id: 'a' })).toBeLessThan(0);
+  });
+
+  it('the same moment in two spellings falls to the id; an unreadable value sorts after every readable one, then by id', () => {
+    expect(compareInstantThenId({ at: '2026-11-01T09:00:00+09:00', id: 'a' }, { at: '2026-11-01T00:00:00Z', id: 'b' })).toBeLessThan(0);
+    expect(compareInstantThenId({ at: '2026-11-01T00:00:00Z', id: 'b' }, { at: '2026-11-01T09:00:00+09:00', id: 'a' })).toBeGreaterThan(0);
+    expect(compareInstantThenId({ at: 'garbage', id: 'a' }, { at: '2030-01-01T00:00:00Z', id: 'b' })).toBeGreaterThan(0);
+    expect(compareInstantThenId({ at: null, id: 'b' }, { at: 'garbage', id: 'a' })).toBeGreaterThan(0);
+    expect(compareInstantThenId({ at: null, id: 'a' }, { at: 'garbage', id: 'b' })).toBeLessThan(0);
+  });
+
+  it('the fallback lists a project in creation order across mixed zones and fraction lengths, unreadable last', async () => {
+    const A = { id: 'p-a', code: 'PRS-A', name: 'A', status: 'ACTIVE' };
+    callApi.mockResolvedValue(ok({ orders: [
+      { id: 'u', code: 'UNREADABLE', status: 'ON_HOLD', createdAt: 'garbage' },
+      { id: 'c', code: 'C', status: 'ON_HOLD', createdAt: '2026-11-01T00:00:00.123Z' },
+      { id: 'a', code: 'A', status: 'ON_HOLD', createdAt: '2026-11-01T09:00:00+09:00' },
+      { id: 'b', code: 'B', status: 'ON_HOLD', createdAt: '2026-11-01T00:00:00.12Z' },
+      { id: 'n', code: 'NONE', status: 'ON_HOLD' }
+    ] }));
+    expect((await loadRepresentativeQueue([A])).tasks.map((task) => task.orderCode)).toEqual(['A', 'B', 'C', 'NONE', 'UNREADABLE']);
   });
 });

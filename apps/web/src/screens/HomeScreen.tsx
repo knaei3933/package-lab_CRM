@@ -143,6 +143,8 @@ async function AdminInbox({ projects }: { projects: ProjectSummary[] }) {
       <p className="p1-lead">
         <Bilingual ja={`代表の判断が必要な作業 ${tasks.length}件`} ko={`대표 판단이 필요한 작업 ${tasks.length}건`} />
       </p>
+      {/* L-B: the cut is said before the list. */}
+      {queueCapNote(queue) ? <p className="p1-banner p1-banner--exception" role="status">{queueCapNote(queue)}</p> : null}
       {queue.listError ? (
         <p className="p1-banner p1-banner--error" role="alert">代表の作業を読み込めませんでした（{queue.listError}）。</p>
       ) : tasks.length === 0 ? (
@@ -190,7 +192,6 @@ async function AdminInbox({ projects }: { projects: ProjectSummary[] }) {
       {queue.source === 'web' ? (
         <p className="p1-muted">この一覧は発注の状態から作っています（証跡・送信の手動確認は各発注の画面に出ます）。</p>
       ) : null}
-      {queueCapNote(queue) ? <p className="p1-banner p1-banner--exception" role="status">{queueCapNote(queue)}</p> : null}
       {queue.unreadProjects.length > 0 ? <p className="p1-muted">読み込めなかった案件: {queue.unreadProjects.join('、')}</p> : null}
     </>
   );
