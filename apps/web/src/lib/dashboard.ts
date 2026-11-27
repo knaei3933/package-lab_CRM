@@ -724,6 +724,7 @@ export const ACTION_LABELS: Readonly<Record<string, string>> = {
   SEVEN_PO_ORDER_FACTS_UPDATED: 'セブン化学発注書の数量・金額を記録',
   MAKER_ACCOUNT_CREATED: 'メーカーを登録',
   PARTNER_ACCOUNT_CREATED: '顧客を登録',
+  SEVEN_ACCOUNT_CREATED: 'セブン化学を登録',
   PARTNER_PROFILE_UPDATED: '取引先の住所・電話を変更',
   PARTNER_IDENTITY_UPDATED: '顧客の名前・コードを変更',
   PARTNER_ACTIVATION_UPDATED: '顧客の使用停止・再開',

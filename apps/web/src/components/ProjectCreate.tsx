@@ -74,7 +74,11 @@ function ProjectCreatePanel({ read }: { read: Extract<ProjectAccountChoicesRead,
     <section className="p1-panel" aria-labelledby="project-create-form-title">
       <h2 id="project-create-form-title" className="p1-section-title">案件を登録する</h2>
       {customers.length === 0 ? <MissingAccounts label="顧客" href="/partners" where="「取引先の連絡先」" /> : null}
-      {sevens.length === 0 ? <MissingAccounts label="セブン化学" href="/partners" where="「取引先の連絡先」" /> : null}
+      {sevens.length === 0 ? (
+        <p className="p1-banner" role="status" data-missing-seven="">
+          選べるセブン化学がありません。<Link className="p7-proj-link" href="/partners#partner-new-seven-title">「取引先の連絡先」でセブン化学を登録</Link>してから、この画面に戻ってください（はじめに 1 回だけです）。
+        </p>
+      ) : null}
       {makers.length === 0 ? <MissingAccounts label="メーカー" href="/makers" where="「メーカーの宛先」" /> : null}
       {ready ? (
         <ActionForm action={createProjectAction} submitLabel="案件を登録する" submitLabelKo="안건 등록" draft={false}>

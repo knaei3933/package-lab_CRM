@@ -91,6 +91,35 @@ export async function createPartnerAccountAction(_prev: ActionState | null, form
   return refusalState(result);
 }
 
+/**
+ * p7/seven: register THE セブン化学 account once (POST /api/partner-accounts/seven). Same fields and checks as
+ * a customer; the API refuses a second one (409 SEVEN_ACCOUNT_EXISTS) and writes the audit row.
+ */
+export async function createSevenAccountAction(_prev: ActionState | null, formData: FormData): Promise<ActionState> {
+  const name = field(formData, 'name');
+  const externalCode = field(formData, 'externalCode');
+  const postalCode = field(formData, 'postalCode');
+  const address = field(formData, 'address');
+  const phone = field(formData, 'phone');
+  if (name.length === 0) return missing('セブン化学の名前を入力してください。');
+  if (codePoints(name) > 200) return missing('セブン化学の名前は 200 文字までで入力してください。');
+  if (externalCode.length > 64) return missing('取引先コードは 64 文字までで入力してください。');
+  const problem = profileProblem(postalCode, address, phone);
+  if (problem) return missing(problem);
+  const result = await callApi('/api/partner-accounts/seven', {
+    method: 'POST',
+    body: { name, externalCode: externalCode || null, postalCode: postalCode || null, address: address || null, phone: phone || null },
+    idempotencyKey: idempotencyKeyOf(formData)
+  });
+  if (result.ok) {
+    revalidatePath('/partners');
+    revalidatePath('/projects/new');
+    return { ok: true, message: `セブン化学「${name}」を登録しました。案件の登録で選べます。連絡先メールは下の一覧で登録できます。`, changedId: recordIdOf(result.data) };
+  }
+  if (result.code === 'SEVEN_ACCOUNT_EXISTS' || refreshesListOn(result.code)) revalidatePath('/partners');
+  return refusalState(result);
+}
+
 export async function updatePartnerProfileAction(_prev: ActionState | null, formData: FormData): Promise<ActionState> {
   const accountId = field(formData, 'accountId');
   const postalCode = field(formData, 'postalCode');

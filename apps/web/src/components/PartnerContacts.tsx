@@ -1,7 +1,7 @@
 import { ActionForm } from './ActionForm';
 import { Bilingual } from './Bilingual';
 import { TextField } from './fields';
-import { createPartnerAccountAction, updatePartnerActivationAction, updatePartnerContactEmailAction, updatePartnerIdentityAction, updatePartnerProfileAction } from '../app/partners/actions';
+import { createPartnerAccountAction, createSevenAccountAction, updatePartnerActivationAction, updatePartnerContactEmailAction, updatePartnerIdentityAction, updatePartnerProfileAction } from '../app/partners/actions';
 import { PARTNER_HISTORY_LABELS, PARTNER_ROLE_LABELS } from '../lib/partner-contacts';
 import type { PartnerAccountsRead, PartnerAccountView, PartnerHistoryEvent, PartnerHistoryRead } from '../lib/partner-contacts';
 
@@ -14,6 +14,8 @@ import type { PartnerAccountsRead, PartnerAccountView, PartnerHistoryEvent, Part
  */
 
 export const PARTNERS_TITLE = '取引先の連絡先';
+/** p7/seven: the anchor of the セブン化学 registration (/projects/new links to it). */
+export const SEVEN_NEW_ANCHOR = 'partner-new-seven-title';
 export const PARTNERS_ONLY_NOTICE = 'この画面は代表者だけが使います。';
 const LEAD = '顧客とセブン化学の連絡先メールアドレスを登録します。顧客は名前・取引先コードを直したり、使用停止・再開したりできます。承認メール（.eml）の差出人のドメインがこのアドレスのドメインと完全に一致するときだけ自動で承認に数えます。違うとき・差出人を読み取れないとき・メールでない証跡（本文だけのテキスト・PDF・画像）のときは、代表の確認に回します。';
 
@@ -40,6 +42,7 @@ export function PartnerContactsScreen({ read, history, showKorean = false }: { r
   return (
     <section className="p1-home p2-makers" aria-labelledby="partners-title">
       <Header />
+      {read.kind === 'ok' && !read.accounts.some((account) => account.role === 'seven') ? <NewSevenPanel /> : null}
       {read.kind === 'ok' ? <NewCustomerPanel /> : null}
       {read.kind === 'error' ? (
         <p className="p1-banner p1-banner--error" role="alert">
@@ -188,6 +191,28 @@ function ProfileFields({ account }: { account?: PartnerAccountView }) {
       <TextField name="phone" label="電話番号" width={200} autoComplete="off" spellCheck={false} inputMode="text"
         defaultValue={account?.phone ?? ''} placeholder="03-1234-5678" hint="数字とハイフン。空にすると消えます。" />
     </>
+  );
+}
+
+/**
+ * p7/seven: shown only while no セブン化学 account exists (the list asks for stopped rows too). There is one
+ * セブン化学: after the registration this panel is gone, and the API refuses a second one.
+ */
+function NewSevenPanel() {
+  return (
+    <section className="p1-panel p2-maker" aria-labelledby={SEVEN_NEW_ANCHOR} data-partner-new="seven">
+      <h2 id={SEVEN_NEW_ANCHOR} className="p1-section-title p2-maker-head"><span><Bilingual ja="セブン化学を登録する" ko="세븐화학 등록" /></span></h2>
+      <p className="p1-muted">
+        セブン化学の取引先がまだありません。案件を登録するには、はじめに 1 回だけ登録します（2 つめは登録できません）。登録は監査履歴に残ります。
+      </p>
+      <div className="p2-maker-add">
+        <ActionForm action={createSevenAccountAction} submitLabel="セブン化学を登録する" submitContext="セブン化学">
+          <TextField name="name" label="セブン化学の名前" required width={420} autoComplete="off" hint="200 文字まで。" />
+          <TextField name="externalCode" label="取引先コード（任意）" width={200} autoComplete="off" spellCheck={false} hint="64 文字まで。" />
+          <ProfileFields />
+        </ActionForm>
+      </div>
+    </section>
   );
 }
 

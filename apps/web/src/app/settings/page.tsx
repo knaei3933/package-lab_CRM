@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import { cookies } from 'next/headers';
+import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { LanguageForm } from '../../components/LanguageForm';
 import { loadSession } from '../../lib/api';
@@ -22,6 +23,9 @@ export default async function SettingsPage() {
       <p className="p1-lead">
         画面の言葉を選びます。業務の用語・会社名・番号・入力した原文は翻訳しません。外に出す書類とメールは日本語のままです。
         <span className="p1-ko" lang="ko">화면의 언어를 고릅니다. 업무 용어·회사명·번호·입력한 원문은 번역하지 않습니다.</span>
+      </p>
+      <p className="p1-muted" data-own-password-link="">
+        パスワードを変えるときは <Link href="/settings/password">パスワードの変更</Link> へ。
       </p>
       <LanguageForm
         action={setLanguageAction}
