@@ -11,7 +11,7 @@
  * the harness too (`stage()`), so a later stage never runs on a broken state.
  *
  * Run (never part of `vitest run`; the shared kanei_crm_mvp_test is not used):
- *   REHEARSAL_ADMIN_DATABASE_URL=postgresql://kanei:***@127.0.0.1:5434/postgres \
+ *   REHEARSAL_ADMIN_DATABASE_URL=<postgresql URL: user kanei, 127.0.0.1:5434, database postgres> \
  *   REHEARSAL_TMPDIR=<short private dir> npx vitest run -c vitest.rehearsal.config.ts
  * The three database names below are fixed; the run refuses to start if any of them exists,
  * and drops exactly those names at the end.
@@ -32,7 +32,7 @@ const OWN_DATABASES = [MAIN_DB, RESTORE_DB, VERIFY_DB] as const;
 
 const adminUrlRaw = process.env.REHEARSAL_ADMIN_DATABASE_URL;
 if (typeof adminUrlRaw !== 'string' || !/^postgresql:\/\/kanei:[^/@]+@127\.0\.0\.1:5434\/postgres$/.test(adminUrlRaw)) {
-  throw new Error('the rehearsal requires REHEARSAL_ADMIN_DATABASE_URL = postgresql://kanei:…@127.0.0.1:5434/postgres');
+  throw new Error('the rehearsal requires REHEARSAL_ADMIN_DATABASE_URL = a postgresql URL for user kanei on 127.0.0.1:5434, database postgres');
 }
 const adminUrl: string = adminUrlRaw;
 const tmpRoot = process.env.REHEARSAL_TMPDIR;

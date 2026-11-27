@@ -116,7 +116,7 @@
 ## 試験で通す（開発者、本番には向けない）
 
 ```sh
-REHEARSAL_ADMIN_DATABASE_URL='postgresql://kanei:<パスワード>@127.0.0.1:5434/postgres' \
+REHEARSAL_ADMIN_DATABASE_URL=<postgresql:// の URL。ユーザー kanei・127.0.0.1:5434・DB postgres。パスワードは画面に出さずに組む> \
 REHEARSAL_TMPDIR=<40 文字以内の自分のフォルダ> \
 npx vitest run -c vitest.rehearsal.config.ts
 ```
