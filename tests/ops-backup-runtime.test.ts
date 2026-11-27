@@ -285,6 +285,9 @@ async function runBackup(extra: Record<string, string> = {}, options: { limitMs?
       PATH: process.env.PATH!,
       ...extra
     },
+    // Its own process group: the last resort below (SIGKILL) takes the whole tree, so a script that is killed cannot leave its
+    // pg_dump or gpg behind for the rest of the run.
+    detached: true,
     stdio: ['ignore', 'pipe', 'pipe']
   });
   let stdout = '';
@@ -303,7 +306,10 @@ async function runBackup(extra: Record<string, string> = {}, options: { limitMs?
   const timer = setTimeout(() => {
     mark(`limit of ${limitMs}ms reached: SIGTERM`);
     child.kill('SIGTERM');
-    setTimeout(() => { mark('still running 15 s after SIGTERM: SIGKILL'); child.kill('SIGKILL'); }, 15_000).unref();
+    setTimeout(() => {
+      mark('still running 15 s after SIGTERM: SIGKILL (the whole process group)');
+      try { process.kill(-child.pid!, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+    }, 15_000).unref();
   }, limitMs);
   try {
     const { code, signal } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => child.once('close', (exitCode, exitSignal) => resolve({ code: exitCode, signal: exitSignal })));
