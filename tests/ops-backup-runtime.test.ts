@@ -347,6 +347,8 @@ async function runBackup(extra: Record<string, string> = {}, options: { limitMs?
     killTimer = setTimeout(() => {
       mark('still running 15 s after SIGTERM: SIGKILL (the whole process group)');
       try { process.kill(-child.pid!, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+      // The script's jobs are in groups of their own: this run's own leftovers (the stand-in pg_dump, its gpg) are stopped by name.
+      void reapOwnProcesses();
     }, 15_000);
   }, limitMs);
   try {
@@ -824,7 +826,8 @@ describe('backup and restore runtime operations', () => {
     // leftovers of the kind a test can leave: processes that name this run's work folder and never end by themselves
     const own = [
       spawn('node', ['-e', 'setInterval(() => undefined, 1000)', path.join(root, 'leftover-a')], { stdio: 'ignore', detached: true }),
-      spawn('node', ['-e', 'setInterval(() => undefined, 1000)', path.join(root, 'leftover-b')], { stdio: 'ignore', detached: true })
+      // this one ignores TERM: only SIGKILL stops it
+      spawn('node', ['-e', "process.on('SIGTERM', () => undefined); setInterval(() => undefined, 1000)", path.join(root, 'leftover-b')], { stdio: 'ignore', detached: true })
     ];
     // and a real stop whose TERM does not get to the stand-in (it ignores TERM), as the stubborn tests do
     const stub = path.join(root, 'reaper-check-dump.js');
@@ -836,6 +839,37 @@ describe('backup and restore runtime operations', () => {
     expect((await reapOwnProcesses()).length).toBeGreaterThanOrEqual(2);
     await new Promise(resolve => setTimeout(resolve, 300));
     expect(await listOwnProcesses()).toEqual([]); // nothing of this run is left running
+  }, BACKUP_TEST_CEILING_MS);
+
+  describe('the afterEach reaper', () => {
+    it('leaves a process of its own running at the end of the test (the next test shows the reaper stops it)', async () => {
+      spawn('node', ['-e', 'setInterval(() => undefined, 1000)', path.join(root, 'left-for-the-next-test')], { stdio: 'ignore', detached: true });
+      await new Promise(resolve => setTimeout(resolve, 300));
+      expect((await listOwnProcesses()).length).toBeGreaterThanOrEqual(1);
+    });
+
+    it('starts with none of the previous test\'s processes left (the afterEach reaper ran)', async () => {
+      expect(await listOwnProcesses()).toEqual([]);
+    });
+  });
+
+  it.each(['SIGHUP', 'SIGTERM', 'SIGINT'] as const)('%s sent to the script\'s own process group leaves no stand-in pg_dump or gpg behind', async (signal) => {
+    const stub = path.join(root, `group-${signal}-dump.js`);
+    const started = path.join(root, `group-${signal}-started`);
+    await rm(started, { force: true });
+    await writeSlowStopDump(stub, started);
+    expect(await waitLockFree(40_000)).toBe(true);
+    const child = spawn(path.join(repo, 'scripts/backup-kanei.sh'), [], { cwd: repo, env: backupEnv({ PG_DUMP_CMD: stub, STUB_STOP_DELAY_MS: '300' }), detached: true, stdio: 'ignore' });
+    const exited = new Promise<number | null>(resolve => child.once('exit', code => resolve(code)));
+    for (let tenth = 0; tenth < 600 && !existsSync(started); tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
+    expect(existsSync(started)).toBe(true);
+    expect((await listOwnProcesses()).length).toBeGreaterThanOrEqual(2); // the stand-in and its gpg are running
+    process.kill(-child.pid!, signal); // the group of the script (its jobs are in groups of their own)
+    const code = await exited;
+    expect(code).toBe(signal === 'SIGHUP' ? 129 : signal === 'SIGTERM' ? 143 : 130);
+    let left = await listOwnProcesses();
+    for (let tenth = 0; left.length > 0 && tenth < 30; tenth += 1) { await new Promise(resolve => setTimeout(resolve, 100)); left = await listOwnProcesses(); }
+    expect(left).toEqual([]);
   }, BACKUP_TEST_CEILING_MS);
 
   it('removes exact owned stale work folders at startup', async () => {

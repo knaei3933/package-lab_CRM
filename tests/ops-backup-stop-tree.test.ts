@@ -22,6 +22,8 @@ function prelude(): string[] {
   return [
     '#!/bin/bash',
     'src=${SCRIPT:?}',
+    // a duration no other process on the machine uses (this harness's own pid in the fraction): only its own sleeps are counted
+    'dur="20.$$"',
     `for fn in ${FUNCTIONS.join(' ')}; do`,
     '  body=$(awk -v name="$fn" \'$0 ~ "^" name "\\\\(\\\\) \\\\{" {on=1} on {print} on && /^\\}/ {exit}\' "$src")',
     '  [[ -z "$body" ]] || eval "$body"',
@@ -55,8 +57,8 @@ beforeAll(async () => {
   dir = await mkdtemp(path.join(tmpdir(), 'kanei-stop-tree-'));
   treeHarness = await harness('tree', [
     // The children write nothing (an orphan holding stdout open would keep the test waiting for its end).
-    'sleep 20 >/dev/null 2>&1 & first=$!',
-    '( sleep 20 >/dev/null 2>&1 & wait ) >/dev/null 2>&1 & second=$!',
+    'sleep $dur >/dev/null 2>&1 & first=$!',
+    '( sleep $dur >/dev/null 2>&1 & wait ) >/dev/null 2>&1 & second=$!',
     'sleep 0.4',
     'stop_pids=()',
     'collect_descendants "$$"',
@@ -68,7 +70,7 @@ beforeAll(async () => {
     'true'
   ]);
   guardHarness = await harness('guard', [
-    'sleep 20 >/dev/null 2>&1 & victim=$!',
+    'sleep $dur >/dev/null 2>&1 & victim=$!',
     'sleep 0.3',
     'start=$(real_start "$victim")',
     '# an entry whose start time is not the process that now holds the pid (a reused pid): must be left alone',
@@ -83,7 +85,7 @@ beforeAll(async () => {
     'true'
   ]);
   runningHarness = await harness('running', [
-    'sleep 20 >/dev/null 2>&1 & victim=$!',
+    'sleep $dur >/dev/null 2>&1 & victim=$!',
     'sleep 0.3',
     'start=$(real_start "$victim")',
     'pid_is_running "$victim:$start" && echo "same process: running" || echo "same process: NOT running"',
@@ -96,7 +98,7 @@ beforeAll(async () => {
   jobsHarness = await harness('jobs', [
     '# /proc cannot be read: nothing is found by the tree walk',
     'proc_fields() { return 1; }',
-    'sleep 20 >/dev/null 2>&1 & job=$!',
+    'sleep $dur >/dev/null 2>&1 & job=$!',
     'sleep 0.3',
     'BACKUP_STOP_WAIT_SECONDS=0 stop_children',
     'if gone_within_2s "$job"; then echo "job: stopped"; else echo "job: still running"; fi',
@@ -109,14 +111,14 @@ beforeAll(async () => {
     'proc_fields() { return 1; }',
     'set -m',
     '# a coproc whose child is a grandchild, and a pipeline of two',
-    'coproc HOLDER { sleep 20 >/dev/null 2>&1; }',
-    'sleep 20 >/dev/null 2>&1 | sleep 20 >/dev/null 2>&1 &',
+    'coproc HOLDER { sleep $dur >/dev/null 2>&1; }',
+    'sleep $dur >/dev/null 2>&1 | sleep $dur >/dev/null 2>&1 &',
     'set +m',
     'sleep 0.5',
-    'before=$(ps -eo args | grep -c "^sleep 20" || true)',
+    'before=$(ps -eo args | grep -c "^sleep $dur" || true)',
     'echo "own sleeps before: $before"',
     'BACKUP_STOP_WAIT_SECONDS=0 stop_children',
-    'for i in $(seq 1 20); do n=$(ps -eo pid,pgid,args | awk -v me="$$" \'$3=="sleep" && $4=="20" {c++} END {print c+0}\'); [[ "$n" == "0" ]] && break; sleep 0.1; done',
+    'for i in $(seq 1 20); do n=$(ps -eo pid,pgid,args | awk -v d="$dur" \'$3=="sleep" && $4==d {c++} END {print c+0}\'); [[ "$n" == "0" ]] && break; sleep 0.1; done',
     'echo "own sleeps left: $n"',
     '# this shell and a process of ours outside the jobs are still here',
     'echo "shell: alive"',
@@ -170,14 +172,18 @@ describe('backup stop: waiting for the leftovers', () => {
   });
 
   it('with /proc unreadable, a coproc\'s child and every member of a pipeline are stopped too, and nothing outside the jobs is', async () => {
+    // sleeps that are not the harness's own: they must neither be signalled nor be counted (a plain 20 and a 25)
     const bystander = spawn('sleep', ['25'], { stdio: 'ignore' });
+    const plainTwenty = spawn('sleep', ['20'], { stdio: 'ignore' });
     try {
       const { stdout } = await execFileAsync('bash', [groupsHarness], { env: { ...process.env, SCRIPT: path.join(process.cwd(), 'scripts/backup-kanei.sh'), BYSTANDER: String(bystander.pid) }, timeout: 30_000 });
       expect(stdout).toContain('own sleeps left: 0');
       expect(stdout).toContain('shell: alive');
       expect(stdout).toContain('bystander: alive');
+      expect(plainTwenty.exitCode).toBeNull(); // a plain `sleep 20` of someone else was not counted as the harness's and not stopped
     } finally {
       bystander.kill();
+      plainTwenty.kill();
     }
   });
 

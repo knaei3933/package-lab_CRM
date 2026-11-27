@@ -25,6 +25,11 @@ describe('backup/restore operational contract', () => {
     expect(backup).toContain('tar --create --directory="$DOCUMENT_STORAGE_DIR" --numeric-owner . 9>&- 8>&- \\');
     expect(backup).toContain('"$restore_script" 9>&- 8>&-');
     expect((backup.match(/9>&- 8>&-/g) ?? []).length).toBeGreaterThanOrEqual(18);
+    // The jobs get process groups of their own only if job control is on exactly around the three background starts.
+    expect(backup).toMatch(/\nset -m\ncoproc SNAPSHOT \{[\s\S]*?\nset \+m\nsnapshot_pid=\$SNAPSHOT_PID/);
+    expect(backup).toMatch(/\nset -m\nenv PGHOST=[\s\S]*?--output "\$db_gpg" --encrypt 9>&- 8>&- &\ndump_pipeline_pid=\$!\nset \+m\n/);
+    expect(backup).toMatch(/\nset -m\ntar --create[\s\S]*?--output "\$docs_gpg" --encrypt 9>&- 8>&- &\ndocs_pipeline_pid=\$!\nset \+m\n/);
+    expect(backup).toContain("trap 'on_signal 129 SIGHUP' HUP");
   });
 
   it('restores via stdin and libpq environment without a credential URL argument', () => {

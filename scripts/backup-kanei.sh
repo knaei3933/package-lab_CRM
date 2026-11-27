@@ -28,6 +28,9 @@
 #                                  default: 10. 0 = send TERM and do not wait. Anything else (1.5, 10s, abc, a negative or
 #                                  larger number) is ignored: the default 10 is used and one line says so on stderr. If part of
 #                                  the tree is still running when the time is up, that is written to stderr and the script exits.
+#   Signals: TERM (143), INT (130) and HUP (129, e.g. the terminal is closed) stop the whole process tree the same way. SIGKILL cannot be
+#   trapped: the jobs of this script run in their own process groups, so a SIGKILL sent to the script's group leaves pg_dump and gpg
+#   running. When it runs under systemd the cgroup (KillMode=control-group, the default) stops them; elsewhere stop the jobs too.
 # Exit codes: 2 = refused or failed before/during publication, 3 = backup published
 #   but retention cleanup failed (the published set is kept).
 # Credentials stay only in child-process environments and are never written to
@@ -291,6 +294,7 @@ fi
 trap cleanup EXIT
 trap 'on_signal 143 SIGTERM' TERM
 trap 'on_signal 130 SIGINT' INT
+trap 'on_signal 129 SIGHUP' HUP
 
 # TMPDIR must be an existing, writable directory (create it once: install -d -m 0700 <dir>).
 tmp_root=${TMPDIR:-/tmp}
