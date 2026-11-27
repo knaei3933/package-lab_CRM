@@ -18,6 +18,7 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
   FORBIDDEN: 'この操作を行う権限がありません',
   CEO_ONLY: 'この操作は代表者だけが行えます',
   CSRF_ORIGIN_REJECTED: '許可されていない画面からの送信のため受け付けませんでした。画面を再読み込みしてください',
+  INVALID_CURSOR: '続きの指定が正しくありません。検索をやりなおしてください',
   INVALID_PATH_PARAMETER: '指定された対象のIDが正しくありません。画面を再読み込みしてください',
   ROUTE_NOT_FOUND: '指定された操作は存在しません',
   BAD_REQUEST: '送信内容を読み取れませんでした。入力内容を確認してください',

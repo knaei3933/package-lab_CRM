@@ -12,6 +12,7 @@ import { registerP4Routes } from './p4-routes.js';
 import { registerP5Routes } from './p5-routes.js';
 import { registerUserRoutes } from './user-routes.js';
 import { registerExportRoutes } from './export-routes.js';
+import { registerSearchRoutes } from './search-routes.js';
 import { decimalPlaces, hasMalformedUuidInput, hasUnsafePostgresText } from './input-validation.js';
 import {
   buildMakerPoSnapshot,
@@ -11637,6 +11638,7 @@ export function createApp({
   registerP5Routes(app, { db, recordAuditEvent });
   registerUserRoutes(app, { db, recordAuditEvent });
   registerExportRoutes(app, { db, recordAuditEvent, snapshotIdleTimeoutMs: exportSnapshotIdleTimeoutMs, snapshotMaxLifetimeMs: exportSnapshotMaxLifetimeMs });
+  registerSearchRoutes(app, { db });
 
   return app;
 }
