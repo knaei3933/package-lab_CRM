@@ -395,8 +395,8 @@ describe('NAS cutover scripts', () => {
       env: {
         PATH: process.env.PATH ?? '', HOME: root,
         PG_RESTORE_CMD: '/op/pg_restore', PG_DUMP_CMD: '/op/pg_dump', PGPASSFILE: '/op/.pgpass',
-        PGHOST: 'ambient.example', PGDATABASE: 'ambient', PGUSER: 'ambient', PGSERVICE: 'ambient', PGPASSWORD: 'ambient-value', PGSSLMODE: 'disable'
-      }
+        PGHOST: 'ambient.example', PGDATABASE: 'ambient', PGUSER: 'ambient', PGSERVICE: 'ambient', PGPASSWORD: 'fake', PGSSLMODE: 'disable'
+      } as NodeJS.ProcessEnv
     });
     expect(stdout.trim().split('\n').sort()).toEqual(['PGPASSFILE=/op/.pgpass', 'PG_DUMP_CMD=/op/pg_dump', 'PG_RESTORE_CMD=/op/pg_restore']);
   });
