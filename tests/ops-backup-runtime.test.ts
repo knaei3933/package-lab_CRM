@@ -1306,6 +1306,27 @@ describe('backup and restore runtime operations', () => {
       successArtifacts = { database: success.primary.database, documents: success.primary.documents, manifest: success.primary.manifest };
     }, BACKUP_TEST_CEILING_MS);
 
+    // D5 (free space exactly at the limit): `available / 1024 >= minimum` — one KB short is refused, exactly the minimum passes.
+    // (A `>` instead of `>=` would refuse the exact case.)
+    for (const [availableKb, expectedRefusal] of [[1023, true], [1024, false]] as const) {
+      it(`${expectedRefusal ? 'refuses' : 'accepts'} a work area with exactly ${availableKb} KB free when the minimum is 1 MB`, async () => {
+        const df = path.join(root, `exact-df-${availableKb}.sh`);
+        await writeFile(df, [
+          '#!/bin/sh',
+          `if [ "$2" = ${JSON.stringify(root)} ]; then printf "Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev 99999999 1 ${availableKb} 1%% /\\n"; else printf "Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev 99999999 1 99999999 1%% /\\n"; fi`
+        ].join('\n'), { mode: 0o700 });
+        const outcome = await runBackup({ TMPDIR: root, BACKUP_DF_CMD: df, BACKUP_MIN_FREE_MB: '1' }).then(() => null, (error: { code?: number; stderr?: string }) => error);
+        if (expectedRefusal) {
+          expect(outcome?.code).toBe(2);
+          expect(outcome?.stderr).toContain(`insufficient free space at ${root}`);
+          expect((await lastAttempt()).status).toBe('failed');
+        } else {
+          expect(outcome).toBeNull();
+          expect((await lastAttempt()).status).toBe('success');
+        }
+      }, BACKUP_TEST_CEILING_MS);
+    }
+
     it('stops before creating anything when the work area lacks free space, and checks it when it has enough', async () => {
       const calls = path.join(root, 'df-calls.txt');
       const df = path.join(root, 'tmp-aware-df.sh');
