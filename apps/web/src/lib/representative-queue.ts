@@ -361,7 +361,7 @@ export async function loadServerRepresentativeQueue(): Promise<RepresentativeQue
     unreadProjects: [],
     skippedProjects: 0,
     source: 'server',
-    cap: data.truncated === true ? serverCap(data, tasks, blockedTasks.length) : null
+    cap: data.truncated === true ? serverCap(data, tasks, blockedTasks) : null
   };
 }
 
@@ -375,14 +375,20 @@ const BLOCKED_KIND_LABEL = '支払条件が未定の発注（止まっている�
  * named as "may be cut"; a kind below the limit was read whole and is never named. With no such kind the note speaks
  * for the queue as a whole.
  */
-function serverCap(data: Record<string, unknown>, tasks: readonly RepresentativeTask[], blockedCount: number): { limit: number | null; kinds: string[] } {
+function serverCap(data: Record<string, unknown>, tasks: readonly RepresentativeTask[], blockedTasks: readonly RepresentativeTask[]): { limit: number | null; kinds: string[] } {
   const limit = typeof data.limit === 'number' && Number.isInteger(data.limit) && data.limit > 0 ? data.limit : null;
   if (limit === null) return { limit, kinds: [] };
   const byKind = record(record(data.counts).byKind);
   const kinds = Object.entries(byKind)
     .filter(([, count]) => typeof count === 'number' && count >= limit)
     .map(([kind]) => tasks.find((task) => task.kind === kind)?.work ?? kind);
-  if (blockedCount >= limit) kinds.push(BLOCKED_KIND_LABEL);
+  // L3-1: the `blocked` rows hold more than one kind (支払条件が未定, 却下した承認証跡の差し替え); each kind is counted on its own
+  // against the limit, never the sum of them.
+  const blockedByKind = new Map<string, RepresentativeTask[]>();
+  for (const task of blockedTasks) blockedByKind.set(task.kind ?? 'unknown', [...(blockedByKind.get(task.kind ?? 'unknown') ?? []), task]);
+  for (const [kind, rows] of blockedByKind) {
+    if (rows.length >= limit) kinds.push(kind === 'payment_terms_undetermined' ? BLOCKED_KIND_LABEL : rows[0]!.work);
+  }
   return { limit, kinds: [...new Set(kinds)] };
 }
 

@@ -364,6 +364,23 @@ describe('p7/queue L-A: the cut note names only kinds that may be cut, blocked r
     expect(cap).toEqual({ limit: 100, kinds: ['保留の解除'] });
   });
 
+  const rejectedRows = (count: number) => Array.from({ length: count }, (_, n) => ({ kind: 'approval_evidence_rejected', label: '却下した承認証跡の差し替え', project: { id: 'p1', code: 'PRS-A', name: 'A' }, order: { id: `r${n}`, code: `R-${n}` }, reason: { message: 'm' } }));
+
+  it('L3-1: 99 undetermined + 1 rejected is 100 blocked rows but no kind at the limit → neither is named', async () => {
+    const cap = await capOf(answer(many('hold_release', '保留の解除', 3), { hold_release: 3 }, [...blockedRows(99), ...rejectedRows(1)], true));
+    expect(cap).toEqual({ limit: 100, kinds: [] });
+  });
+
+  it('L3-1: undetermined at exactly the limit (plus a rejected one) → only the undetermined kind is named', async () => {
+    const cap = await capOf(answer(many('hold_release', '保留の解除', 3), { hold_release: 3 }, [...blockedRows(100), ...rejectedRows(1)], true));
+    expect(cap).toEqual({ limit: 100, kinds: [BLOCKED] });
+  });
+
+  it('L3-1: rejected rows alone at the limit → only the rejected kind is named, by its own label', async () => {
+    const cap = await capOf(answer(many('hold_release', '保留の解除', 3), { hold_release: 3 }, [...blockedRows(5), ...rejectedRows(100)], true));
+    expect(cap).toEqual({ limit: 100, kinds: ['却下した承認証跡の差し替え'] });
+  });
+
   it('K4: an answer without the truncated flag (or with a non-boolean one) carries no cap', async () => {
     const full = answer(many('hold_release', '保留の解除', 100), { hold_release: 100 }, [], true) as { data: Record<string, unknown> };
     const { truncated: _dropped, ...without } = full.data;
