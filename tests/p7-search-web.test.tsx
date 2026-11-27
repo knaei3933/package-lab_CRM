@@ -28,7 +28,7 @@ const { SearchScreen } = await import('../apps/web/src/screens/SearchScreen.js')
 const render = (node: ReactNode) => renderToStaticMarkup(node).replaceAll('<!-- -->', '');
 const visible = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
 const ok = (data: unknown) => ({ ok: true, status: 200, data, error: null, errorKo: null, code: null, failure: null });
-const fail = (status: number) => ({ ok: false, status, data: null, error: '検索できません', errorKo: null, code: 'X', failure: null });
+const fail = (status: number, code = 'X') => ({ ok: false, status, data: null, error: '検索できません', errorKo: null, code, failure: null });
 
 const STATES = ['DRAFT', 'ON_HOLD', 'CANCELLED'].map((key) => ({ key, label: `ラベル${key}` }));
 const CUSTOMER = { id: '0f6c2c3e-9a51-4b8e-8d1c-2b7f1e6a9c10', name: '合成顧客A社', role: 'end_customer', externalCode: null, contactEmail: null, postalCode: null, address: null, phone: null, isActive: true, projectCodes: [], openProjectCount: 0 };
@@ -140,6 +140,31 @@ describe('/search screen', () => {
     const html = visible(await draw('admin', { q: 'A' }));
     expect(html).toContain('検索結果を読み取れませんでした');
     expect(html).not.toContain('条件に合う発注はありません');
+  });
+
+  it('tells a refused cursor to search again, not to wait', async () => {
+    serve(fail(400, 'INVALID_CURSOR'));
+    const html = await draw('admin', { q: 'S', cursor: 'abc_-1' });
+    const text = visible(html);
+    expect(text).toContain('続きの指定が正しくありません');
+    expect(text).toContain('検索をやりなおしてください');
+    expect(text).not.toContain('少し待ってから');
+    expect(html).toContain('href="/search?q=S"');
+    expect(text).not.toContain('条件に合う発注はありません');
+    // any other failure keeps the wait-and-retry sentence
+    serve(fail(500));
+    expect(visible(await draw('admin', { q: 'S' }))).toContain('少し待ってから、もう一度検索してください');
+  });
+
+  it('marks the rows of a stopped (ARCHIVED) project 使用停止, and only those', async () => {
+    serve(ok({ orders: [row(1, { projectCode: 'S.OLD', projectStatus: 'ARCHIVED' }), row(2)], pagination: { hasMore: false, nextCursor: null } }));
+    for (const role of ['admin', 'staff', 'viewer', 'auditor']) {
+      const html = await draw(role);
+      expect(html.match(/使用停止/g) ?? [], role).toHaveLength(1);
+      const archivedCell = html.slice(html.indexOf('S.OLD'), html.indexOf('FSO-S-002'));
+      expect(archivedCell, role).toContain('使用停止');
+      expect(html.slice(html.indexOf('FSO-S-002')), role).not.toContain('使用停止');
+    }
   });
 
   it('shows the last page with a way back to the first', async () => {

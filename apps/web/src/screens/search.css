@@ -22,3 +22,4 @@
 .p7-search-result { margin-top: 1rem; }
 .p7-search-empty { padding: 1rem 0; color: var(--ink); }
 .p7-search-more a { display: inline-flex; align-items: center; min-height: 2.75rem; }
+.p7-search-archived { display: inline-block; margin-left: 0.4em; padding: 0 0.5em; border: 1px solid var(--line); border-radius: 999px; color: var(--ink-sub); font-size: 0.75rem; white-space: nowrap; }

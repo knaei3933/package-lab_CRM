@@ -142,12 +142,12 @@ export function searchRowOf(value: unknown): SearchRow | null {
 
 export type SearchRead =
   | { kind: 'ok'; page: SearchPage }
-  | { kind: 'error'; error: string };
+  | { kind: 'error'; error: string; code: string | null };
 
 export async function loadOrderSearch(filters: SearchFilters, cursor: string | null): Promise<SearchRead> {
   const result = await callApi<{ orders?: unknown; pagination?: { nextCursor?: unknown } }>(`/api/order-search?${apiSearchQuery(filters, cursor)}`);
   if (!result.ok || !result.data || !Array.isArray(result.data.orders)) {
-    return { kind: 'error', error: result.error ?? '検索結果を読み取れませんでした。' };
+    return { kind: 'error', error: result.error ?? '検索結果を読み取れませんでした。', code: result.code ?? null };
   }
   const next = result.data.pagination?.nextCursor;
   return {

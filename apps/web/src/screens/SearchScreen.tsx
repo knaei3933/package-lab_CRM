@@ -94,7 +94,12 @@ export async function SearchScreen({ params }: { params: Record<string, string |
       ) : null}
 
       {read?.kind === 'error' ? (
-        <p className="p7-search-error" role="alert">検索結果を読み取れませんでした。{read.error} 少し待ってから、もう一度検索してください。</p>
+        read.code === 'INVALID_CURSOR' ? (
+          // Waiting never repairs a refused cursor: the only way on is a new search.
+          <p className="p7-search-error" role="alert">続きの指定が正しくありません。<Link href={searchHref(f)}>最初のページから検索をやりなおしてください。</Link></p>
+        ) : (
+          <p className="p7-search-error" role="alert">検索結果を読み取れませんでした。{read.error} 少し待ってから、もう一度検索してください。</p>
+        )
       ) : null}
 
       {read?.kind === 'ok' ? (
@@ -130,6 +135,7 @@ export async function SearchScreen({ params }: { params: Record<string, string |
                       </th>
                       <td data-label="案件コード">
                         <Link href={projectPath(row.projectCode)} translate="no" title={row.projectName}>{row.projectCode}</Link>
+                        {row.projectStatus === 'ARCHIVED' ? <span className="p7-search-archived"> 使用停止</span> : null}
                       </td>
                       <td data-label="状態"><StatusBadge domain="filmOrder" status={row.status} label={labelOf(row.status)} /></td>
                       <td data-label="作成日">{formatTimestamp(row.createdAt)}</td>
