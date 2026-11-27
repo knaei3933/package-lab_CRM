@@ -329,6 +329,9 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
   SEVEN_PO_AMOUNT_ADMIN_ONLY: 'セブン化学発注書の金額は代表者だけが入力できます',
   MAKER_ACCOUNT_INVALID: '製造先の名前（200 文字まで）を入力してください。取引先コードは 64 文字までです',
   MAKER_ACCOUNT_NOT_FOUND: '製造先が見つかりません',
+  // ---- P7 maker lifecycle: rename and stop/resume of a maker account (the customer's rule)
+  MAKER_ACCOUNT_DUPLICATE: '同じ名前のメーカーがすでに登録されています。一覧で確認してください',
+  MAKER_HAS_OPEN_PROJECTS: '終わっていない案件があるため、このメーカーを使用停止にできません',
   // ---- P5 R5: 取引先の連絡先
   PARTNER_ACCOUNT_NOT_FOUND: '取引先が見つかりません',
   PARTNER_CONTACT_EMAIL_INVALID: '連絡先はメールアドレスの形式で入力してください（例: approvals@customer.example.jp）',

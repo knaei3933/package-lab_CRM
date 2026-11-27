@@ -1,7 +1,7 @@
 import type { Hono } from 'hono';
 import type { AuditEntityType } from './audit-entity-types.js';
 import { hasUnsafePostgresText } from './input-validation.js';
-import { and, asc, desc, eq, inArray, isNotNull, isNull, ne } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 import {
   accounts,
   documents,
@@ -454,6 +454,142 @@ export function registerP2Routes(app: Hono<any>, { db, recordAuditEvent }: P2Rou
       });
     });
     return context.json({ id: account.id, name, externalCode, isActive: true, recipientAddresses: [] }, 201);
+  });
+
+  /**
+   * P7 maker lifecycle (the customer's rename and stop/resume, p5-routes.ts, for a maker account):
+   * - PATCH /api/maker-accounts/:accountId/identity    { name } → 200, MAKER_ACCOUNT_IDENTITY_UPDATED
+   * - PATCH /api/maker-accounts/:accountId/activation  { isActive } → 200, MAKER_ACCOUNT_ACTIVATION_UPDATED
+   * Admin only (`maker_master:manage`, the same matrix as the customer's `partner_account:manage`). The
+   * name is the only thing renamed — the 取引先コード is not changed here (an `externalCode` in the
+   * body is refused). A maker with a project that is not ARCHIVED (and not deleted) cannot be stopped.
+   * Each change and its append-only audit row are one transaction; a change to the same state writes
+   * nothing. Nothing is deleted: a stopped maker keeps its projects, orders and addresses.
+   */
+  const makerNameOf = (body: Record<string, unknown>): string | null => {
+    const name = typeof body.name === 'string' ? body.name.replace(/\s+/g, ' ').trim() : '';
+    return name.length === 0 || [...name].length > 200 || hasUnsafePostgresText(name) || /[\p{Cc}\p{Cf}]/u.test(name) ? null : name;
+  };
+  const makerRefusal = (error: string) => ({ error, code: 'MAKER_ACCOUNT_INVALID' as const });
+  const makerNoStore = { 'cache-control': 'private, no-store' } as const;
+
+  app.patch('/api/maker-accounts/:accountId/identity', async (context) => {
+    const user = await getSessionUser(context.req.raw, db);
+    if (!user) return context.json(unauthorized, 401, makerNoStore);
+    if (!canPerform(toActor(user), 'maker_master:manage', 'F1').allowed) {
+      return context.json({ error: 'この操作は代表者だけが行えます', code: 'CEO_ONLY' }, 403, makerNoStore);
+    }
+    const accountId = context.req.param('accountId');
+    if (!isUuid(accountId)) return context.json(badPath('accountId'), 400, makerNoStore);
+    const body = await context.req.json().catch(() => null) as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return context.json({ ...makerRefusal('メーカーの名前（name）を指定してください'), field: 'name' }, 422, makerNoStore);
+    }
+    if (Object.hasOwn(body, 'externalCode')) {
+      return context.json({ ...makerRefusal('取引先コードは、ここでは変えられません。名前（name）だけを指定してください'), field: 'externalCode' }, 422, makerNoStore);
+    }
+    const name = Object.hasOwn(body, 'name') ? makerNameOf(body) : null;
+    if (name === null) {
+      return context.json({ ...makerRefusal('メーカーの名前（200 文字まで）を入力してください'), field: 'name' }, 422, makerNoStore);
+    }
+    const outcome = await db.transaction(async (tx) => {
+      const [locked] = await tx.select({
+        id: accounts.id, name: accounts.name, role: sql<string>`${accounts.role}::text`, isActive: accounts.isActive,
+        externalCode: accounts.externalCode, deletedAt: accounts.deletedAt
+      }).from(accounts).where(eq(accounts.id, accountId)).limit(1).for('update');
+      if (!locked || locked.deletedAt || locked.role !== 'maker') return null;
+      if (locked.name === name) return { changed: false as const, account: locked };
+      // Taken after the row lock, so applied order = audit order.
+      const now = new Date();
+      const [sameName] = await tx.select({ id: accounts.id }).from(accounts)
+        .where(and(eq(accounts.name, name), eq(accounts.role, 'maker'), ne(accounts.id, accountId))).limit(1);
+      if (sameName) throw Object.assign(new Error('duplicate'), { code: '23505' });
+      await tx.update(accounts).set({ name, updatedAt: now }).where(eq(accounts.id, accountId));
+      await recordAuditEvent(tx, {
+        projectId: null,
+        actorUserId: user.id,
+        action: 'MAKER_ACCOUNT_IDENTITY_UPDATED',
+        entityType: 'account',
+        entityId: accountId,
+        beforeState: { id: accountId, role: 'maker', name: locked.name },
+        afterState: { id: accountId, role: 'maker', name },
+        occurredAt: now,
+        requestMetadata: { operation: 'maker_master:manage', fields: ['name'] }
+      });
+      return { changed: true as const, account: { ...locked, name } };
+    }).catch((error) => {
+      if (postgresCode(error) === '23505') return { duplicate: true as const };
+      throw error;
+    });
+    if (!outcome) return context.json({ error: '製造先が見つかりません', code: 'MAKER_ACCOUNT_NOT_FOUND' }, 404, makerNoStore);
+    if ('duplicate' in outcome) {
+      return context.json({ error: '同じ名前のメーカーがすでに登録されています。一覧で確認してください', code: 'MAKER_ACCOUNT_DUPLICATE', field: 'name' }, 409, makerNoStore);
+    }
+    return context.json({
+      id: outcome.account.id, name: outcome.account.name, externalCode: outcome.account.externalCode,
+      isActive: outcome.account.isActive, changed: outcome.changed
+    }, 200, makerNoStore);
+  });
+
+  app.patch('/api/maker-accounts/:accountId/activation', async (context) => {
+    const user = await getSessionUser(context.req.raw, db);
+    if (!user) return context.json(unauthorized, 401, makerNoStore);
+    if (!canPerform(toActor(user), 'maker_master:manage', 'F1').allowed) {
+      return context.json({ error: 'この操作は代表者だけが行えます', code: 'CEO_ONLY' }, 403, makerNoStore);
+    }
+    const accountId = context.req.param('accountId');
+    if (!isUuid(accountId)) return context.json(badPath('accountId'), 400, makerNoStore);
+    const body = await context.req.json().catch(() => null) as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body) || !Object.hasOwn(body, 'isActive') || typeof body.isActive !== 'boolean') {
+      return context.json({ ...makerRefusal('使用停止・再開（isActive）には true か false を指定してください'), field: 'isActive' }, 422, makerNoStore);
+    }
+    const wanted = body.isActive;
+    const outcome = await db.transaction(async (tx) => {
+      const [locked] = await tx.select({
+        id: accounts.id, name: accounts.name, role: sql<string>`${accounts.role}::text`,
+        externalCode: accounts.externalCode, isActive: accounts.isActive, deletedAt: accounts.deletedAt
+      }).from(accounts).where(eq(accounts.id, accountId)).limit(1).for('update');
+      if (!locked || locked.deletedAt || locked.role !== 'maker') return null;
+      if (locked.isActive === wanted) return { changed: false as const, account: locked };
+      if (!wanted) {
+        // DRAFT and ACTIVE still belong to work; ARCHIVED is the project's explicit closed state; a deleted project does not count.
+        const [open] = await tx.select({ id: projects.id }).from(projects)
+          .where(and(
+            eq(projects.makerAccountId, accountId),
+            isNull(projects.deletedAt),
+            sql`${projects.status}::text <> 'ARCHIVED'`
+          )).limit(1);
+        if (open) throw Object.assign(new Error('open projects'), { code: 'MAKER_HAS_OPEN_PROJECTS' });
+      }
+      const now = new Date();
+      await tx.update(accounts).set({ isActive: wanted, updatedAt: now }).where(eq(accounts.id, accountId));
+      await recordAuditEvent(tx, {
+        projectId: null,
+        actorUserId: user.id,
+        action: 'MAKER_ACCOUNT_ACTIVATION_UPDATED',
+        entityType: 'account',
+        entityId: accountId,
+        beforeState: { id: accountId, role: 'maker', isActive: locked.isActive },
+        afterState: { id: accountId, role: 'maker', isActive: wanted },
+        occurredAt: now,
+        requestMetadata: { operation: 'maker_master:manage' }
+      });
+      return { changed: true as const, account: { ...locked, isActive: wanted } };
+    }).catch((error) => {
+      if ((error as { code?: unknown }).code === 'MAKER_HAS_OPEN_PROJECTS') return { refusal: 'MAKER_HAS_OPEN_PROJECTS' as const };
+      throw error;
+    });
+    if (!outcome) return context.json({ error: '製造先が見つかりません', code: 'MAKER_ACCOUNT_NOT_FOUND' }, 404, makerNoStore);
+    if ('refusal' in outcome) {
+      return context.json({
+        error: '終わっていない案件があるため、このメーカーを使用停止にできません。案件を終了してから行うか、メーカーの名前を直してください',
+        code: 'MAKER_HAS_OPEN_PROJECTS'
+      }, 409, makerNoStore);
+    }
+    return context.json({
+      id: outcome.account.id, name: outcome.account.name, externalCode: outcome.account.externalCode,
+      isActive: outcome.account.isActive, changed: outcome.changed
+    }, 200, makerNoStore);
   });
 
   app.post('/api/maker-accounts/:accountId/recipient-addresses', async (context) => {
