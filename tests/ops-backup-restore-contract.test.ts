@@ -31,8 +31,19 @@ describe('backup/restore operational contract', () => {
     expect(backup).toMatch(/\nset -m\ntar --create[\s\S]*?--output "\$docs_gpg" --encrypt 9>&- 8>&- &\ndocs_pipeline_pid=\$!\nset \+m\n/);
     // whole lines, so a commented-out trap does not pass
     for (const line of ["trap cleanup EXIT", "trap 'on_signal 143 SIGTERM' TERM", "trap 'on_signal 130 SIGINT' INT", "trap 'on_signal 129 SIGHUP' HUP"]) {
-      expect(backup, line).toMatch(new RegExp(`^${line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'));
+      // a whole statement on its own line: trailing blanks or a trailing comment are allowed, a leading '#' is not
+      expect(backup, line).toMatch(new RegExp(`^${line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[ \\t]*(?:#.*)?$`, 'm'));
     }
+  });
+
+  it('the trap-line pin accepts trailing blanks or a comment and still rejects a commented-out trap', () => {
+    const pin = (line: string) => new RegExp(`^${line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[ \\t]*(?:#.*)?$`, 'm');
+    const line = 'trap cleanup EXIT';
+    expect(`x\n${line}\ny`).toMatch(pin(line));
+    expect(`x\n${line}   \ny`).toMatch(pin(line));
+    expect(`x\n${line}  # runs on every exit\ny`).toMatch(pin(line));
+    expect(`x\n# ${line}\ny`).not.toMatch(pin(line));
+    expect(`x\n${line} || true\ny`).not.toMatch(pin(line));
   });
 
   it('restores via stdin and libpq environment without a credential URL argument', () => {
