@@ -7,6 +7,9 @@ import {
 } from '../../../../lib/export-download';
 import type { ExportRefusal } from '../../../../lib/export-download';
 import { isOwnSiteRequest } from '../../../../lib/export-download';
+import { guardRelayBody, installRelayCapture, newRelayId, RELAY_ID_HEADER, relayStallMs } from '../../../../lib/export-relay';
+
+installRelayCapture();
 
 /**
  * P7 csv: same-origin relay for the CSV exports (lib/export-download). Only the
@@ -74,5 +77,9 @@ export async function GET(
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff'
   });
-  return new Response(upstream.body, { status: 200, headers });
+  // L4-web: if the API read fails mid-file, or the client stops reading, the client connection is closed at
+  // once (see lib/export-relay): Next alone keeps it, and the bytes buffered for it, until the client reads.
+  const relayId = newRelayId();
+  headers.set(RELAY_ID_HEADER, relayId);
+  return new Response(guardRelayBody(upstream.body, { id: relayId, stallMs: relayStallMs() }), { status: 200, headers });
 }
