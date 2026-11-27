@@ -17,6 +17,7 @@ const { formatTimestamp } = await import('../apps/web/src/lib/vocabulary.js');
 const PROJECT_ID = '0a0a0a0a-0000-4000-8000-000000000001';
 const ORDER_ID = '0a0a0a0a-0000-4000-8000-000000000002';
 const CREATED_AT = '2026-10-01T00:00:00.000Z';
+const MID_AT = '2026-10-05T00:00:00.000Z';
 const ok = (data: unknown) => ({ ok: true, status: 200, error: null, data });
 
 beforeEach(() => {
@@ -32,6 +33,9 @@ beforeEach(() => {
         events: [
           { id: 'c', action: 'FILM_SUPPLY_ORDER_CREATED', entityType: 'film_supply_order', entityId: ORDER_ID, occurredAt: CREATED_AT, beforeState: null,
             afterState: { id: ORDER_ID, code: 'FSO-F5-OLD', status: 'ON_HOLD', paymentTerms: 'on_delivery', lineCount: 1 }, requestMetadata: null, actor: null },
+          // a transition WITH a time after the creation: updatedAt follows it (so the time-less row below must keep THIS time, not fall back to the creation time)
+          { id: 'p', action: 'FILM_SUPPLY_ORDER_TRANSITIONED', entityType: 'film_supply_order', entityId: ORDER_ID, occurredAt: MID_AT, beforeState: { status: 'DRAFT' },
+            afterState: { status: 'ARTWORK_RECEIVED' }, requestMetadata: null, actor: null },
           // old data: the hold has no audit row, so the transition record has NO time (and no person)
           { id: 't', action: 'FILM_SUPPLY_ORDER_TRANSITIONED', entityType: 'film_supply_order', entityId: ORDER_ID, occurredAt: null, beforeState: null,
             afterState: { status: 'ON_HOLD', holdReason: '古い保留' }, requestMetadata: null, actor: null }
@@ -43,12 +47,14 @@ beforeEach(() => {
 });
 
 describe('a record without a time (old data) when the order table cannot be read', () => {
-  it('leaves updatedAt at the creation time — the order stays old, never "just updated"', async () => {
+  it('keeps updatedAt at the last record WITH a time — never "just updated", never reset to the creation time', async () => {
     const workspace = await loadWorkspace(PROJECT_ID);
     const order = workspace.filmOrders.find((entry) => entry.id === ORDER_ID)!;
     expect(order).toBeDefined();
     expect(order.status).toBe('ON_HOLD');
-    expect(order.updatedAt).toBe(CREATED_AT);
+    // the last record WITH a time (the transition on the 5th); the time-less hold row after it changes nothing
+    expect(order.updatedAt).toBe(MID_AT);
+    expect(order.updatedAt).not.toBe(CREATED_AT);
     // far past the 7 days after which an order is listed as 更新が止まっている
     expect(Date.now() - Date.parse(order.updatedAt)).toBeGreaterThan(7 * 24 * 3600 * 1000);
     expect(order.hold).toMatchObject({ reason: '古い保留', actorName: null, at: null });

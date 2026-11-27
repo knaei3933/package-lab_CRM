@@ -9340,11 +9340,14 @@ export function createApp({
       .where(and(liveOrder, condition))
       .orderBy(asc(filmSupplyOrders.updatedAt), asc(filmSupplyOrders.id))
       .limit(limit + 1));
-    // Waiting to create a maker paper since: the newest record that moved the order into MAKER_PO_READY (its audit row),
+    // Waiting to create a maker paper since: the newest record that moved the order into MAKER_PO_READY — by a transition
+    // (auto-advance, a paper cancelled back to the step) or by the order coming back from a hold (HOLD_RELEASED) or a
+    // cancellation review (CANCELLATION_REVIEW_RESOLVED), each with its own audit action (its audit row),
     // or the newest cancellation of a paper of this order (a new paper is then needed) — whichever is later; null for old data.
     const readySince = sql<Date | null>`greatest(
       (select max(a.occurred_at) from audit_events a where a.entity_type = 'film_supply_order' and a.entity_id = ${filmSupplyOrders.id}::text
-        and a.action = 'FILM_SUPPLY_ORDER_TRANSITIONED' and a.after_state ->> 'status' = 'MAKER_PO_READY'),
+        and a.action in ('FILM_SUPPLY_ORDER_TRANSITIONED', 'FILM_SUPPLY_ORDER_HOLD_RELEASED', 'FILM_SUPPLY_ORDER_CANCELLATION_REVIEW_RESOLVED')
+        and a.after_state ->> 'status' = 'MAKER_PO_READY'),
       (select max(e.recorded_at) from maker_po_events e join maker_purchase_orders m on m.id = e.maker_purchase_order_id
         where m.film_supply_order_id = ${filmSupplyOrders.id} and e.event_type = 'MAKER_PO_CANCELLED'))`;
     const creationOrders = await ordersWhere(and(
@@ -9543,13 +9546,16 @@ export function createApp({
     // only DUAL_APPROVED / MAKER_PO_READY were listed, so a new 未定 order reached
     // the home screen only once it already blocked the approval.
     // Undetermined since: the newest record that set the term to 未定 (its audit row); when the term was never changed
-    // it is still the value the order was created with, so the creation time; null when the trail has only other
+    // it is still the value the order was created with, so the creation RECORD's time when that record says 未定 (never the order row's created_at: an order made undetermined by a migration or a direct write has no such record); null when the trail has only other
     // changes (old data).
     const undeterminedSince = sql<Date | null>`coalesce(
       (select max(a.occurred_at) from audit_events a where a.entity_type = 'film_supply_order' and a.entity_id = ${filmSupplyOrders.id}::text
         and a.action = 'FILM_SUPPLY_ORDER_PAYMENT_TERMS_UPDATED' and a.after_state ->> 'paymentTerms' = 'undetermined'),
       case when not exists (select 1 from audit_events a where a.entity_type = 'film_supply_order' and a.entity_id = ${filmSupplyOrders.id}::text
-        and a.action = 'FILM_SUPPLY_ORDER_PAYMENT_TERMS_UPDATED') then ${filmSupplyOrders.createdAt} end)`;
+        and a.action = 'FILM_SUPPLY_ORDER_PAYMENT_TERMS_UPDATED')
+        -- never changed: the creation record says what the term was created as; only 「未定」 written there counts
+        then (select max(a.occurred_at) from audit_events a where a.entity_type = 'film_supply_order' and a.entity_id = ${filmSupplyOrders.id}::text
+          and a.action = 'FILM_SUPPLY_ORDER_CREATED' and a.after_state ->> 'paymentTerms' = 'undetermined') end)`;
     const blockedRows = (await ordersWhere(and(
       notInArray(sql`${filmSupplyOrders.status}::text`, [...PAYMENT_TERMS_ATTENTION_CLOSED_STATES]),
       sql`coalesce(${filmSupplyOrders.paymentTerms}, 'undetermined') = 'undetermined'`
