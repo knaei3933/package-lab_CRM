@@ -19,7 +19,7 @@ export interface AuditHistoryRow {
   entityId: string;
   beforeState: unknown;
   afterState: unknown;
-  occurredAt: Date;
+  occurredAt: Date | null;
   requestMetadata: unknown;
   actor: { id: string; displayName: string; role: string | null } | null;
 }
@@ -29,7 +29,7 @@ export interface AuditEventView {
   action: string;
   entityType: string;
   entityId: string;
-  occurredAt: Date;
+  occurredAt: Date | null;
   actor: { id: string; displayName: string; role: string | null } | null;
   beforeState?: Record<string, unknown> | null | undefined;
   afterState?: Record<string, unknown> | null | undefined;

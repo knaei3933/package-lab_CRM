@@ -74,7 +74,7 @@ function record(
 ): Pending {
   return {
     type,
-    row: { id: entityId, action, entityType: type, entityId, beforeState: null, afterState, occurredAt: occurredAt as Date, requestMetadata: null, actor }
+    row: { id: entityId, action, entityType: type, entityId, beforeState: null, afterState, occurredAt, requestMetadata: null, actor }
   };
 }
 

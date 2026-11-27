@@ -210,6 +210,8 @@ beforeAll(async () => {
     { id: uuidv7(), documentId: cap.sevenDoc, versionNumber: 1, sha256: '1'.repeat(64), byteSize: 9, storagePath: 'r06/s1', originalFilename: 'セブン発注書_7777円.pdf', declaredMimeType: 'application/pdf', detectedMimeType: 'application/pdf', sizeCheckPassed: true, typeCheckPassed: true, createdByUserId: ids.staff, createdAt: capAt },
     { id: uuidv7(), documentId: cap.fillingDoc, versionNumber: 1, sha256: '2'.repeat(64), byteSize: 9, storagePath: 'r06/f1', originalFilename: '充填見積_8888円.pdf', declaredMimeType: 'application/pdf', detectedMimeType: 'application/pdf', sizeCheckPassed: true, typeCheckPassed: true, createdByUserId: ids.staff, createdAt: capAt }
   ]);
+  // a SECOND version of the quote (its own file name with a price): the auditor must not read this name either
+  await db.insert(documentVersions).values({ id: uuidv7(), documentId: cap.quoteDoc, versionNumber: 2, sha256: '3'.repeat(64), byteSize: 9, storagePath: 'r06/q2', originalFilename: '見積_改訂_単価5432円.pdf', declaredMimeType: 'application/pdf', detectedMimeType: 'application/pdf', sizeCheckPassed: true, typeCheckPassed: true, createdByUserId: ids.staff, createdAt: new Date(capAt.getTime() + 60_000) });
   await db.insert(makerPurchaseOrders).values({ id: cap.paper, filmSupplyOrderId: capOrder, snapshot: {}, snapshotSha256: 'e'.repeat(64), status: 'CANCELLED', createdByUserId: ids.staff, createdAt: capAt, updatedAt: capAt } as typeof makerPurchaseOrders.$inferInsert);
   await db.insert(makerPoEvents).values({ id: cap.event, makerPurchaseOrderId: cap.paper, eventType: 'SEND_EVIDENCE_REGISTERED', verificationStatus: 'PENDING_MANUAL_VERIFICATION', recordedByUserId: ids.staff, recordedAt: capAt });
   await db.insert(makerPoSendManualVerifications).values({ id: uuidv7(), makerPoEventId: cap.event, makerPurchaseOrderId: cap.paper, result: 'confirmed', verifierName: '合成確認者CAP', verifiedAt: capAt, reasonNote: 'cap の根拠', recordedByUserId: ids.admin, recordedAt: capAt });
@@ -461,7 +463,7 @@ describe('second project: nothing of it shows in the first, and its own answer h
   it('answers the second project with its own rows of every kind', async () => {
     const own = (await records('admin', ids.capProject)).body;
     expect(ofType(own, 'document').map((event) => event.entityId).sort()).toEqual([cap.quoteDoc, cap.sevenDoc, cap.fillingDoc].sort());
-    expect(ofType(own, 'document_version')).toHaveLength(3);
+    expect(ofType(own, 'document_version')).toHaveLength(4);
     expect(own.events.filter((event) => event.action === 'MAKER_PO_SEND_MANUAL_VERIFICATION_RECORDED').map((event) => event.entityId)).toEqual([cap.event]);
     expect(ofType(own, 'commission_readiness')[0]?.afterState).toMatchObject({ readinessState: 'MISSING_DATA', blocking: ['FILM_DELIVERY_NOT_RECORDED'] });
     expect(own.events.find((event) => event.action === 'MAKER_PO_CANCELLED')?.afterState).toEqual({ newMakerPoRequiresCancellationAcknowledgement: true });
@@ -476,7 +478,7 @@ describe('second project: nothing of it shows in the first, and its own answer h
 
 describe('a quote\'s file name (it may carry the price) is the representative\'s and the operators\' only (fix 2 M-1, fix 3 X2)', () => {
   // all three document types the auditor must not read the name of
-  const NAMES = ['見積_単価4321円', 'セブン発注書_7777円', '充填見積_8888円'];
+  const NAMES = ['見積_単価4321円', '見積_改訂_単価5432円', 'セブン発注書_7777円', '充填見積_8888円'];
   it('shows them to admin and staff, never to the auditor or the viewer', async () => {
     const answer = async (who: Who) => (await records(who, ids.capProject)).text;
     for (const name of NAMES) {
@@ -487,9 +489,16 @@ describe('a quote\'s file name (it may carry the price) is the representative\'s
     }
     // the same rows' other facts stay readable to the auditor (it is the file NAME that is hidden)
     const versions = ofType((await records('auditor', ids.capProject)).body, 'document_version');
-    expect(versions.map((version) => String(version.afterState?.documentType)).sort()).toEqual(['film_quote_kanei', 'filling_quote_seven', 'seven_po'].sort());
+    // every version keeps its OWN facts (type, number, sha256) for the auditor; only the file NAME is hidden
+    const expected: Record<string, { documentType: string; versionNumber: number; sha256: string }> = {
+      'film_quote_kanei#1': { documentType: 'film_quote_kanei', versionNumber: 1, sha256: 'f'.repeat(64) },
+      'film_quote_kanei#2': { documentType: 'film_quote_kanei', versionNumber: 2, sha256: '3'.repeat(64) },
+      'seven_po#1': { documentType: 'seven_po', versionNumber: 1, sha256: '1'.repeat(64) },
+      'filling_quote_seven#1': { documentType: 'filling_quote_seven', versionNumber: 1, sha256: '2'.repeat(64) }
+    };
+    expect(versions.map((version) => `${version.afterState?.documentType}#${version.afterState?.versionNumber}`).sort()).toEqual(Object.keys(expected).sort());
     for (const version of versions) {
-      expect(version.afterState).toMatchObject({ versionNumber: 1 });
+      expect(version.afterState, String(version.afterState?.documentType)).toMatchObject(expected[`${version.afterState?.documentType}#${version.afterState?.versionNumber}`]!);
       expect(version.afterState).not.toHaveProperty('originalFilename');
     }
   });

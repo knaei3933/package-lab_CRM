@@ -4131,7 +4131,8 @@ export function createApp({
           break;
         }
         case 'DOCUMENT_VERIFICATION_RECORDED': {
-          const at = new Date(row.occurredAt).getTime();
+          // audit rows from the database always carry a time; a row without one matches no version (NaN compares false)
+          const at = row.occurredAt ? new Date(row.occurredAt).getTime() : Number.NaN;
           const current = versions.filter((version) => version.documentId === row.entityId && new Date(version.createdAt).getTime() <= at).at(-1);
           out.set(row.id, { evidenceDocumentVersionId: current?.id ?? null, result: text(state.verificationStatus) });
           break;
@@ -9356,20 +9357,26 @@ export function createApp({
         })
       });
     }
+    // One read per state (two for the whole queue, whatever the number of orders): the newest audit row that moved
+    // each order INTO the state. It gives the state the order left and WHEN it entered — the only honest "waiting
+    // since" (the order row's updated_at moves with any later edit, and for old data without a trail row there is no
+    // time at all: the queue then says none).
     const exceptionOrigins = async (status: 'ON_HOLD' | 'CANCELLATION_REVIEW', orderIds: string[]) => {
-      const out = new Map<string, NormalFilmSupplyOrderState>();
+      const out = new Map<string, { origin: NormalFilmSupplyOrderState | null; enteredAt: Date | null }>();
       if (orderIds.length === 0) return out;
       const result = await db.execute(sql`
-        select distinct on (entity_id) entity_id::text as entity_id, before_state ->> 'status' as origin
+        select distinct on (entity_id) entity_id::text as entity_id, before_state ->> 'status' as origin, occurred_at as entered_at
         from audit_events
         where entity_type = 'film_supply_order' and action = 'FILM_SUPPLY_ORDER_TRANSITIONED'
           and after_state ->> 'status' = ${status}
           and entity_id in (${sql.join(orderIds.map((id) => sql`${id}`), sql`, `)})
         order by entity_id, occurred_at desc, id desc
       `);
-      for (const row of (result as unknown as { rows: Array<{ entity_id: string; origin: string | null }> }).rows) {
-        const origin = filmSupplyOrderStateForValue(row.origin);
-        if (origin) out.set(row.entity_id, origin);
+      for (const row of (result as unknown as { rows: Array<{ entity_id: string; origin: string | null; entered_at: Date | string | null }> }).rows) {
+        out.set(row.entity_id, {
+          origin: filmSupplyOrderStateForValue(row.origin) ?? null,
+          enteredAt: row.entered_at ? new Date(row.entered_at) : null
+        });
       }
       return out;
     };
@@ -9380,7 +9387,8 @@ export function createApp({
       const rows = await ordersWhere(and(sql`${filmSupplyOrders.status}::text = ${status}`));
       const origins = await exceptionOrigins(status, rows.map((row) => row.orderId));
       for (const row of rows) {
-        const origin = origins.get(row.orderId);
+        const entry = origins.get(row.orderId);
+        const origin = entry?.origin ?? undefined;
         items.push({
           key: `${kind}:${row.orderId}`,
           kind,
@@ -9389,7 +9397,8 @@ export function createApp({
           order: orderOf(row),
           makerPurchaseOrder: null,
           subjectId: row.orderId,
-          waitingSince: row.orderUpdatedAt,
+          // The time the order ENTERED the state, from its audit row; null when the trail has none (old data).
+          waitingSince: entry?.enteredAt ?? null,
           requestedBy: null,
           detail: {
             origin: origin ?? null,

@@ -65,7 +65,7 @@ export function readIdentifiers(events: readonly Row[]): IdentifierRead {
     const approvalId = text(event.afterState?.approvalEventId) ?? event.entityId;
     if (!approvalId) continue;
     const known = checks.get(approvalId);
-    if (!known || known.at <= event.occurredAt) checks.set(approvalId, { result: text(event.afterState?.result), at: event.occurredAt });
+    if (!known || known.at <= (event.occurredAt ?? '')) checks.set(approvalId, { result: text(event.afterState?.result), at: (event.occurredAt ?? '') });
   }
   const latest = new Map<string, { state: IdentifierState; at: string }>();
   const approvals: ApprovalRef[] = [];
@@ -76,7 +76,7 @@ export function readIdentifiers(events: readonly Row[]): IdentifierRead {
     if (!versionId || !status) continue;
     approvals.push({
       eventId: event.entityId, versionId, organization: text(event.afterState?.organization), designKey: text(event.afterState?.designKey),
-      revisionNo: typeof event.afterState?.revisionNo === 'number' ? event.afterState.revisionNo : null, at: event.occurredAt
+      revisionNo: typeof event.afterState?.revisionNo === 'number' ? event.afterState.revisionNo : null, at: (event.occurredAt ?? '')
     });
     let state: IdentifierState;
     if (status === 'verified_in_document') state = 'auto_verified';
@@ -89,7 +89,7 @@ export function readIdentifiers(events: readonly Row[]): IdentifierRead {
       else state = 'manual_recorded';
     } else continue;
     const known = latest.get(versionId);
-    if (!known || known.at <= event.occurredAt) latest.set(versionId, { state, at: event.occurredAt });
+    if (!known || known.at <= (event.occurredAt ?? '')) latest.set(versionId, { state, at: (event.occurredAt ?? '') });
   }
   return { states: new Map([...latest].map(([versionId, entry]) => [versionId, entry.state])), approvals };
 }

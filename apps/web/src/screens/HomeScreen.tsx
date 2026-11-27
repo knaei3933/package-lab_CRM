@@ -251,7 +251,7 @@ async function ViewerHistory({ projects }: { projects: ProjectSummary[] }) {
     }
     for (const event of answer.data.events) rows.push({ event, project });
   });
-  rows.sort((a, b) => b.event.occurredAt.localeCompare(a.event.occurredAt));
+  rows.sort((a, b) => (b.event.occurredAt ?? '').localeCompare(a.event.occurredAt ?? ''));
   return (
     <>
       <p className="p1-lead">承認・確認の記録（新しい順、最大20件）。金額は表示しません。</p>
@@ -342,7 +342,7 @@ async function AuditorHistory({ projects }: { projects: ProjectSummary[] }) {
     }
     for (const event of answer.data.events) rows.push({ event, project });
   });
-  rows.sort((a, b) => b.event.occurredAt.localeCompare(a.event.occurredAt));
+  rows.sort((a, b) => (b.event.occurredAt ?? '').localeCompare(a.event.occurredAt ?? ''));
   const shown = rows.slice(0, 20);
   // Evidence is read only for the projects whose shown rows cite a file version.
   const needing = new Set(shown.filter(({ event }) => typeof event.afterState?.evidenceDocumentVersionId === 'string'

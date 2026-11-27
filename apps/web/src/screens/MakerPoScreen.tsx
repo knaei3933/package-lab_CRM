@@ -1405,7 +1405,7 @@ async function loadMakerPoAudit(projectId: string): Promise<MakerPoAuditPayload>
   const makerRows = makerEvents.ok && makerEvents.data && Array.isArray(makerEvents.data.events)
     ? makerEvents.data.events
     : [];
-  const events = [...poRows, ...makerRows].sort((a, b) => (a.occurredAt < b.occurredAt ? -1 : 1));
+  const events = [...poRows, ...makerRows].sort((a, b) => ((a.occurredAt ?? '') < (b.occurredAt ?? '') ? -1 : 1));
   const makerEventsComplete = makerEvents.ok && makerEvents.data !== null
     && Array.isArray(makerEvents.data?.events) && makerRows.length < MAKER_PO_AUDIT_WINDOW;
   return { events, error: null, makerEventsComplete };

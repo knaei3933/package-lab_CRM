@@ -282,6 +282,8 @@ function lastWorkByOrder(
   for (const event of activity) {
     // Reading a document is not work on the order (review L).
     if (READ_ONLY_ACTIONS.has(event.action)) continue;
+    // An audit row always has its time; a row without one says nothing about when anything happened.
+    if (event.occurredAt === null) continue;
     if (event.entityType === 'film_supply_order') {
       touch(event.entityId, event.occurredAt);
       continue;

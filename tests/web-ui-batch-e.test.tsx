@@ -116,6 +116,13 @@ describe('F-11: the hold reason, who held the order and when', () => {
       { label: '保留した人・日時', value: '合成担当者／2026/11/19 10:00 JST' }
     ]);
   });
+  it('a hold with no recorded time (old data) shows no time: person only, nothing at all, and the dialog row says the time is unknown', () => {
+    const noTime = { reason: '色見本の再確認待ち', reasonHidden: false, actorName: null, at: null };
+    expect(holdSummaryText(noTime)).toBe('保留の理由: 色見本の再確認待ち');
+    expect(holdSummaryText({ ...noTime, actorName: '合成担当者' })).toBe('保留の理由: 色見本の再確認待ち（合成担当者 が保留）');
+    expect(holdReleaseFacts({ code: 'FSO-E-5', hold: noTime })[2]).toEqual({ label: '保留した人・日時', value: '（不明）／（日時は記録から分かりません）' });
+    expect(holdReleaseFacts({ code: 'FSO-E-6', hold: { ...noTime, actorName: '合成担当者' } })[2]).toEqual({ label: '保留した人・日時', value: '合成担当者／（日時は記録から分かりません）' });
+  });
   it('a reason withheld from the role says so; an unseen hold is not guessed', () => {
     expect(holdSummaryText({ ...hold, reason: null, reasonHidden: true })).toContain('保留の理由: （閲覧権限なし）');
     expect(holdReleaseFacts({ code: 'FSO-E-4', hold: null })[1]).toEqual({ label: '保留の理由', value: '（確認できません）' });

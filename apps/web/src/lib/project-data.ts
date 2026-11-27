@@ -43,7 +43,8 @@ export interface AuditEventView {
   entityId: string;
   beforeState: Record<string, unknown> | null;
   afterState: Record<string, unknown> | null;
-  occurredAt: string;
+  /** null when the record has no time of its own (an exception order whose entry has no audit row). */
+  occurredAt: string | null;
   requestMetadata: Record<string, unknown> | null;
   actor: { id: string; displayName: string; role: string } | null;
   /** P5 R3: what the decision rests on, as the audit feed answers it (absent for the viewer and on an older API). */
@@ -654,6 +655,16 @@ async function readRecords(projectId: string): Promise<RecordsRead> {
 /** One read per request: the workspace and the order screen's decisions share it. */
 export const loadRecords = cache(readRecords);
 
+/**
+ * The time of a record that always has one: every audit row (the database stamps it) and every /records row except an
+ * exception order's transition row, whose entry has no audit row in old data (that row alone answers `occurredAt: null`
+ * and is read only through `hold.at` / `updatedAt`, which treat null themselves). A missing time here is a contract
+ * break, so it reads as an empty text (which sorts first and formats as 「—」), never as a made-up time.
+ */
+export function requiredTime(event: { occurredAt: string | null }): string {
+  return event.occurredAt ?? '';
+}
+
 /** Turns the status-labels surface into a lookup that never invents a label. */
 export function labelLookup(
   surface: LabelSurface | null,
@@ -840,8 +851,8 @@ export async function loadWorkspace(
         lastNormalStatus: isStateWithheld(event) ? null : normalStatusOrNull(text(after, 'status')),
         paymentTerms: text(after, 'paymentTerms'),
         paymentTermsHidden: isFieldHiddenByRole(event, 'paymentTerms'),
-        createdAt: event.occurredAt,
-        updatedAt: event.occurredAt
+        createdAt: requiredTime(event),
+        updatedAt: requiredTime(event)
       });
     } else if (event.action === 'FILM_SUPPLY_ORDER_PAYMENT_TERMS_UPDATED') {
       // UI batch E3: a later 支払条件の記録 replaces the creation value. Its full
@@ -851,7 +862,7 @@ export async function loadWorkspace(
         const recorded = text(after, 'paymentTerms');
         const metadata = event.requestMetadata ?? {};
         (current.paymentTermsHistory ??= []).push({
-          at: event.occurredAt,
+          at: requiredTime(event),
           actorName: event.actor?.displayName ?? null,
           before: text(state(event.beforeState), 'paymentTerms'),
           after: recorded,
@@ -864,7 +875,7 @@ export async function loadWorkspace(
           current.paymentTerms = null;
           current.paymentTermsHidden = true;
         }
-        if (!tableOwned) current.updatedAt = event.occurredAt;
+        if (!tableOwned) current.updatedAt = event.occurredAt ?? current.updatedAt;
       }
     } else if (
       event.action === 'FILM_SUPPLY_ORDER_TRANSITIONED'
@@ -900,7 +911,7 @@ export async function loadWorkspace(
             ?? normalStatusOrNull(text(state(event.beforeState), 'status'))
             ?? current.lastNormalStatus;
         }
-        if (!tableOwned) current.updatedAt = event.occurredAt;
+        if (!tableOwned) current.updatedAt = event.occurredAt ?? current.updatedAt;
       }
     }
   }
@@ -924,7 +935,7 @@ export async function loadWorkspace(
       // lineCount is on every full answer and off the staff allowlist, so its
       // absence marks a role-shaped answer (viewer: no state; staff: trimmed).
       detailsHidden: isFieldHiddenByRole(event, 'lineCount'),
-      createdAt: event.occurredAt
+      createdAt: requiredTime(event)
     });
   }
   const fillingLineOwners = lineOwnerIds(fillingLineEvents.events);
@@ -995,8 +1006,8 @@ export async function loadWorkspace(
         detailsHidden: isFieldHiddenByRole(event, 'issuerEntity'),
         typeHidden: isFieldHiddenByRole(event, 'documentType'),
         verificationHidden: isFieldHiddenByRole(event, 'verificationStatus'),
-        createdAt: event.occurredAt,
-        updatedAt: event.occurredAt,
+        createdAt: requiredTime(event),
+        updatedAt: requiredTime(event),
         versions: []
       });
     } else if (event.action === 'DOCUMENT_VERIFICATION_RECORDED') {
@@ -1005,7 +1016,7 @@ export async function loadWorkspace(
         current.verificationStatus = requiredText(after, 'verificationStatus', current.verificationStatus);
         current.verificationNote = text(after, 'verificationNote');
         current.verificationHidden = isFieldHiddenByRole(event, 'verificationStatus');
-        current.updatedAt = event.occurredAt;
+        current.updatedAt = requiredTime(event);
       }
     }
   }
@@ -1030,7 +1041,7 @@ export async function loadWorkspace(
       sha256: text(after, 'sha256'),
       sha256Hidden: isFieldHiddenByRole(event, 'sha256'),
       originalFilename: requiredText(after, 'originalFilename', current.filename),
-      createdAt: event.occurredAt,
+      createdAt: requiredTime(event),
       uploadedByUserId: event.actor?.id ?? null
     });
   }
@@ -1058,7 +1069,7 @@ export async function loadWorkspace(
       fileDocumentVersionId: requiredText(after, 'fileDocumentVersionId', '—'),
       note: text(after, 'note'),
       invalidatedApprovals: bool(after, 'invalidatedApprovals'),
-      createdAt: event.occurredAt
+      createdAt: requiredTime(event)
     });
   }
   revisions.sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1));
@@ -1081,7 +1092,7 @@ export async function loadWorkspace(
       evidenceDocumentVersionId: requiredText(after, 'evidenceDocumentVersionId', '—'),
       evidenceSource: requiredText(after, 'evidenceSource', '—'),
       eventTime: text(after, 'eventTime'),
-      recordedAt: event.occurredAt,
+      recordedAt: requiredTime(event),
       // organization is on every full answer and off the staff allowlist.
       detailsHidden: isFieldHiddenByRole(event, 'organization')
     });
@@ -1102,7 +1113,7 @@ export async function loadWorkspace(
     }
     confirmations.set(deliveryId, {
       evidenceDocumentVersionId: text(after, 'evidenceDocumentVersionId'),
-      confirmedAt: event.occurredAt
+      confirmedAt: requiredTime(event)
     });
   }
 
@@ -1130,7 +1141,7 @@ export async function loadWorkspace(
       readinessState: requiredText(after, 'readinessState', 'MISSING_DATA'),
       isReady: bool(after, 'isReady'),
       blocking,
-      evaluatedAt: event.occurredAt,
+      evaluatedAt: requiredTime(event),
       // The full evaluation answer is never empty, so an empty staff answer is
       // the allowlist trimming every key away — not a missing evaluation.
       hidden: isFieldHiddenByRole(event, 'readinessState', { emptyMeansTrimmed: true })
@@ -1208,7 +1219,7 @@ function toDeliveryView(
     deliveredQuantity: requiredText(after, 'deliveredQuantity', '—'),
     deliverySequence: numeric(after, 'deliverySequence'),
     deliveredAt: text(after, 'deliveredAt'),
-    recordedAt: event.occurredAt,
+    recordedAt: requiredTime(event),
     note: text(after, 'note'),
     confirmed: confirmation !== undefined,
     evidenceDocumentVersionId: confirmation?.evidenceDocumentVersionId ?? null,
