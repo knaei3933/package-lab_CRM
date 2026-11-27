@@ -125,7 +125,7 @@ beforeAll(async () => {
     insert into audit_events (id, project_id, actor_user_id, action, entity_type, entity_id, after_state, occurred_at)
     select gen_random_uuid(), ${ids.bigAudit}, ${ids.staff}, 'FILM_SUPPLY_ORDER_CREATED', 'film_supply_order', 'B-' || lpad(n::text, 4, '0'),
            jsonb_build_object('pad', repeat('x', 12000)), timestamptz '2026-11-05 00:00:00+00' + n * interval '1 second'
-    from generate_series(1, 900) as n`);
+    from generate_series(1, 1500) as n`);
   await db.execute(sql`
     insert into film_supply_orders (id, project_id, code, payment_terms, created_by_user_id, created_at, updated_at)
     select gen_random_uuid(), ${ids.bigOrders}, 'BO-' || lpad(n::text, 4, '0') || repeat('y', 2500), 'prepaid', ${ids.staff},
@@ -611,6 +611,15 @@ describe('p7 csv: a snapshot connection that the database closes ends that expor
       const serverSide = (): import('node:net').Socket => sockets[0]!;
       // the server has started writing and is backed up on the client that does not read
       expect(await waitFor(async () => sockets.length === 1 && serverSide().bytesWritten > 100_000 && serverSide().writableLength > 0, 15000)).toBe(true);
+      // ...and the stream is idle (its queue is full, no batch is being read): the bytes written stop growing.
+      let last = -1;
+      expect(await waitFor(async () => {
+        const now = serverSide().bytesWritten;
+        const steady = now === last;
+        last = now;
+        if (!steady) await new Promise((resolve) => setTimeout(resolve, 400));
+        return steady;
+      }, 15000)).toBe(true);
       expect(serverSide().destroyed).toBe(false);
       const cutAt = Date.now();
       await cut();
@@ -632,6 +641,45 @@ describe('p7 csv: a snapshot connection that the database closes ends that expor
   it('Low-4: the same for the order ledger (and for the idle timeout)', async () => {
     process.env.KANEI_EXPORT_MAX_ROWS = '30000';
     await serverClosesStalledConnection(ordersPath(ids.bigOrders), async () => undefined, { db, exportSnapshotIdleTimeoutMs: 1500 });
+  });
+
+  it('a lost connection that reports its error twice (as pg does) cannot end the process, and a healthy release leaves no listener behind', async () => {
+    const { EventEmitter } = await import('node:events');
+    const fake = (): { client: InstanceType<typeof EventEmitter> & { query: ReturnType<typeof vi.fn>; release: ReturnType<typeof vi.fn> }; db: Parameters<typeof openSnapshot>[0] } => {
+      const client = Object.assign(new EventEmitter(), {
+        query: vi.fn(async () => ({ rows: [] })),
+        release: vi.fn()
+      });
+      return { client, db: { $client: { connect: async () => client } } as unknown as Parameters<typeof openSnapshot>[0] };
+    };
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      // failed connection: two 'error' events, the second must have a listener
+      const failed = fake();
+      expect(takeSlot('double-error-probe')).toBeNull();
+      const snapshot = await openSnapshot(failed.db, 'double-error-probe', { idleTimeoutMs: 60_000, maxLifetimeMs: 60_000 });
+      failed.client.emit('error', new Error('terminating connection due to administrator command'));
+      expect(() => failed.client.emit('error', new Error('Connection terminated unexpectedly'))).not.toThrow();
+      expect(failed.client.release).toHaveBeenCalledTimes(1);
+      expect(failed.client.release.mock.calls[0]![0]).toBeInstanceOf(Error);
+      expect(() => snapshot.assertOpen()).toThrow('terminating connection');
+      // its slots are back: the same person can take one again (taking and returning one with a healthy fake)
+      expect(takeSlot('double-error-probe')).toBeNull();
+      const retry = fake();
+      (await openSnapshot(retry.db, 'double-error-probe', { idleTimeoutMs: 60_000, maxLifetimeMs: 60_000 })).release();
+      await waitFor(async () => retry.client.release.mock.calls.length === 1, 2000);
+      // healthy release: ROLLBACK, then no listener is left on a connection that goes back to the pool
+      expect(takeSlot('double-error-probe-4')).toBeNull();
+      const healthy = fake();
+      const second = await openSnapshot(healthy.db, 'double-error-probe-4', { idleTimeoutMs: 60_000, maxLifetimeMs: 60_000 });
+      second.release();
+      expect(await waitFor(async () => healthy.client.release.mock.calls.length === 1, 2000)).toBe(true);
+      expect(healthy.client.query).toHaveBeenCalledWith('ROLLBACK');
+      expect(healthy.client.listenerCount('error')).toBe(0);
+      expect(healthy.client.release.mock.calls[0]![0]).toBeUndefined();
+    } finally {
+      quiet.mockRestore();
+    }
   });
 
   it('the 15-minute lifetime (injected short) ends a snapshot that is still held, the same way', async () => {
