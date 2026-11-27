@@ -176,6 +176,29 @@ describe('POST /api/partner-accounts/seven (セブン化学, once)', () => {
     expect(await sevenAudits()).toHaveLength(1);
   });
 
+  it('a creation that commits while the request waits is seen: the request waits on the creation lock, then answers 409 (no second row)', async () => {
+    // Deterministic form of the race: another connection holds the creation lock and inserts a セブン化学 row.
+    const other = await pool.connect();
+    try {
+      await other.query('begin');
+      await other.query('select pg_advisory_xact_lock(215471, 1)');
+      await other.query("insert into accounts (id, name, role, external_code) values ($1, '合成セブン化学（先）', 'seven', 'P7S-FIRST')", [uuidv7()]);
+      let settled = false;
+      const pending = createSeven('admin', { name: '合成セブン化学（後）' }).finally(() => { settled = true; });
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      expect(settled, 'the request must wait for the creation lock').toBe(false);
+      await other.query('commit');
+      const answer = await pending;
+      expect(answer.status, answer.text).toBe(409);
+      expect(answer.body.code).toBe('SEVEN_ACCOUNT_EXISTS');
+    } finally {
+      await other.query('rollback').catch(() => undefined);
+      other.release();
+    }
+    expect((await sevenRows()).map((row) => row.name)).toEqual(['合成セブン化学（先）']);
+    expect(await sevenAudits()).toHaveLength(0);
+  });
+
   it('a repeat with the same Idempotency-Key replays the first answer and writes nothing more', async () => {
     const key = `p7seven-same-${tag()}`;
     const first = await createSeven('admin', SEVEN, key);
