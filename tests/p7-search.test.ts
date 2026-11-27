@@ -98,6 +98,8 @@ beforeAll(async () => {
   await db.execute(sql`update projects set deleted_at = now() where id = ${id.gone}`);
   for (const userId of [id.staff, id.viewer, id.auditor]) {
     await db.execute(sql`insert into project_assignments (id, user_id, project_id) values (${uuidv7()}, ${userId}, ${id.alpha})`);
+    // also members of the deleted project: its orders must still not appear
+    await db.execute(sql`insert into project_assignments (id, user_id, project_id) values (${uuidv7()}, ${userId}, ${id.gone})`);
   }
   // 130 ALPHA orders, one per minute from 2026-11-01 00:00 UTC; 70 of them share two timestamps (ties).
   await db.execute(sql`insert into film_supply_orders (id, project_id, code, created_by_user_id, created_at, updated_at)
@@ -153,6 +155,54 @@ describe('p7/search visibility', () => {
       }
       const raw = (await search(who, q({ limit: '100' }))).text;
       for (const secret of [CUSTOMER_A_NAME, CUSTOMER_B_NAME, id.custA, id.custB, '合成案件BETA', 'P7S.BETA']) expect(raw).not.toContain(secret);
+    });
+  }
+
+  for (const who of ['staff', 'viewer', 'auditor'] as const) {
+    it(`keeps customer facts out of every ${who} answer whatever the filters or page`, async () => {
+      const queries = [
+        q({ status: 'DRAFT', limit: '100' }),
+        q({ q: 'FSO', limit: '100' }),
+        q({ q: 'P7S.ALPHA', status: 'DRAFT', limit: '100' }),
+        q({ from: '2026-10-01', to: '2026-12-31', limit: '100' }),
+        q({ status: 'CANCELLED', from: '2026-01-01', limit: '100' }),
+        q({ q: 'FSO-P7S-A-', status: 'DRAFT', from: '2026-01-01', to: '2026-12-31', limit: '100' })
+      ];
+      const first = await search(who, q({ q: 'FSO-P7S-A-', limit: '5' }));
+      const cursor = first.body.pagination.nextCursor!;
+      const checked: Array<{ name: string; text: string; rows: Row[] }> = [{ name: 'first page', text: first.text, rows: first.body.orders }];
+      for (const query of queries) {
+        const result = await search(who, query);
+        expect(result.status, query).toBe(200);
+        checked.push({ name: query, text: result.text, rows: result.body.orders });
+      }
+      const second = await search(who, q({ q: 'FSO-P7S-A-', limit: '5', cursor }));
+      expect(second.status).toBe(200);
+      checked.push({ name: 'second page', text: second.text, rows: second.body.orders });
+      const filteredSecond = await search(who, q({ status: 'DRAFT', limit: '5' }));
+      const filteredCursor = filteredSecond.body.pagination.nextCursor!;
+      const filteredNext = await search(who, q({ status: 'DRAFT', limit: '5', cursor: filteredCursor }));
+      expect(filteredNext.status).toBe(200);
+      checked.push({ name: 'filtered second page', text: filteredNext.text, rows: filteredNext.body.orders });
+      for (const { name, text, rows } of checked) {
+        expect(rows.length, name).toBeGreaterThan(0);
+        for (const row of rows) {
+          expect(Object.keys(row).sort(), name).toEqual(['code', 'createdAt', 'id', 'projectCode', 'projectId', 'projectName', 'projectStatus', 'status']);
+        }
+        for (const secret of [CUSTOMER_A_NAME, CUSTOMER_B_NAME, id.custA, id.custB, 'customerId', 'customerName']) {
+          expect(text, `${name}: ${secret}`).not.toContain(secret);
+        }
+      }
+    });
+
+    it(`never shows the ${who} an order of a deleted project it is still assigned to`, async () => {
+      for (const query of [q({ q: 'GONE', limit: '100' }), q({ q: 'P7S.GONE', limit: '100' })]) {
+        const result = await search(who, query);
+        expect(result.status).toBe(200);
+        expect(result.body.orders).toEqual([]);
+      }
+      const all = await allPages(who, {}, 100);
+      expect(all.rows.some((row) => row.projectCode === 'P7S.GONE' || row.code === 'FSO-P7S-GONE-1')).toBe(false);
     });
   }
 
@@ -321,6 +371,17 @@ describe('p7/search cursor', () => {
     expect(seen).not.toContain(added[0]);
     expect(seen).toContain(added[1]);
     await db.execute(sql`delete from film_supply_orders where id in (${added[0]}, ${added[1]})`);
+  });
+
+  it('refuses a cursor issued for one customer under another customer (or none)', async () => {
+    const first = await search('admin', q({ customerId: id.custA, limit: '5' }));
+    const cursor = first.body.pagination.nextCursor!;
+    expect(cursor).toBeTruthy();
+    expect((await search('admin', q({ customerId: id.custA, limit: '5', cursor }))).status).toBe(200);
+    const other = await search('admin', q({ customerId: id.custB, limit: '5', cursor }));
+    expect(other.status).toBe(400);
+    expect(other.body.code).toBe('INVALID_CURSOR');
+    expect((await search('admin', q({ limit: '5', cursor }))).status).toBe(400);
   });
 
   it('answers 400 for broken, altered or foreign cursors', async () => {
