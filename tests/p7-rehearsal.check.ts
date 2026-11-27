@@ -1,11 +1,12 @@
 /**
  * p7/rehearsal (REMAINING §3-1 案4): the go-live day path, end to end, on scratch databases only.
  *
- *   bootstrap-admin → partners (customer with address, maker + recipient, seven) → project
+ *   bootstrap-admin → own password change → partners (customer with address, maker + recipient,
+ *   セブン化学 on its own once-only path) → project
  *   → one film order to FILM_RECEIPT_ASSUMED_NO_ISSUE → CSV export → backup-kanei.sh → restore-verification.sh
  *
  * Every stage first proves that the system refuses it while the stage before it has not passed
- * (no admin → no session; no seven account → no project; unverified acceptance → no acceptance;
+ * (no admin → no session; wrong current password → no change; no seven account → no project; unverified acceptance → no acceptance;
  * not delivered → no closure; no session → no CSV; no key → no backup; no backup → no restore;
  * non-empty target → no restore), then runs it. A stage whose predecessor failed is refused by
  * the harness too (`stage()`), so a later stage never runs on a broken state.
@@ -13,8 +14,10 @@
  * Run (never part of `vitest run`; the shared kanei_crm_mvp_test is not used):
  *   REHEARSAL_ADMIN_DATABASE_URL=<postgresql URL: user kanei, 127.0.0.1:5434, database postgres> \
  *   REHEARSAL_TMPDIR=<short private dir> npx vitest run -c vitest.rehearsal.config.ts
- * The three database names below are fixed; the run refuses to start if any of them exists,
- * and drops exactly those names at the end.
+ * The three database names are fixed by REHEARSAL_DB_LABEL (default p7rh) and REHEARSAL_DB_DATE
+ * (default 20261128): kanei_crm_<label>_<date>, kanei_crm_<label>_restore_<date> and
+ * kanei_backup_verify_<label>_<date>. The run refuses to start if any of them exists, and drops
+ * exactly those names at the end.
  */
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
@@ -25,9 +28,14 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 const execFileAsync = promisify(execFile);
 const repo = process.cwd();
 
-const MAIN_DB = 'kanei_crm_p7rh_20261128';
-const RESTORE_DB = 'kanei_crm_p7rh_restore_20261128';
-const VERIFY_DB = 'kanei_backup_verify_p7rh_20261128';
+const DB_LABEL = process.env.REHEARSAL_DB_LABEL ?? 'p7rh';
+const DB_DATE = process.env.REHEARSAL_DB_DATE ?? '20261128';
+if (!/^[a-z0-9]{2,16}$/.test(DB_LABEL) || !/^[0-9]{8}$/.test(DB_DATE)) {
+  throw new Error('REHEARSAL_DB_LABEL must be 2–16 of [a-z0-9] and REHEARSAL_DB_DATE 8 digits');
+}
+const MAIN_DB = `kanei_crm_${DB_LABEL}_${DB_DATE}`;
+const RESTORE_DB = `kanei_crm_${DB_LABEL}_restore_${DB_DATE}`;
+const VERIFY_DB = `kanei_backup_verify_${DB_LABEL}_${DB_DATE}`;
 const OWN_DATABASES = [MAIN_DB, RESTORE_DB, VERIFY_DB] as const;
 
 const adminUrlRaw = process.env.REHEARSAL_ADMIN_DATABASE_URL;
@@ -214,7 +222,7 @@ describe('go-live rehearsal on scratch databases (one pass, each stage gated by 
     });
   });
 
-  it('2. partners: refused without a session; the customer carries postal code, address and phone; maker and recipient; seven only by SQL', async () => {
+  it('2. own password: the bootstrap password is changed by the representative (wrong current refused, old dead, new logs in); partners: refused without a session; the customer carries postal code, address and phone; maker and recipient', async () => {
     await stage('partners', 'bootstrap', async () => {
       documentsDir = await mkdtemp(path.join(tmpRoot, 'docs-'));
       process.env.DOCUMENT_STORAGE_DIR = documentsDir;
@@ -227,6 +235,24 @@ describe('go-live rehearsal on scratch databases (one pass, each stage gated by 
       const customer = { name: '合成リハ顧客', externalCode: 'RH-CUST-01', postalCode: '100-0005', address: '東京都千代田区（仮）リハーサル1-2-3', phone: '03-0000-0001' };
       expect((await call(null, 'POST', '/api/partner-accounts', customer)).status).toBe(401);
       expect((await call('admin', 'POST', '/api/auth/login', { username: 'rh-ceo', password: facts.adminPassword }, false)).status).toBe(201);
+      // 本番の日に人が決めること 2 (BOOTSTRAP_ADMIN.md): the first password is replaced on the day, by the representative.
+      const wrong = await call('admin', 'POST', '/api/me/password', { currentPassword: 'not-the-first-password' }, false);
+      expect(wrong.status).toBe(422);
+      expect(wrong.body.code).toBe('CURRENT_PASSWORD_INCORRECT');
+      const otherSession = await call('other-tab', 'POST', '/api/auth/login', { username: 'rh-ceo', password: facts.adminPassword }, false);
+      expect(otherSession.status).toBe(201);
+      const firstPassword: string = facts.adminPassword;
+      const changed = await call('admin', 'POST', '/api/me/password', { currentPassword: firstPassword }, false);
+      expect(changed.status, changed.text).toBe(200);
+      expect(changed.body.oneTimePassword).toMatch(/^[A-Za-z0-9_-]{24}$/);
+      expect((await call('other-tab', 'GET', '/api/me')).status).toBe(401);
+      expect((await call('admin', 'GET', '/api/me')).status).toBe(200);
+      expect((await call(null, 'POST', '/api/auth/login', { username: 'rh-ceo', password: facts.adminPassword }, false)).status).toBe(401);
+      facts.adminPassword = changed.body.oneTimePassword;
+      expect((await call(null, 'POST', '/api/auth/login', { username: 'rh-ceo', password: facts.adminPassword }, false)).status).toBe(201);
+      expect(await psql(MAIN_DB, "select count(*) from audit_events where action = 'USER_PASSWORD_CHANGED'")).toBe('1');
+      const leaks = await sql<{ n: number }>(MAIN_DB, "select count(*)::int as n from audit_events where strpos(coalesce(after_state::text, '') || coalesce(before_state::text, ''), 'scrypt:') > 0 or strpos(coalesce(after_state::text, '') || coalesce(before_state::text, ''), $1) > 0 or strpos(coalesce(after_state::text, '') || coalesce(before_state::text, ''), $2) > 0", [firstPassword, changed.body.oneTimePassword]);
+      expect(leaks[0]!.n).toBe(0);
       expect((await call('admin', 'POST', '/api/partner-accounts', { ...customer, postalCode: '12-345' })).status).toBe(422);
       const created = await call('admin', 'POST', '/api/partner-accounts', customer);
       expect(created.status, created.text).toBe(201);
@@ -242,17 +268,25 @@ describe('go-live rehearsal on scratch databases (one pass, each stage gated by 
     });
   });
 
-  it('3. project: refused while there is no seven account (no screen or API creates one), then created', async () => {
+  it('3. project: refused while there is no seven account; the representative registers セブン化学 once (a second is refused); then created', async () => {
     await stage('project', 'partners', async () => {
       const body = () => ({ code: 'RH-0001', name: '合成リハーサル案件', route: 'F1', endCustomerAccountId: facts.customerId, sevenAccountId: facts.sevenId ?? facts.customerId, makerAccountId: facts.makerId });
       const refused = await call('admin', 'POST', '/api/projects', body());
       expect(refused.status).toBe(422);
       expect(['PROJECT_ACCOUNTS_REQUIRED', 'PROJECT_ACCOUNT_ROLE_INVALID']).toContain(refused.body.code);
       expect(await psql(MAIN_DB, "select count(*) from accounts where role = 'seven'")).toBe('0');
-      // Operator step on the day (REPORT: decision needed): the seven account is inserted by SQL.
-      const [seven] = await sql<{ id: string }>(MAIN_DB,
-        "insert into accounts (id, name, role, external_code) values (gen_random_uuid(), '合成リハセブン', 'seven', 'RH-SEVEN-01') returning id");
-      facts.sevenId = seven!.id;
+      // p7/seven: the representative registers セブン化学 on its own path (audited), once.
+      const sevenBody = { name: '合成リハセブン', externalCode: 'RH-SEVEN-01', postalCode: '100-0006', address: '東京都千代田区（仮）セブン1-1-1', phone: '03-0000-0007' };
+      expect((await call(null, 'POST', '/api/partner-accounts/seven', sevenBody)).status).toBe(401);
+      expect((await call('admin', 'POST', '/api/partner-accounts/seven', { ...sevenBody, postalCode: '12-345' })).status).toBe(422);
+      const seven = await call('admin', 'POST', '/api/partner-accounts/seven', sevenBody);
+      expect(seven.status, seven.text).toBe(201);
+      facts.sevenId = seven.body.id;
+      const second = await call('admin', 'POST', '/api/partner-accounts/seven', { name: '合成リハセブン2' });
+      expect(second.status).toBe(409);
+      expect(second.body.code).toBe('SEVEN_ACCOUNT_EXISTS');
+      expect(await psql(MAIN_DB, "select count(*) from accounts where role = 'seven'")).toBe('1');
+      expect(await psql(MAIN_DB, "select count(*) || ':' || (count(actor_user_id) = count(*))::text from audit_events where action = 'SEVEN_ACCOUNT_CREATED'")).toBe('1:true');
       expect((await call('admin', 'PATCH', `/api/partner-accounts/${facts.sevenId}/contact-email`, { contactEmail: 'po@rh-seven.example' })).status).toBe(200);
       const created = await call('admin', 'POST', '/api/projects', body());
       expect(created.status, created.text).toBe(201);
