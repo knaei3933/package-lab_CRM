@@ -1,11 +1,13 @@
 import { mkdtemp } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { prerenderToNodeStream } from 'react-dom/static';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { sql } from 'drizzle-orm';
 import { accounts, createDatabase, projectAssignments, projects, sessions, users, uuidv7 } from '@kanei/db';
 import { createApp } from '../apps/api/src/app.js';
 import { issueToken, SESSION_COOKIE, sessionTokenHashForRole } from '../apps/api/src/auth.js';
+import { orderScreen } from './helpers/project-screen.js';
 
 /**
  * p7/search fix 2 (H-1): an order in an exception state (保留中・変更確認中・取消確認中) keeps the state it left
@@ -42,10 +44,15 @@ vi.mock('../apps/web/src/lib/api.js', () => ({
 }));
 vi.mock('next/cache', () => ({ revalidatePath: () => undefined }));
 vi.mock('next/headers', () => ({ cookies: async () => ({ get: () => undefined, set: () => undefined }) }));
+vi.mock('next/navigation', () => ({
+  redirect: () => undefined, usePathname: () => '/p/FIX2.P/o/x',
+  useRouter: () => ({ refresh: () => undefined, replace: () => undefined }), useSearchParams: () => new URLSearchParams()
+}));
 
 const { loadWorkspace, orderProgress } = await import('../apps/web/src/lib/project-data.js');
 const { printingStartedOrderIds } = await import('../apps/web/src/lib/change-request.js');
 const { transitionChoicesFor } = await import('../apps/web/src/lib/transitions.js');
+const { holdSummaryText } = await import('../apps/web/src/lib/decision-facts.js');
 
 let counter = 0;
 async function post(who: Role, url: string, body: unknown = {}) {
@@ -86,7 +93,21 @@ async function fakeException(code: string, poId: string, from: string, to: strin
   return orderId;
 }
 
-const codes = { hold: 'FSO-FIX2-HOLD', review: 'FSO-FIX2-REVIEW', cancel: 'FSO-FIX2-CANCEL', rehold: 'FSO-FIX2-REHOLD', printHold: 'FSO-FIX2-PRINT-HOLD', proofReview: 'FSO-FIX2-PROOF-REVIEW', plain: 'FSO-FIX2-PLAIN' };
+/** One more audit row of an order's transition, `seconds` after now (so the newest entry is the one made last). */
+async function fakeMove(orderId: string, from: string, to: string, seconds: number) {
+  await db.execute(sql`update film_supply_orders set status = ${to}::film_supply_order_status where id = ${orderId}`);
+  await db.execute(sql`insert into audit_events (id, project_id, actor_user_id, action, entity_type, entity_id, before_state, after_state, occurred_at, request_metadata)
+    values (${uuidv7()}, ${projectId}, ${ids.staff}, 'FILM_SUPPLY_ORDER_TRANSITIONED', 'film_supply_order', ${orderId},
+      ${JSON.stringify({ status: from })}::jsonb, ${JSON.stringify({ status: to })}::jsonb, now() + ${seconds} * interval '1 second', '{"operation":"film_order:transition"}'::jsonb)`);
+}
+/** Old data: an order in an exception state whose entry has NO audit row (a state the API's flows cannot leave behind). */
+async function noTrail(code: string, poId: string, to: string, reason: string | null): Promise<string> {
+  const orderId = await order(poId, code);
+  await db.execute(sql`update film_supply_orders set status = ${to}::film_supply_order_status, hold_reason = ${reason} where id = ${orderId}`);
+  return orderId;
+}
+
+const codes = { reholdProof: 'FSO-FIX2-REHOLD-PROOF', noTrailHold: 'FSO-FIX2-NOTRAIL-HOLD', noTrailReview: 'FSO-FIX2-NOTRAIL-REVIEW', hold: 'FSO-FIX2-HOLD', review: 'FSO-FIX2-REVIEW', cancel: 'FSO-FIX2-CANCEL', rehold: 'FSO-FIX2-REHOLD', printHold: 'FSO-FIX2-PRINT-HOLD', proofReview: 'FSO-FIX2-PROOF-REVIEW', plain: 'FSO-FIX2-PLAIN' };
 const orderIds: Record<string, string> = {};
 
 beforeAll(async () => {
@@ -131,6 +152,15 @@ beforeAll(async () => {
   // states the short flow cannot reach
   orderIds.printHold = await fakeException(codes.printHold, po, 'FILM_IN_PRODUCTION', 'ON_HOLD');
   orderIds.proofReview = await fakeException(codes.proofReview, po, 'PROOF_READY', 'CHANGE_REVIEW');
+  // held from ARTWORK_RECEIVED, released, moved on to PROOF_READY, held again: the state left is the NEWEST entry's (PROOF_READY)
+  orderIds.reholdProof = await order(po, codes.reholdProof);
+  await move('staff', orderIds.reholdProof, 'ARTWORK_RECEIVED');
+  await move('staff', orderIds.reholdProof, 'ON_HOLD', { holdReason: '一回目FIX2-PROOF' });
+  expect((await post('admin', `/api/film-supply-orders/${orderIds.reholdProof}/hold-release`, { reason: '合成解除', resumeStatus: 'ARTWORK_RECEIVED' })).status).toBe(200);
+  await fakeMove(orderIds.reholdProof, 'ARTWORK_RECEIVED', 'PROOF_READY', 2);
+  await fakeMove(orderIds.reholdProof, 'PROOF_READY', 'ON_HOLD', 3);
+  orderIds.noTrailHold = await noTrail(codes.noTrailHold, po, 'ON_HOLD', '古い保留の理由');
+  orderIds.noTrailReview = await noTrail(codes.noTrailReview, po, 'CHANGE_REVIEW', null);
 }, 180_000);
 
 afterAll(async () => { await pool.end(); });
@@ -145,7 +175,7 @@ async function workspaceAs(role: Role) {
 describe('exception orders keep the state they left (every role reads it as the audit history allows)', () => {
   const EXPECTED: Record<string, string> = {
     [codes.hold]: 'ARTWORK_RECEIVED', [codes.review]: 'ARTWORK_RECEIVED', [codes.cancel]: 'ARTWORK_RECEIVED', [codes.rehold]: 'ARTWORK_RECEIVED',
-    [codes.printHold]: 'FILM_IN_PRODUCTION', [codes.proofReview]: 'PROOF_READY'
+    [codes.printHold]: 'FILM_IN_PRODUCTION', [codes.proofReview]: 'PROOF_READY', [codes.reholdProof]: 'PROOF_READY'
   };
   for (const role of ['admin', 'staff', 'viewer', 'auditor'] as const) {
     it(`${role}: lastNormalStatus and the stepper's 中断 mark of every exception order`, async () => {
@@ -202,5 +232,76 @@ describe('exception orders keep the state they left (every role reads it as the 
     expect(admin.get(codes.rehold)!.hold).toMatchObject({ reason: '二回目FIX2', actorName: '合成FIX2-admin' });
     const staff = await workspaceAs('staff');
     expect(staff.get(codes.hold)!.hold).toMatchObject({ reason: null, reasonHidden: true });
+  });
+});
+
+
+describe('the transition row of an exception order, as GET /records answers it (fix 3, X6)', () => {
+  const answer = async (who: Role) => {
+    const response = await app.request(`/api/projects/${projectId}/records`, { headers: { cookie: `${SESSION_COOKIE}=${tokens[who]!}` } });
+    expect(response.status).toBe(200);
+    return (await response.json() as { events: Array<{ action: string; entityType: string; entityId: string; occurredAt?: string | null; actor?: unknown; beforeState?: { status?: string } | null; afterState?: { status?: string } | null }> }).events;
+  };
+  const transitionOf = (events: Awaited<ReturnType<typeof answer>>, orderId: string) =>
+    events.find((event) => event.entityType === 'film_supply_order' && event.entityId === orderId && event.action === 'FILM_SUPPLY_ORDER_TRANSITIONED');
+
+  for (const who of ['admin', 'staff', 'viewer', 'auditor'] as const) {
+    it(`${who}: says the state the order is IN (after) and the state it left (before) for each exception state`, async () => {
+      const events = await answer(who);
+      const expected: Array<[string, string, string]> = [
+        [orderIds.hold!, 'ON_HOLD', 'ARTWORK_RECEIVED'], [orderIds.review!, 'CHANGE_REVIEW', 'ARTWORK_RECEIVED'],
+        [orderIds.cancel!, 'CANCELLATION_REVIEW', 'ARTWORK_RECEIVED'], [orderIds.printHold!, 'ON_HOLD', 'FILM_IN_PRODUCTION'],
+        [orderIds.proofReview!, 'CHANGE_REVIEW', 'PROOF_READY'], [orderIds.reholdProof!, 'ON_HOLD', 'PROOF_READY']
+      ];
+      for (const [orderId, now, left] of expected) {
+        const row = transitionOf(events, orderId);
+        expect(row?.afterState?.status, `${who} after ${orderId}`).toBe(now);
+        expect(row?.beforeState?.status, `${who} before ${orderId}`).toBe(left);
+      }
+      // a normal order has no transition row at all
+      expect(transitionOf(events, orderIds.plain!)).toBeUndefined();
+    });
+  }
+});
+
+describe('an exception order with no audit row of its entry (old data): no time, no person, no guess (fix 3, A3-L2)', () => {
+  it('the API leaves occurredAt and the actor out, and gives no origin; an order WITH rows keeps its time and person', async () => {
+    const response = await app.request(`/api/projects/${projectId}/records`, { headers: { cookie: `${SESSION_COOKIE}=${tokens.admin!}` } });
+    const events = (await response.json() as { events: Array<{ action: string; entityId: string; occurredAt: string | null; actor: { displayName: string } | null; beforeState?: unknown; afterState: { holdReason?: string | null } }> }).events;
+    const of = (orderId: string) => events.find((event) => event.entityId === orderId && event.action === 'FILM_SUPPLY_ORDER_TRANSITIONED')!;
+    for (const orderId of [orderIds.noTrailHold!, orderIds.noTrailReview!]) {
+      expect(of(orderId).occurredAt).toBeNull();
+      expect(of(orderId).actor).toBeNull();
+      expect(of(orderId).beforeState ?? null).toBeNull();
+    }
+    expect(of(orderIds.noTrailHold!).afterState.holdReason).toBe('古い保留の理由');
+    expect(typeof of(orderIds.hold!).occurredAt).toBe('string');
+    expect(of(orderIds.hold!).actor?.displayName).toBe('合成FIX2-staff');
+  });
+
+  it('the web keeps the reason but shows no time: hold.at is null and the summary has no 「…に保留」', async () => {
+    const admin = await workspaceAs('admin');
+    const old = admin.get(codes.noTrailHold)!;
+    expect(old.hold).toMatchObject({ reason: '古い保留の理由', actorName: null, at: null });
+    expect(old.lastNormalStatus).toBeNull();
+    expect(holdSummaryText(old.hold!)).toBe('保留の理由: 古い保留の理由');
+    const known = admin.get(codes.hold)!;
+    expect(known.hold?.at).toEqual(expect.any(String));
+    expect(holdSummaryText(known.hold!)).toMatch(/合成FIX2-staff が .* JST に保留）$/);
+  });
+
+  it('the order screen of such an order shows the reason and no hold time; the screen of an order with a row shows both', async () => {
+    const render = async (code: string) => {
+      signedIn.token = tokens.admin!; signedIn.role = 'admin'; signedIn.id = ids.admin; signedIn.projectId = projectId;
+      const { prelude } = await prerenderToNodeStream((await orderScreen(code)()) as Parameters<typeof prerenderToNodeStream>[0]);
+      const chunks: Buffer[] = [];
+      for await (const chunk of prelude) chunks.push(Buffer.from(chunk as Uint8Array));
+      return Buffer.concat(chunks).toString('utf8').replaceAll('<!-- -->', '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+    };
+    const old = await render(codes.noTrailHold);
+    expect(old).toContain('保留の理由: 古い保留の理由');
+    expect(old).not.toMatch(/JST に保留/);
+    const known = await render(codes.hold);
+    expect(known).toMatch(/保留の理由: 合成の保留理由FIX2（合成FIX2-staff が .* JST に保留）/);
   });
 });

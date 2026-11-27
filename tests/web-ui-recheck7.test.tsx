@@ -67,6 +67,14 @@ const cancelAudit = (entityId: string, flag: unknown): AuditRow => ({
   occurredAt: '2026-11-18T02:00:00.000Z', requestMetadata: null, actor: null
 });
 
+/** A cancellation flag as GET /records answers it: the flag alone (no before state, no status), as the route writes it. */
+const cancelRecord = (entityId: string, flag: unknown): AuditRow => ({
+  id: `r-${entityId}`, action: 'MAKER_PO_CANCELLED', entityType: 'maker_po_event', entityId,
+  beforeState: null,
+  afterState: { newMakerPoRequiresCancellationAcknowledgement: flag },
+  occurredAt: '2026-11-18T02:00:00.000Z', requestMetadata: null, actor: null
+});
+
 function form(entries: Record<string, string>): FormData {
   const data = new FormData();
   data.set('_kaneiRenderedProjectId', 'project'); // P0 R03: the form was drawn for the selected project
@@ -151,7 +159,7 @@ describe('Medium-3: cleanup of a cancelled or frozen order', () => {
         return { ok: true, status: 200, data: { purchaseOrder: { id: 'p-ack', status: 'CANCELLED' }, events: [send('e2', 'VERIFIED'), cancelEvent('c2'), ackEvent('k2')] }, error: null };
       }
       if (path === '/api/projects/project/records') {
-        return { ok: true, status: 200, data: { events: [cancelAudit('c1', false)], truncated: [] }, error: null };
+        return { ok: true, status: 200, data: { events: [cancelRecord('c1', false)], truncated: [] }, error: null };
       }
       throw new Error(`unexpected read ${path}`);
     });

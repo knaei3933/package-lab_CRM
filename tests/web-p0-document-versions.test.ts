@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 
+/** What the stand-in serves as GET /records: the real route returns a version row for an UPLOAD only (never a view or a download). */
+const serve = vi.hoisted(() => ({ defensive: false }));
+
 /**
  * P0 integration (found in the end-to-end run): a document version is made by
  * DOCUMENT_VERSION_UPLOADED only. DOCUMENT_VERSION_VIEWED (each Message-ID read
@@ -32,7 +35,12 @@ vi.mock('../apps/web/src/lib/api.js', () => ({
   loadSession: async () => ({ kind: 'anonymous' }),
   loadSessionUser: async () => null,
   callApi: async (path: string) => {
-    if (path.includes('/records')) return { ok: true, status: 200, data: { events: Object.values(events).flat(), truncated: [] }, error: null };
+    if (path.includes('/records')) {
+      const rows = Object.values(events).flat() as Array<{ action: string }>;
+      // Realistic by default (uploads only); `defensive` also sends the read rows the audit history used to carry.
+      const served = serve.defensive ? rows : rows.filter((entry) => entry.action !== 'DOCUMENT_VERSION_VIEWED' && entry.action !== 'DOCUMENT_VERSION_DOWNLOADED');
+      return { ok: true, status: 200, data: { events: served, truncated: [] }, error: null };
+    }
     const entity = /entityType=([a-z_]+)/.exec(path)?.[1];
     if (entity) return { ok: true, status: 200, data: { events: events[entity] ?? [] }, error: null };
     if (path.startsWith('/api/projects/')) return { ok: true, status: 200, data: { id: 'project-a', code: 'P', name: 'P', route: 'F1', status: 'active' }, error: null };
@@ -43,9 +51,21 @@ vi.mock('../apps/web/src/lib/api.js', () => ({
 const { loadWorkspace } = await import('../apps/web/src/lib/project-data.js');
 
 describe('document versions come from uploads only', () => {
-  it('one upload + views + a download is one version', async () => {
+  it('one upload is one version (the records read carries uploads only)', async () => {
+    serve.defensive = false;
     const workspace = await loadWorkspace('project-a');
     const document = workspace.documents.find((entry) => entry.id === DOC);
     expect(document?.versions.map((version) => version.id)).toEqual([VERSION]);
+  });
+
+  it('one upload + views + a download is one version, even if an API sent the read rows too', async () => {
+    serve.defensive = true;
+    try {
+      const workspace = await loadWorkspace('project-a');
+      const document = workspace.documents.find((entry) => entry.id === DOC);
+      expect(document?.versions.map((version) => version.id)).toEqual([VERSION]);
+    } finally {
+      serve.defensive = false;
+    }
   });
 });

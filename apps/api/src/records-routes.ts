@@ -67,13 +67,14 @@ function record(
   type: string,
   action: string,
   entityId: string,
-  occurredAt: Date,
+  // null = the time is not recorded anywhere (never a stand-in such as the row's updated_at)
+  occurredAt: Date | null,
   afterState: Record<string, unknown>,
   actor: Actor = null
 ): Pending {
   return {
     type,
-    row: { id: entityId, action, entityType: type, entityId, beforeState: null, afterState, occurredAt, requestMetadata: null, actor }
+    row: { id: entityId, action, entityType: type, entityId, beforeState: null, afterState, occurredAt: occurredAt as Date, requestMetadata: null, actor }
   };
 }
 
@@ -285,7 +286,9 @@ export function registerRecordsRoutes(app: Hono<any>, deps: RecordsRouteDeps): v
         const entered = enteredFrom.get(order.id);
         const heldRow = String(order.status) === 'ON_HOLD' ? heldBy.get(order.id) : undefined;
         const row = heldRow ?? entered;
-        const transition = record('film_supply_order', 'FILM_SUPPLY_ORDER_TRANSITIONED', order.id, row?.occurredAt ?? order.updatedAt,
+        // With no audit row for the entry (old data written before the trail), the time and the person are NOT
+        // recorded: the answer says so (occurredAt null, no actor) instead of lending the order's updated_at.
+        const transition = record('film_supply_order', 'FILM_SUPPLY_ORDER_TRANSITIONED', order.id, row?.occurredAt ?? null,
           String(order.status) === 'ON_HOLD' ? { status: 'ON_HOLD', holdReason: order.holdReason } : { status: String(order.status) },
           row ? rowActor(row.actorId, row.actorName, row.actorRole) : null);
         if (entered?.beforeStatus) transition.row.beforeState = { status: entered.beforeStatus };

@@ -58,7 +58,9 @@ function holdReasonText(hold: FilmOrderHoldView): string {
  */
 export function holdSummaryText(hold: FilmOrderHoldView): string {
   const who = hold.actorName ? `${hold.actorName} が ` : '';
-  return `保留の理由: ${holdReasonText(hold)}（${who}${formatTimestamp(hold.at)} に保留）`;
+  // No time (old data without a trail row): say only what is known, never a stand-in time.
+  const when = hold.at ? `${who}${formatTimestamp(hold.at)} に保留` : hold.actorName ? `${hold.actorName} が保留` : '';
+  return `保留の理由: ${holdReasonText(hold)}${when ? `（${when}）` : ''}`;
 }
 
 /** UI batch E (F-11): the rows the 保留解除 dialog lists before the typed reason. */
@@ -67,6 +69,6 @@ export function holdReleaseFacts(order: Pick<FilmSupplyOrderView, 'code' | 'hold
   return [
     { label: '発注コード', value: order.code },
     { label: '保留の理由', value: hold ? holdReasonText(hold) : '（確認できません）' },
-    { label: '保留した人・日時', value: hold ? `${hold.actorName ?? '（不明）'}／${formatTimestamp(hold.at)}` : '（確認できません）' }
+    { label: '保留した人・日時', value: hold ? `${hold.actorName ?? '（不明）'}／${hold.at ? formatTimestamp(hold.at) : '（日時は記録から分かりません）'}` : '（確認できません）' }
   ];
 }

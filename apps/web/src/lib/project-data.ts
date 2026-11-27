@@ -257,7 +257,8 @@ export interface FilmOrderHoldView {
   reason: string | null;
   reasonHidden: boolean;
   actorName: string | null;
-  at: string;
+  /** null when the trail holds no row of the hold (old data): the time is then not shown, never guessed. */
+  at: string | null;
 }
 
 export interface FillingOrderView {
@@ -891,7 +892,7 @@ export async function loadWorkspace(
               reason: text(state(event.afterState), 'holdReason'),
               reasonHidden: isFieldHiddenByRole(event, 'holdReason'),
               actorName: event.actor?.displayName ?? null,
-              at: event.occurredAt
+              at: typeof event.occurredAt === 'string' ? event.occurredAt : null
             }
             : null;
         if (!current.statusHidden) {
