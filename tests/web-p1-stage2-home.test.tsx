@@ -124,17 +124,17 @@ describe('HomeScreen: representative (承認箱)', () => {
     expect(html).not.toContain('作業はありません');
   });
 
-  it('falls back to the audit replay (and says so) when the server queue route is missing', async () => {
+  it('falls back to the order table (and says so) when the server queue route is missing', async () => {
     callApi.mockImplementation(async (path: string) => path === '/api/representative-queue'
       ? fail(404, null)
-      : ok({ events: [{ entityId: 'o1', action: 'FILM_SUPPLY_ORDER_CREATED', afterState: { code: 'FSO-1', status: 'DUAL_APPROVED' } }] }));
+      : ok({ orders: [{ id: 'o1', code: 'FSO-1', status: 'DUAL_APPROVED' }] }));
     const html = await home();
     expect(html).toContain('href="/p/PRS-A/o/FSO-1?step=7"');
     expect(html).toContain('この一覧は発注の状態から作っています');
   });
 
   it('names projects whose orders could not be read in the fallback', async () => {
-    callApi.mockImplementation(async (path: string) => path === '/api/representative-queue' ? fail(403, 'CEO_ONLY') : path.includes('p-b') ? fail(500, null) : ok({ events: [] }));
+    callApi.mockImplementation(async (path: string) => path === '/api/representative-queue' ? fail(403, 'CEO_ONLY') : path.includes('p-b') ? fail(500, null) : ok({ orders: [] }));
     expect(await home()).toContain('読み込めなかった案件: 案件B');
   });
 });

@@ -10,7 +10,7 @@ import type { ProjectSummary } from './project-data';
  * read right after login, so a 代表者の対応待ち no longer depends on opening
  * the right project first. The server's own queue is the source; the fallback
  * (an API without that route) reads each project's order table once — never the
- * audit log, whose newest-N window drops old orders (p7/queue) — up to
+ * audit log, whose 500-row window drops every order and change past it (p7/queue) — up to
  * REPRESENTATIVE_QUEUE_PROJECT_LIMIT projects; the API decides what the admin
  * may read, and every record is still made on the project's screens.
  */
