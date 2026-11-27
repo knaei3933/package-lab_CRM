@@ -383,6 +383,10 @@ describe('payment confirmation does not disturb existing order bookkeeping', () 
       const order = await makeOrder('MAKER_PO_READY');
       const updatedAt = new Date(base + index * 60 * 60 * 1000);
       await pool.query('update film_supply_orders set updated_at = $1 where id = $2', [updatedAt, order.id]);
+      // "Waiting since" of 発注書の作成 is the time the order entered MAKER_PO_READY (its audit row), no longer the row's
+      // updated_at: the entry row is written at the same instants, so the queue order and the times below are unchanged.
+      await pool.query(`insert into audit_events (id, project_id, actor_user_id, action, entity_type, entity_id, before_state, after_state, occurred_at)
+        select gen_random_uuid(), project_id, created_by_user_id, 'FILM_SUPPLY_ORDER_TRANSITIONED', 'film_supply_order', id::text, '{}'::jsonb, '{"status":"MAKER_PO_READY"}'::jsonb, $1 from film_supply_orders where id = $2`, [updatedAt, order.id]);
       orders.push({ ...order, updatedAt });
     }
     const queueKeys = async () => {
