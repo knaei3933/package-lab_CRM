@@ -138,13 +138,14 @@ stop_wait_seconds() {
 # `<(pgrep ...)` subshell, which is itself a child of $1) can show up in it, and no pid that is already gone is listed.
 # The start time is kept so that, just before a signal, a pid that has since been reused by another process is skipped.
 proc_fields() {
-  # $1 = pid; sets proc_ppid and proc_start from /proc/<pid>/stat (the fields after the "(comm)" part); returns 1 if gone
+  # $1 = pid; sets proc_state, proc_ppid and proc_start from /proc/<pid>/stat (the fields after the "(comm)" part); returns 1 if gone
   # or if the line does not have the expected numeric fields (a half-gone process is skipped, never allowed to stop the script).
   local line rest
   local -a fields
   { IFS= read -r line < "/proc/$1/stat"; } 2>/dev/null || return 1
   rest=${line##*) }
   fields=($rest)
+  proc_state=${fields[0]-}
   proc_ppid=${fields[1]-}
   proc_start=${fields[19]-}
   [[ "$proc_ppid" =~ ^[0-9]+$ && "$proc_start" =~ ^[0-9]+$ ]]
@@ -152,7 +153,7 @@ proc_fields() {
 
 collect_descendants() {
   local -A children=()
-  local entry pid proc_ppid proc_start child queue head=0
+  local entry pid proc_state proc_ppid proc_start child queue head=0
   for entry in /proc/[0-9]*/stat; do
     pid=${entry#/proc/}; pid=${pid%/stat}
     proc_fields "$pid" || continue
@@ -168,15 +169,17 @@ collect_descendants() {
   done
 }
 
+# Still running = the SAME process that was listed ("pid:starttime"; a pid that has since been reused by another process
+# does not count) and not a zombie (it has ended, only its parent has not collected it yet).
 pid_is_running() {
-  local state
-  state=$(ps -o stat= -p "$1" 2>/dev/null) || return 1
-  [[ -n "$state" && "$state" != Z* ]]
+  local entry=$1 proc_state proc_ppid proc_start
+  proc_fields "${entry%%:*}" || return 1
+  [[ "$proc_start" == "${entry#*:}" && "$proc_state" != Z ]]
 }
 
 # The same process that was listed (same pid AND start time), not a newer one that took the pid.
 signal_listed_process() {
-  local entry=$1 proc_ppid proc_start
+  local entry=$1 proc_state proc_ppid proc_start
   proc_fields "${entry%%:*}" || return 0
   [[ "$proc_start" == "${entry#*:}" ]] || return 0
   kill -TERM "${entry%%:*}" 2>/dev/null || true
@@ -188,7 +191,12 @@ stop_children() {
   limit=$(( seconds * 10 ))
   stop_pids=()
   collect_descendants "$$"
-  (( ${#stop_pids[@]} > 0 )) || return 0
+  if (( ${#stop_pids[@]} == 0 )); then
+    # Nothing was found. If /proc could not be read (hidepid, a restricted mount) there may still be children: the shell
+    # knows its own background jobs (the pipelines and the coproc), so they get TERM. With no job either, there is nothing to stop.
+    for pid in $(jobs -p); do kill -TERM "$pid" 2>/dev/null || true; done
+    return 0
+  fi
   # The whole tree, listed before the first signal (a child that dies must not hide its own children).
   for entry in "${stop_pids[@]}"; do signal_listed_process "$entry"; done
   # A process of the tree holds the run lock (a copy of fd 9) until it has really ended. Exiting before that frees the
@@ -196,8 +204,7 @@ stop_children() {
   for (( tenth = 0; tenth <= limit; tenth += 1 )); do
     running=
     for entry in "${stop_pids[@]}"; do
-      pid=${entry%%:*}
-      if pid_is_running "$pid"; then running+="$pid "; fi
+      if pid_is_running "$entry"; then running+="${entry%%:*} "; fi
     done
     [[ -n "$running" ]] || return 0
     (( tenth < limit )) && sleep 0.1

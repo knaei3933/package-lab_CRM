@@ -5,7 +5,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { cpus, loadavg, tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import pg from 'pg';
 
 const execFileAsync = promisify(execFile);
@@ -144,6 +144,25 @@ async function migrateDatabase(url: string) {
     timeout: 60_000
   });
 }
+/**
+ * Stops what this file's tests started and left running: a stand-in pg_dump (node) and the gpg at the other end of its pipe,
+ * whose parent (the backup script) is gone. A process counts only if its command line names this run's own work folder
+ * (the unique mkdtemp `root`), so nothing of another test or worker can be touched. Returns the pids it stopped.
+ */
+async function reapOwnProcesses(): Promise<number[]> {
+  if (!root) return [];
+  const stopped: number[] = [];
+  for (const entry of await readdir('/proc')) {
+    if (!/^\d+$/.test(entry) || Number(entry) === process.pid) continue;
+    let commandLine = '';
+    try { commandLine = readFileSync(`/proc/${entry}/cmdline`, 'utf8'); } catch { continue; }
+    const program = path.basename(commandLine.split('\0')[0] ?? '');
+    if (!commandLine.includes(root) || !['node', 'gpg', 'sleep', 'sh'].includes(program)) continue;
+    try { process.kill(Number(entry), 'SIGKILL'); stopped.push(Number(entry)); } catch { /* gone */ }
+  }
+  return stopped;
+}
+
 /** True when nobody holds the backup run lock (the state folder's backup.lock) right now. */
 async function lockIsFree(): Promise<boolean> {
   return execFileAsync('flock', ['-n', path.join(state, 'backup.lock'), 'true'], { timeout: 10_000 }).then(() => true, () => false);
@@ -242,12 +261,16 @@ function backupEnv(extra: Record<string, string>) {
 /**
  * How much slower than an idle machine this one is right now, from its own load average (measured, p7/queue 5th fix: the
  * retention test takes 5.6 s idle, 18.8 s at load ~25 and 36.8 s at load ~100 on 20 cores; the slow part is the restore proof,
- * which keeps making progress — it is slow, not stuck). 1 when idle; at most 6.
+ * which keeps making progress — it is slow, not stuck). From the load per core: 1 while it is below one half (an idle or lightly
+ * used machine), 2 from one half, 3 from one, ... at most 6 (load 2.5 per core and up).
  */
 function slownessFactor(): number {
   const load = Math.max(loadavg()[0]!, loadavg()[1]!) / Math.max(1, cpus().length);
-  return Math.min(6, Math.max(1, Math.ceil(1 + 2 * load)));
+  return Math.min(6, Math.max(1, Math.ceil(2 * load)));
 }
+
+/** Every line runBackup writes with its timing (kept so a test can look at what the watchdog did and did not do). */
+const timingMarks: string[] = [];
 
 /** The longest a test that runs the whole backup script may take: far above the watchdog in runBackup, which is the real limit. */
 const BACKUP_TEST_CEILING_MS = 480_000;
@@ -263,7 +286,12 @@ async function runBackup(extra: Record<string, string> = {}, options: { limitMs?
   // no end of it within that time is stopped, and the stage lines above say where it was.
   const limitMs = options.limitMs ?? 60_000 * slownessFactor();
   const began = Date.now();
-  const mark = (text: string) => process.stderr.write(`[ops-backup-timing] +${Date.now() - began}ms ${text}\n`);
+  const mark = (text: string) => {
+    const line = `[ops-backup-timing] +${Date.now() - began}ms ${text}`;
+    timingMarks.push(line);
+    process.stderr.write(`${line}\n`);
+  };
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
   mark(`start: load ${loadavg().map(value => value.toFixed(1)).join('/')}, ${cpus().length} cores, watchdog ${limitMs}ms`);
   const child = spawn(path.join(repo, 'scripts/backup-kanei.sh'), [], {
     cwd: repo,
@@ -306,10 +334,10 @@ async function runBackup(extra: Record<string, string> = {}, options: { limitMs?
   const timer = setTimeout(() => {
     mark(`limit of ${limitMs}ms reached: SIGTERM`);
     child.kill('SIGTERM');
-    setTimeout(() => {
+    killTimer = setTimeout(() => {
       mark('still running 15 s after SIGTERM: SIGKILL (the whole process group)');
       try { process.kill(-child.pid!, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
-    }, 15_000).unref();
+    }, 15_000);
   }, limitMs);
   try {
     const { code, signal } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => child.once('close', (exitCode, exitSignal) => resolve({ code: exitCode, signal: exitSignal })));
@@ -322,6 +350,8 @@ async function runBackup(extra: Record<string, string> = {}, options: { limitMs?
     throw error;
   } finally {
     clearTimeout(timer);
+    // The last resort belongs to this run: once the script has ended it must not fire (its group id could be another group's by then).
+    if (killTimer) clearTimeout(killTimer);
   }
 }
 async function lastAttempt() {
@@ -388,6 +418,9 @@ afterAll(async () => {
 }, 60_000);
 
 describe('backup and restore runtime operations', () => {
+  // A test that stops the script early can leave its stand-in pg_dump and gpg behind (a TERM that did not reach them): never for the next test.
+  afterEach(async () => { await reapOwnProcesses(); });
+
   it('creates, copies, restore-verifies, schema-checks, and records a success', async () => {
     await runBackup();
     const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
@@ -771,6 +804,10 @@ describe('backup and restore runtime operations', () => {
     expect(Date.now() - began).toBeLessThan(30_000);
     expect(await waitLockFree(40_000)).toBe(true);
     expect((await lastAttempt()).reason).toBe('terminated by SIGTERM');
+    // The script ended on the SIGTERM: the 15 s SIGKILL of the watchdog must not fire afterwards (its group number could be another group's by then).
+    const marksAfterFinish = timingMarks.length;
+    await new Promise(resolve => setTimeout(resolve, 16_500));
+    expect(timingMarks.slice(marksAfterFinish).filter(line => line.includes('SIGKILL'))).toEqual([]);
   }, BACKUP_TEST_CEILING_MS);
 
   it('removes exact owned stale work folders at startup', async () => {
