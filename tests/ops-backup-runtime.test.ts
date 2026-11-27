@@ -291,7 +291,7 @@ const BACKUP_TEST_CEILING_MS = 480_000;
  * (`[ops-backup-timing]`), so a run that is slow or never ends still shows WHICH stage it was in (a timed-out test keeps
  * no stdout of its own). The script is stopped (SIGTERM, then SIGKILL) after `limitMs`.
  */
-async function runBackup(extra: Record<string, string> = {}, options: { limitMs?: number } = {}) {
+async function runBackup(extra: Record<string, string> = {}, options: { limitMs?: number; script?: string } = {}) {
   // The watchdog: 60 s on an idle machine, longer in proportion to how slow the machine is right now. A script that makes
   // no end of it within that time is stopped, and the stage lines above say where it was.
   const limitMs = options.limitMs ?? 60_000 * slownessFactor();
@@ -303,7 +303,7 @@ async function runBackup(extra: Record<string, string> = {}, options: { limitMs?
   };
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   mark(`start: load ${loadavg().map(value => value.toFixed(1)).join('/')}, ${cpus().length} cores, watchdog ${limitMs}ms`);
-  const child = spawn(path.join(repo, 'scripts/backup-kanei.sh'), [], {
+  const child = spawn(options.script ?? path.join(repo, 'scripts/backup-kanei.sh'), [], {
     cwd: repo,
     env: {
       ...process.env,
@@ -870,6 +870,23 @@ describe('backup and restore runtime operations', () => {
     let left = await listOwnProcesses();
     for (let tenth = 0; left.length > 0 && tenth < 30; tenth += 1) { await new Promise(resolve => setTimeout(resolve, 100)); left = await listOwnProcesses(); }
     expect(left).toEqual([]);
+  }, BACKUP_TEST_CEILING_MS);
+
+  it('the watchdog\'s last resort (SIGKILL after a TERM that does not work) leaves none of this run\'s processes, and returns long before the test ceiling', async () => {
+    // a copy of the script that ignores TERM (the watchdog's first signal does nothing), so the 15 s SIGKILL path is taken
+    const original = readFileSync(path.join(repo, 'scripts/backup-kanei.sh'), 'utf8');
+    const deaf = original.replace("trap 'on_signal 143 SIGTERM' TERM", "trap '' TERM");
+    expect(deaf).not.toBe(original);
+    const copy = path.join(root, 'backup-ignoring-term.sh');
+    await writeFile(copy, deaf, { mode: 0o700 });
+    const stub = path.join(root, 'last-resort-dump.js');
+    await writeSlowStopDump(stub, path.join(root, 'last-resort-started'));
+    expect(await waitLockFree(40_000)).toBe(true);
+    const began = Date.now();
+    await expect(runBackup({ PG_DUMP_CMD: stub, BACKUP_RESTORE_SCRIPT: path.join(repo, 'scripts/restore-verification.sh') }, { limitMs: 3_000, script: copy })).rejects.toMatchObject({ signal: 'SIGKILL' });
+    expect(Date.now() - began).toBeLessThan(40_000); // far below the 480 s ceiling: it fails early when it fails
+    await new Promise(resolve => setTimeout(resolve, 600)); // the reaper at the end of the watchdog is asynchronous
+    expect(await listOwnProcesses()).toEqual([]); // no afterEach here: the watchdog itself left nothing behind
   }, BACKUP_TEST_CEILING_MS);
 
   it('removes exact owned stale work folders at startup', async () => {

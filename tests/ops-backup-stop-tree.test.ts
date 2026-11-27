@@ -180,7 +180,9 @@ describe('backup stop: waiting for the leftovers', () => {
       expect(stdout).toContain('own sleeps left: 0');
       expect(stdout).toContain('shell: alive');
       expect(stdout).toContain('bystander: alive');
-      expect(plainTwenty.exitCode).toBeNull(); // a plain `sleep 20` of someone else was not counted as the harness's and not stopped
+      // a plain `sleep 20` of someone else was neither counted as the harness's nor stopped: still running (no exit code) and not ended by any signal
+      expect(plainTwenty.exitCode).toBeNull();
+      expect(plainTwenty.signalCode).toBeNull();
     } finally {
       bystander.kill();
       plainTwenty.kill();

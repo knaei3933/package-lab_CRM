@@ -29,7 +29,10 @@ describe('backup/restore operational contract', () => {
     expect(backup).toMatch(/\nset -m\ncoproc SNAPSHOT \{[\s\S]*?\nset \+m\nsnapshot_pid=\$SNAPSHOT_PID/);
     expect(backup).toMatch(/\nset -m\nenv PGHOST=[\s\S]*?--output "\$db_gpg" --encrypt 9>&- 8>&- &\ndump_pipeline_pid=\$!\nset \+m\n/);
     expect(backup).toMatch(/\nset -m\ntar --create[\s\S]*?--output "\$docs_gpg" --encrypt 9>&- 8>&- &\ndocs_pipeline_pid=\$!\nset \+m\n/);
-    expect(backup).toContain("trap 'on_signal 129 SIGHUP' HUP");
+    // whole lines, so a commented-out trap does not pass
+    for (const line of ["trap cleanup EXIT", "trap 'on_signal 143 SIGTERM' TERM", "trap 'on_signal 130 SIGINT' INT", "trap 'on_signal 129 SIGHUP' HUP"]) {
+      expect(backup, line).toMatch(new RegExp(`^${line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'));
+    }
   });
 
   it('restores via stdin and libpq environment without a credential URL argument', () => {
