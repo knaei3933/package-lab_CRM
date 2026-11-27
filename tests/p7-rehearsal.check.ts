@@ -67,7 +67,8 @@ function childEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
     if (value === undefined || key.startsWith('PG') || key === 'DATABASE_URL' || key.startsWith('REHEARSAL_')) continue;
     env[key] = value;
   }
-  return { ...env, TMPDIR: tmpRoot as string, ...extra };
+  const merged: Record<string, string | undefined> = { ...env, TMPDIR: tmpRoot as string, ...extra };
+  return merged as NodeJS.ProcessEnv;
 }
 
 async function run(file: string, args: string[], env: NodeJS.ProcessEnv, timeout = 120_000) {
@@ -261,9 +262,9 @@ describe('go-live rehearsal on scratch databases (one pass, each stage gated by 
 
   it('4. one film order from creation to FILM_RECEIPT_ASSUMED_NO_ISSUE; acceptance and closure refuse before their prerequisites', async () => {
     await stage('order', 'project', async () => {
-      const ok = (label: string, answer: { status: number; text: string }, expected: number | number[]) => {
+      const ok = (label: string, answer: { status: number; text: string; body: any }, expected: number | number[]) => {
         expect(Array.isArray(expected) ? expected : [expected], `${label}: ${answer.text.slice(0, 300)}`).toContain(answer.status);
-        return (answer as { body: any }).body;
+        return answer.body;
       };
       const staff = ok('create staff', await call('admin', 'POST', '/api/users', { username: 'rh-staff', displayName: '合成リハ担当', role: 'staff' }, false), 201);
       ok('assign staff', await call('admin', 'POST', `/api/projects/${facts.projectId}/assignments`, { userId: staff.user?.id ?? staff.id }), 201);
