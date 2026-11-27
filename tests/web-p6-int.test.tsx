@@ -350,7 +350,8 @@ describe('H10: the viewer\'s overview names the order beside its stage', () => {
         return ok({ events: JSON.parse(JSON.stringify(view)) });
       }
       if (target.includes('/status-labels')) return ok({ filmSupplyOrderStates: [] });
-      if (target.includes('/film-supply-orders')) return ok({ orders: [] });
+      // p7/queue: the order table owns the order (viewer answer: no seven-PO id); the audit rows only add the role-shaped detail.
+      if (target.includes('/film-supply-orders')) return ok({ orders: [{ id: 'f-1', code: 'FSO-H10-1', status: 'ARTWORK_RECEIVED', paymentTerms: 'prepaid', lineCount: 1 }] });
       if (target === `/api/projects/${PROJECT_ID}`) return ok({ id: PROJECT_ID, code: 'PRJ-H10', name: '合成', route: 'F1', status: 'ACTIVE' });
       return ok({});
     });
