@@ -526,9 +526,12 @@ describe('p7 csv: a snapshot connection that the database closes ends that expor
   /** Opens an export, never reads it, and lets the server close its connection by `cut`. */
   async function lostSnapshot(target: ReturnType<typeof createApp>, path: string, cut: () => Promise<void>) {
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const as = (key: string, p: string) => target.request(p, { method: 'GET', headers: { cookie: `${SESSION_COOKIE}=${tokens[key]}` } });
+    // `target` (maybe built with a short idle timeout) serves only the stalled export; every other request goes
+    // to a default app, so the short timeout can never cut a healthy export that a loaded machine delays a little.
+    const normal = createApp({ db });
+    const as = (key: string, p: string) => normal.request(p, { method: 'GET', headers: { cookie: `${SESSION_COOKIE}=${tokens[key]}` } });
     try {
-      const response = await as('admin', path);
+      const response = await target.request(path, { method: 'GET', headers: { cookie: `${SESSION_COOKIE}=${tokens.admin}` } });
       expect(response.status).toBe(200);
       expect(await exportBackends()).toBe(1);
       await cut();
@@ -568,7 +571,7 @@ describe('p7 csv: a snapshot connection that the database closes ends that expor
   };
 
   it('idle in transaction: the server closes a reader that stopped (timeout injected short; the default stays 300 s)', async () => {
-    const fast = createApp({ db, exportSnapshotIdleTimeoutMs: 400 });
+    const fast = createApp({ db, exportSnapshotIdleTimeoutMs: 1000 });
     await lostSnapshot(fast, ordersPath(ids.raceOrders), async () => undefined);
   });
 
@@ -583,7 +586,7 @@ describe('p7 csv: a snapshot connection that the database closes ends that expor
   });
 
   it('the audit-record route: idle in transaction (timeout injected short)', async () => {
-    const fast = createApp({ db, exportSnapshotIdleTimeoutMs: 400 });
+    const fast = createApp({ db, exportSnapshotIdleTimeoutMs: 1000 });
     await lostSnapshot(fast, auditPath(ids.raceAudit), async () => undefined);
   });
 
