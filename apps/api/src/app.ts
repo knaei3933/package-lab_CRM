@@ -9043,6 +9043,8 @@ export function createApp({
       return amounts ? { ...amounts, display: formatAmountDisplay(amounts.currency, amounts.totalAmount) } : null;
     };
     const items: Array<Record<string, unknown> & { waitingSince: Date | string | null; key: string; kind: string }> = [];
+    // A raw SQL time comes back from the driver as text ("2026-11-10 03:00:00+00"); the answer carries every time as a Date (ISO).
+    const asTime = (value: Date | string | null | undefined): Date | null => (value ? new Date(value) : null);
 
     // 1. 承認証跡の確認: the latest approval of a current revision, recorded as
     // pending manual verification, with no verification yet. One bounded query
@@ -9301,7 +9303,7 @@ export function createApp({
         order: orderOf(row),
         makerPurchaseOrder: paperOf(row),
         subjectId: row.poId,
-        waitingSince: row.provisionalAt ?? row.sentAt ?? null,
+        waitingSince: asTime(row.provisionalAt ?? row.sentAt),
         requestedBy: null,
         detail: { provisionalAcceptanceRecorded: row.provisionalAt !== null, provisionalRecordedAt: row.provisionalAt },
         deepLink: link('acceptance', row, {
@@ -9320,7 +9322,7 @@ export function createApp({
         order: orderOf(row),
         makerPurchaseOrder: paperOf(row),
         subjectId: row.poId,
-        waitingSince: row.cancelledAt ?? null,
+        waitingSince: asTime(row.cancelledAt),
         requestedBy: null,
         detail: {},
         deepLink: link('cancellation_ack', row, {
@@ -9363,7 +9365,7 @@ export function createApp({
         order: orderOf(row),
         makerPurchaseOrder: null,
         subjectId: row.orderId,
-        waitingSince: row.readySince ?? null,
+        waitingSince: asTime(row.readySince),
         requestedBy: null,
         detail: { blockers: paymentGate.ok ? [] : [{ code: paymentGate.code, message: paymentGate.message }] },
         deepLink: link('maker_po', row, {
@@ -9576,7 +9578,7 @@ export function createApp({
           // `paymentTermsLock` then says why, and the PATCH would answer 422 PAYMENT_TERMS_LOCKED.
           paymentTermsEditable: termsChange.ok,
           paymentTermsLock: termsChange.ok ? null : { code: termsChange.code, reason: termsChange.reason, message: termsChange.message },
-          waitingSince: row.undeterminedSince ?? null,
+          waitingSince: asTime(row.undeterminedSince),
           deepLink: link('payment_terms', row, {
             subjectId: row.orderId,
             action: { method: 'PATCH', path: `/api/film-supply-orders/${row.orderId}/payment-terms` }

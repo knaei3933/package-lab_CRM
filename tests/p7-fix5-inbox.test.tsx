@@ -202,6 +202,13 @@ describe('inbox: since when each of the four kinds waits (the time of the record
     expect(since(body.blocked, codes.termsOld, 'payment_terms_undetermined')).toBeNull();
   });
 
+  it('answers every time as an ISO instant (not the driver\'s text)', async () => {
+    const { body } = await queue('admin');
+    const times = [...body.items, ...body.blocked].filter((item) => item.waitingSince !== null && ['cancellation_acknowledgement', 'maker_po_final_acceptance', 'maker_po_creation', 'payment_terms_undetermined'].includes(item.kind));
+    expect(times.length).toBeGreaterThan(8);
+    for (const item of times) expect(item.waitingSince, item.key).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  });
+
   it('never shows the rows\' updated_at (every row was edited on the 25th)', async () => {
     const { body } = await queue('admin');
     const text = JSON.stringify([...body.items, ...body.blocked].filter((item) => ['cancellation_acknowledgement', 'maker_po_final_acceptance', 'maker_po_creation', 'payment_terms_undetermined'].includes(item.kind)).map((item) => item.waitingSince));
