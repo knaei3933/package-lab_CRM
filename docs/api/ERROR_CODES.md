@@ -24,6 +24,7 @@ Web はこの `code` で辞書を引いてください。表にないコード�
 | `FORBIDDEN` | 403 | この操作を行う権限がありません |  |
 | `CEO_ONLY` | 403 | この操作は代表者だけが行えます | 2026-11-25 決定: `POST /api/projects` も代表だけ。staff はこの 403、viewer / auditor は既存どおり `READ_ONLY_ROLE`、未ログインは 401 `AUTH_REQUIRED` |
 | `CSRF_ORIGIN_REJECTED` | 403 | 許可されていない画面からの送信のため受け付けませんでした。画面を再読み込みしてください | 再読み込みを案内 |
+| `INVALID_CURSOR` | 400 | 続きの指定が正しくありません。検索をやりなおしてください | `GET /api/order-search` の cursor がこわれている・作りかえられている・別の絞りこみの物 |
 | `INVALID_PATH_PARAMETER` | 400 | 指定された対象のIDが正しくありません。画面を再読み込みしてください |  |
 | `ROUTE_NOT_FOUND` | 404 | 指定された操作は存在しません |  |
 | `BAD_REQUEST` | 400 | 送信内容を読み取れませんでした。入力内容を確認してください |  |
