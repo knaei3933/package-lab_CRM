@@ -352,7 +352,12 @@ async function runBackup(extra: Record<string, string> = {}, options: { limitMs?
     }, 15_000);
   }, limitMs);
   try {
-    const { code, signal } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => child.once('close', (exitCode, exitSignal) => resolve({ code: exitCode, signal: exitSignal })));
+    const { code, signal } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => child.once('exit', (exitCode, exitSignal) => resolve({ code: exitCode, signal: exitSignal })));
+    // The script is gone. Its output normally ends with it; a leftover of its that still holds the pipes (a stand-in pg_dump) must not keep this
+    // run waiting (the test would hang until its ceiling): give the streams 2 s to end, then close them.
+    await Promise.race([new Promise<void>(resolve => child.once('close', () => resolve())), new Promise<void>(resolve => setTimeout(resolve, 2_000))]);
+    child.stdout.destroy();
+    child.stderr.destroy();
     mark(`finished code=${code} signal=${signal ?? ''}`);
     if (code === 0) return { stdout, stderr };
     throw Object.assign(new Error(`backup exited with ${code ?? signal}`), { code, signal, killed: signal !== null, stdout, stderr });
