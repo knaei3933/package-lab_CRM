@@ -1,11 +1,11 @@
 import type { Hono } from 'hono';
-import { and, asc, eq, gt, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
 import { accounts, auditEvents, filmSupplyOrderLines, filmSupplyOrders, projects, sevenPurchaseOrders, users } from '@kanei/db/schema';
 import { canPerform, FILM_SUPPLY_ORDER_STATUS_LABELS, normalizePaymentTerms, PAYMENT_TERMS_LABELS_JA } from '@kanei/core';
 import { getSessionUser, toActor, type AppDatabase } from './auth.js';
 import type { AuditInput } from './p2-routes.js';
-import { csvStream, exportMaxRows, safeFilenamePart } from './csv.js';
+import { csvStream, exportMaxRows, exportMaxRowsWarning, safeFilenamePart } from './csv.js';
 
 /**
  * P7 csv: 発注台帳 and 監査記録 as CSV files (GAPS P05, export only).
@@ -17,6 +17,14 @@ import { csvStream, exportMaxRows, safeFilenamePart } from './csv.js';
  *     for every other role the columns are not there at all; viewer also has no セブン化学発注書 column.
  * - GET /api/projects/:projectId/exports/audit-events.csv[?action=A,B&entityType=&entityId=&from=&to=]
  *     the representative only (audit_export:read). Same rows as the representative's audit history.
+ *
+ * Both read in ONE read-only REPEATABLE READ transaction (a snapshot): the count, the customer and every
+ * 500-row batch see the same database state, so a row committed while the file streams can neither be
+ * added to the file nor push an existing row out at the limit, and the file always matches `rowCount`.
+ * The transaction (one pooled connection) is held until the stream ends, fails or is cancelled; at most
+ * MAX_CONCURRENT_EXPORTS run at once (a further one answers 429) and a stalled client is cut off by
+ * idle_in_transaction_session_timeout and an absolute lifetime — a failure is loud (the download breaks),
+ * never a silently shortened file.
  *
  * Both: the number of rows is counted first; above KANEI_EXPORT_MAX_ROWS (default 10000) the answer is
  * 422 EXPORT_TOO_LARGE with `limit` and `rowCount` — never a silently cut file. The body is streamed in
@@ -32,6 +40,42 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const ACTION_PATTERN = /^[A-Z][A-Z0-9_]{2,79}$/;
 const ENTITY_TEXT_PATTERN = /^[A-Za-z0-9_.:-]{1,80}$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+const MAX_CONCURRENT_EXPORTS = 3;
+const SNAPSHOT_IDLE_TIMEOUT_MS = 300_000;
+const SNAPSHOT_MAX_LIFETIME_MS = 900_000;
+let activeExports = 0;
+
+type Reader = Pick<AppDatabase, 'select'>;
+interface Snapshot { tx: Reader; release: () => void }
+
+/** One read-only REPEATABLE READ transaction, kept open until `release()` (or its lifetime) ends it. */
+async function openSnapshot(db: AppDatabase): Promise<Snapshot> {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const timer = setTimeout(release, SNAPSHOT_MAX_LIFETIME_MS);
+  const ready = new Promise<Reader>((resolve, reject) => {
+    db.transaction(async (tx) => {
+      await tx.execute(sql`select set_config('idle_in_transaction_session_timeout', ${String(SNAPSHOT_IDLE_TIMEOUT_MS)}, true)`);
+      resolve(tx as unknown as Reader);
+      await gate;
+    }, { isolationLevel: 'repeatable read', accessMode: 'read only' })
+      .catch(reject)
+      .finally(() => { clearTimeout(timer); activeExports -= 1; });
+  });
+  activeExports += 1;
+  return { tx: await ready, release };
+}
+
+function busy(): Response {
+  return Response.json({
+    error: '書き出しが混み合っています。しばらく待ってから、もう一度書き出してください',
+    code: 'TOO_MANY_REQUESTS'
+  }, { status: 429, headers: { 'retry-after': '5', 'cache-control': 'no-store' } });
+}
+
+/** A UUID is an id, not a person's data; any other filter value is recorded only as "given". */
+const UUID_VALUE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function validation(detail: string): Response {
   return Response.json({ error: detail, code: 'VALIDATION_FAILED' }, { status: 422 });
@@ -78,6 +122,8 @@ type AuditRow = {
 };
 
 export function registerExportRoutes(app: Hono<any>, { db, recordAuditEvent }: ExportRouteDeps): void {
+  const limitWarning = exportMaxRowsWarning();
+  if (limitWarning !== null) console.warn(`[api] ${limitWarning}`);
   app.get('/api/projects/:projectId/exports/film-supply-orders.csv', async (context) => {
     const user = await getSessionUser(context.req.raw, db);
     if (!user) return context.json({ error: '認証が必要です', code: 'AUTH_REQUIRED' }, 401);
@@ -100,85 +146,91 @@ export function registerExportRoutes(app: Hono<any>, { db, recordAuditEvent }: E
       return validation('状態の指定が正しくありません');
     }
 
-    // The upper bound pins the row set: an order created while the file streams is not in it.
-    const cutoff = new Date();
     const base: SQL = and(
       eq(filmSupplyOrders.projectId, projectId),
       isNull(filmSupplyOrders.deletedAt),
-      lte(filmSupplyOrders.createdAt, cutoff),
       status === undefined ? undefined : sql`${filmSupplyOrders.status}::text = ${status}`
     )!;
-    const limit = exportMaxRows();
-    const [counted] = await db.select({ total: sql<number>`count(*)::int` }).from(filmSupplyOrders).where(base);
-    const total = counted?.total ?? 0;
-    if (total > limit) return tooLarge(limit, total);
+    if (activeExports >= MAX_CONCURRENT_EXPORTS) return busy();
+    const snapshot = await openSnapshot(db);
+    let handedOver = false;
+    try {
+      const limit = exportMaxRows();
+      const [counted] = await snapshot.tx.select({ total: sql<number>`count(*)::int` }).from(filmSupplyOrders).where(base);
+      const total = counted?.total ?? 0;
+      if (total > limit) return tooLarge(limit, total);
 
-    const isAdmin = user.role === 'admin';
-    const showSevenPo = user.role !== 'viewer';
-    // Read only for the representative: no other role's request ever selects these columns.
-    const customer = isAdmin
-      ? (await db.select({ name: accounts.name, postalCode: accounts.postalCode, address: accounts.address, phone: accounts.phone })
-          .from(accounts).where(eq(accounts.id, project.customerId)).limit(1))[0] ?? null
-      : null;
-    const header = [
-      '案件コード', '発注コード', '状態コード', '状態',
-      ...(showSevenPo ? ['セブン化学発注書番号'] : []),
-      '支払条件', '希望納期', '納品予定日', '明細数', '作成日時', '更新日時',
-      ...(isAdmin ? ['顧客名', '顧客郵便番号', '顧客住所', '顧客電話'] : [])
-    ];
+      const isAdmin = user.role === 'admin';
+      const showSevenPo = user.role !== 'viewer';
+      // Read only for the representative: no other role's request ever selects these columns.
+      const customer = isAdmin
+        ? (await snapshot.tx.select({ name: accounts.name, postalCode: accounts.postalCode, address: accounts.address, phone: accounts.phone })
+            .from(accounts).where(eq(accounts.id, project.customerId)).limit(1))[0] ?? null
+        : null;
+      const header = [
+        '案件コード', '発注コード', '状態コード', '状態',
+        ...(showSevenPo ? ['セブン化学発注書番号'] : []),
+        '支払条件', '希望納期', '納品予定日', '明細数', '作成日時', '更新日時',
+        ...(isAdmin ? ['顧客名', '顧客郵便番号', '顧客住所', '顧客電話'] : [])
+      ];
 
-    const now = new Date();
-    await recordAuditEvent(db, {
-      projectId,
-      actorUserId: user.id,
-      action: 'CSV_EXPORTED',
-      entityType: 'csv_export',
-      entityId: 'film_supply_orders',
-      beforeState: null,
-      afterState: { table: 'film_supply_orders', rowCount: total, columnCount: header.length, filters: status === undefined ? {} : { status } },
-      occurredAt: now,
-      requestMetadata: { operation: 'csv_export:film_supply_orders' }
-    });
+      const now = new Date();
+      await recordAuditEvent(db, {
+        projectId,
+        actorUserId: user.id,
+        action: 'CSV_EXPORTED',
+        entityType: 'csv_export',
+        entityId: 'film_supply_orders',
+        beforeState: null,
+        afterState: { table: 'film_supply_orders', rowCount: total, columnCount: header.length, filters: status === undefined ? {} : { status } },
+        occurredAt: now,
+        requestMetadata: { operation: 'csv_export:film_supply_orders' }
+      });
 
-    const body = csvStream<OrderRow, { createdAt: string; id: string }>({
-      header,
-      maxRows: limit,
-      fetchBatch: async (after, size) => {
-        const rows: OrderRow[] = await db.select({
-          id: filmSupplyOrders.id,
-          code: filmSupplyOrders.code,
-          status: sql<string>`${filmSupplyOrders.status}::text`,
-          paymentTerms: filmSupplyOrders.paymentTerms,
-          requestedDeliveryDate: filmSupplyOrders.requestedDeliveryDate,
-          plannedDeliveryDate: filmSupplyOrders.plannedDeliveryDate,
-          createdAt: filmSupplyOrders.createdAt,
-          updatedAt: filmSupplyOrders.updatedAt,
-          keyCreatedAt: sql<string>`${filmSupplyOrders.createdAt}::text`,
-          poNumber: sevenPurchaseOrders.poNumber,
-          lineCount: sql<number>`(select count(*)::int from ${filmSupplyOrderLines} where ${filmSupplyOrderLines.filmSupplyOrderId} = ${filmSupplyOrders.id})`
-        }).from(filmSupplyOrders)
-          .leftJoin(sevenPurchaseOrders, eq(sevenPurchaseOrders.id, filmSupplyOrders.sevenPurchaseOrderId))
-          .where(and(base, after === null ? undefined : or(
-            sql`${filmSupplyOrders.createdAt} > ${after.createdAt}::timestamptz`,
-            and(sql`${filmSupplyOrders.createdAt} = ${after.createdAt}::timestamptz`, gt(filmSupplyOrders.id, after.id))
-          )))
-          .orderBy(asc(filmSupplyOrders.createdAt), asc(filmSupplyOrders.id))
-          .limit(size);
-        const lastRow = rows.at(-1);
-        return { rows, last: lastRow ? { createdAt: lastRow.keyCreatedAt, id: lastRow.id } : null };
-      },
-      toCells: (row) => {
-        const terms = normalizePaymentTerms(row.paymentTerms);
-        const label = (FILM_SUPPLY_ORDER_STATUS_LABELS as Record<string, string>)[row.status] ?? '';
-        return [
-          project.code, row.code, row.status, label,
-          ...(showSevenPo ? [row.poNumber] : []),
-          PAYMENT_TERMS_LABELS_JA[terms], row.requestedDeliveryDate, row.plannedDeliveryDate, row.lineCount, row.createdAt, row.updatedAt,
-          ...(isAdmin ? [customer?.name, customer?.postalCode, customer?.address, customer?.phone] : [])
-        ];
-      }
-    });
-    return csvResponse(body, `film-supply-orders_${safeFilenamePart(project.code)}_${stamp(now)}.csv`);
+      const body = csvStream<OrderRow, { createdAt: string; id: string }>({
+        header,
+        maxRows: limit,
+        onClose: snapshot.release,
+        fetchBatch: async (after, size) => {
+          const rows: OrderRow[] = await snapshot.tx.select({
+            id: filmSupplyOrders.id,
+            code: filmSupplyOrders.code,
+            status: sql<string>`${filmSupplyOrders.status}::text`,
+            paymentTerms: filmSupplyOrders.paymentTerms,
+            requestedDeliveryDate: filmSupplyOrders.requestedDeliveryDate,
+            plannedDeliveryDate: filmSupplyOrders.plannedDeliveryDate,
+            createdAt: filmSupplyOrders.createdAt,
+            updatedAt: filmSupplyOrders.updatedAt,
+            keyCreatedAt: sql<string>`${filmSupplyOrders.createdAt}::text`,
+            poNumber: sevenPurchaseOrders.poNumber,
+            lineCount: sql<number>`(select count(*)::int from ${filmSupplyOrderLines} where ${filmSupplyOrderLines.filmSupplyOrderId} = ${filmSupplyOrders.id})`
+          }).from(filmSupplyOrders)
+            .leftJoin(sevenPurchaseOrders, eq(sevenPurchaseOrders.id, filmSupplyOrders.sevenPurchaseOrderId))
+            .where(and(base, after === null ? undefined : or(
+              sql`${filmSupplyOrders.createdAt} > ${after.createdAt}::timestamptz`,
+              and(sql`${filmSupplyOrders.createdAt} = ${after.createdAt}::timestamptz`, gt(filmSupplyOrders.id, after.id))
+            )))
+            .orderBy(asc(filmSupplyOrders.createdAt), asc(filmSupplyOrders.id))
+            .limit(size);
+          const lastRow = rows.at(-1);
+          return { rows, last: lastRow ? { createdAt: lastRow.keyCreatedAt, id: lastRow.id } : null };
+        },
+        toCells: (row) => {
+          const terms = normalizePaymentTerms(row.paymentTerms);
+          const label = (FILM_SUPPLY_ORDER_STATUS_LABELS as Record<string, string>)[row.status] ?? '';
+          return [
+            project.code, row.code, row.status, label,
+            ...(showSevenPo ? [row.poNumber] : []),
+            PAYMENT_TERMS_LABELS_JA[terms], row.requestedDeliveryDate, row.plannedDeliveryDate, row.lineCount, row.createdAt, row.updatedAt,
+            ...(isAdmin ? [customer?.name, customer?.postalCode, customer?.address, customer?.phone] : [])
+          ];
+        }
+      });
+      handedOver = true;
+      return csvResponse(body, `film-supply-orders_${safeFilenamePart(project.code)}_${stamp(now)}.csv`);
+    } finally {
+      if (!handedOver) snapshot.release();
+    }
   });
 
   app.get('/api/projects/:projectId/exports/audit-events.csv', async (context) => {
@@ -211,8 +263,7 @@ export function registerExportRoutes(app: Hono<any>, { db, recordAuditEvent }: E
     }
     if (query.from !== undefined && query.to !== undefined && query.from > query.to) return validation('期間の始まりが終わりより後です');
 
-    // Calendar days are Japan days: [from 00:00, to + 1 day 00:00). The cutoff pins the row set to "now".
-    const cutoff = new Date();
+    // Calendar days are Japan days: [from 00:00, to + 1 day 00:00).
     const filters: SQL[] = [];
     if (actions.length > 0) filters.push(inArray(auditEvents.action, actions));
     if (query.entityType !== undefined) filters.push(eq(auditEvents.entityType, query.entityType));
@@ -230,68 +281,76 @@ export function registerExportRoutes(app: Hono<any>, { db, recordAuditEvent }: E
           inArray(auditEvents.entityId, partnerIds)
         )
       ),
-      lte(auditEvents.occurredAt, cutoff),
       ...filters
     )!;
-    const limit = exportMaxRows();
-    const [counted] = await db.select({ total: sql<number>`count(*)::int` }).from(auditEvents).where(base);
-    const total = counted?.total ?? 0;
-    if (total > limit) return tooLarge(limit, total);
+    if (activeExports >= MAX_CONCURRENT_EXPORTS) return busy();
+    const snapshot = await openSnapshot(db);
+    let handedOver = false;
+    try {
+      const limit = exportMaxRows();
+      const [counted] = await snapshot.tx.select({ total: sql<number>`count(*)::int` }).from(auditEvents).where(base);
+      const total = counted?.total ?? 0;
+      if (total > limit) return tooLarge(limit, total);
 
-    const header = ['発生日時', '操作者', '操作者の役割', '操作', '対象の種類', '対象ID', '変更前', '変更後', '要求の記録'];
-    const now = new Date();
-    await recordAuditEvent(db, {
-      projectId,
-      actorUserId: user.id,
-      action: 'CSV_EXPORTED',
-      entityType: 'csv_export',
-      entityId: 'audit_events',
-      beforeState: null,
-      afterState: {
-        table: 'audit_events',
-        rowCount: total,
-        columnCount: header.length,
-        filters: {
-          ...(actions.length > 0 ? { action: actions } : {}),
-          ...(query.entityType !== undefined ? { entityType: query.entityType } : {}),
-          ...(query.entityId !== undefined ? { entityId: query.entityId } : {}),
-          ...(query.from !== undefined ? { from: query.from } : {}),
-          ...(query.to !== undefined ? { to: query.to } : {})
-        }
-      },
-      occurredAt: now,
-      requestMetadata: { operation: 'csv_export:audit_events' }
-    });
+      const header = ['発生日時', '操作者', '操作者の役割', '操作', '対象の種類', '対象ID', '変更前', '変更後', '要求の記録'];
+      const now = new Date();
+      await recordAuditEvent(db, {
+        projectId,
+        actorUserId: user.id,
+        action: 'CSV_EXPORTED',
+        entityType: 'csv_export',
+        entityId: 'audit_events',
+        beforeState: null,
+        afterState: {
+          table: 'audit_events',
+          rowCount: total,
+          columnCount: header.length,
+          filters: {
+            ...(actions.length > 0 ? { action: actions } : {}),
+            ...(query.entityType !== undefined ? { entityType: query.entityType } : {}),
+            ...(query.entityId === undefined ? {} : UUID_VALUE.test(query.entityId) ? { entityId: query.entityId } : { entityIdGiven: true }),
+            ...(query.from !== undefined ? { from: query.from } : {}),
+            ...(query.to !== undefined ? { to: query.to } : {})
+          }
+        },
+        occurredAt: now,
+        requestMetadata: { operation: 'csv_export:audit_events' }
+      });
 
-    const body = csvStream<AuditRow, { occurredAt: string; id: string }>({
-      header,
-      maxRows: limit,
-      fetchBatch: async (after, size) => {
-        const rows: AuditRow[] = await db.select({
-          id: auditEvents.id,
-          action: auditEvents.action,
-          entityType: auditEvents.entityType,
-          entityId: auditEvents.entityId,
-          beforeState: auditEvents.beforeState,
-          afterState: auditEvents.afterState,
-          occurredAt: auditEvents.occurredAt,
-          requestMetadata: auditEvents.requestMetadata,
-          actorName: users.displayName,
-          actorRole: users.role,
-          keyOccurredAt: sql<string>`${auditEvents.occurredAt}::text`
-        }).from(auditEvents)
-          .leftJoin(users, eq(users.id, auditEvents.actorUserId))
-          .where(and(base, after === null ? undefined : or(
-            sql`${auditEvents.occurredAt} > ${after.occurredAt}::timestamptz`,
-            and(sql`${auditEvents.occurredAt} = ${after.occurredAt}::timestamptz`, gt(auditEvents.id, after.id))
-          )))
-          .orderBy(asc(auditEvents.occurredAt), asc(auditEvents.id))
-          .limit(size);
-        const lastRow = rows.at(-1);
-        return { rows, last: lastRow ? { occurredAt: lastRow.keyOccurredAt, id: lastRow.id } : null };
-      },
-      toCells: (row) => [row.occurredAt, row.actorName, row.actorRole, row.action, row.entityType, row.entityId, row.beforeState, row.afterState, row.requestMetadata]
-    });
-    return csvResponse(body, `audit-events_${safeFilenamePart(project.code)}_${stamp(now)}.csv`);
+      const body = csvStream<AuditRow, { occurredAt: string; id: string }>({
+        header,
+        maxRows: limit,
+        onClose: snapshot.release,
+        fetchBatch: async (after, size) => {
+          const rows: AuditRow[] = await snapshot.tx.select({
+            id: auditEvents.id,
+            action: auditEvents.action,
+            entityType: auditEvents.entityType,
+            entityId: auditEvents.entityId,
+            beforeState: auditEvents.beforeState,
+            afterState: auditEvents.afterState,
+            occurredAt: auditEvents.occurredAt,
+            requestMetadata: auditEvents.requestMetadata,
+            actorName: users.displayName,
+            actorRole: users.role,
+            keyOccurredAt: sql<string>`${auditEvents.occurredAt}::text`
+          }).from(auditEvents)
+            .leftJoin(users, eq(users.id, auditEvents.actorUserId))
+            .where(and(base, after === null ? undefined : or(
+              sql`${auditEvents.occurredAt} > ${after.occurredAt}::timestamptz`,
+              and(sql`${auditEvents.occurredAt} = ${after.occurredAt}::timestamptz`, gt(auditEvents.id, after.id))
+            )))
+            .orderBy(asc(auditEvents.occurredAt), asc(auditEvents.id))
+            .limit(size);
+          const lastRow = rows.at(-1);
+          return { rows, last: lastRow ? { occurredAt: lastRow.keyOccurredAt, id: lastRow.id } : null };
+        },
+        toCells: (row) => [row.occurredAt, row.actorName, row.actorRole, row.action, row.entityType, row.entityId, row.beforeState, row.afterState, row.requestMetadata]
+      });
+      handedOver = true;
+      return csvResponse(body, `audit-events_${safeFilenamePart(project.code)}_${stamp(now)}.csv`);
+    } finally {
+      if (!handedOver) snapshot.release();
+    }
   });
 }

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { sql } from 'drizzle-orm';
 import { createDatabase, uuidv7 } from '@kanei/db';
 import { createApp } from '../apps/api/src/app.js';
@@ -17,7 +17,8 @@ const BOM = '﻿';
 const ids = {
   admin: uuidv7(), staff: uuidv7(), viewer: uuidv7(), auditor: uuidv7(), outsider: uuidv7(),
   customer: uuidv7(), seven: uuidv7(), maker: uuidv7(),
-  project: uuidv7(), small: uuidv7(), empty: uuidv7(), sevenPo: uuidv7()
+  project: uuidv7(), small: uuidv7(), empty: uuidv7(), sevenPo: uuidv7(),
+  otherCustomer: uuidv7(), quiet: uuidv7(), raceAudit: uuidv7(), raceOrders: uuidv7(), l5: uuidv7(), slots: uuidv7()
 };
 const tokens: Record<string, string> = {};
 
@@ -96,6 +97,40 @@ beforeAll(async () => {
       (${uuidv7()}, null, ${ids.admin}, 'PARTNER_PROFILE_UPDATED', 'account', ${ids.customer}, null,
        ${JSON.stringify({ address: PII.address })}::jsonb, '2026-11-11T00:00:01Z', null)
   `);
+  // A3: another customer's company-wide account change must never reach this project's audit file.
+  await db.execute(sql`insert into accounts (id, name, role, external_code, postal_code, address, phone)
+    values (${ids.otherCustomer}, '合成別顧客CSV', 'end_customer', 'P7CSV-OTHER', '530-0001', '大阪府別顧客テスト9-9-9', '06-0000-0099')`);
+  await db.execute(sql`insert into audit_events (id, project_id, actor_user_id, action, entity_type, entity_id, before_state, after_state, occurred_at)
+    values (${uuidv7()}, null, ${ids.admin}, 'PARTNER_PROFILE_UPDATED', 'account', ${ids.otherCustomer}, null,
+            ${JSON.stringify({ address: '大阪府別顧客テスト9-9-9' })}::jsonb, '2026-11-11T00:00:02Z')`);
+  // A customer with no company-wide audit rows, so a project's audit count is exactly its own rows.
+  await db.execute(sql`insert into accounts (id, name, role, external_code) values (${ids.quiet}, '合成静かな顧客CSV', 'end_customer', 'P7CSV-QUIET')`);
+  // A1: a soft-deleted order of the exported project.
+  await db.execute(sql`insert into film_supply_orders (id, project_id, code, payment_terms, created_by_user_id, created_at, updated_at, deleted_at)
+    values (${uuidv7()}, ${ids.project}, 'FSO-CSV-DELETED', 'prepaid', ${ids.staff}, '2026-11-01T00:00:05Z', '2026-11-01T00:00:05Z', '2026-11-02T00:00:00Z')`);
+  // Projects for the snapshot, record-count and slot tests.
+  await db.execute(sql`
+    insert into projects (id, code, name, business_unit, route, lead_source, end_customer_account_id, seven_account_id, maker_account_id, created_by_user_id)
+    values
+      (${ids.raceAudit}, 'P7CSV.RACEA', '合成競合監査', 'F1', 'F1', 'KANEI', ${ids.quiet}, ${ids.seven}, ${ids.maker}, ${ids.admin}),
+      (${ids.raceOrders}, 'P7CSV.RACEO', '合成競合発注', 'F1', 'F1', 'KANEI', ${ids.customer}, ${ids.seven}, ${ids.maker}, ${ids.admin}),
+      (${ids.l5}, 'P7CSV.L5', '合成記録数', 'F1', 'F1', 'KANEI', ${ids.quiet}, ${ids.seven}, ${ids.maker}, ${ids.admin}),
+      (${ids.slots}, 'P7CSV.SLOTS', '合成枠', 'F1', 'F1', 'KANEI', ${ids.customer}, ${ids.seven}, ${ids.maker}, ${ids.admin})
+  `);
+  await db.execute(sql`
+    insert into audit_events (id, project_id, actor_user_id, action, entity_type, entity_id, after_state, occurred_at)
+    select gen_random_uuid(), ${ids.raceAudit}, ${ids.staff}, 'FILM_SUPPLY_ORDER_CREATED', 'film_supply_order', 'E-' || lpad(n::text, 4, '0'),
+           '{}'::jsonb, timestamptz '2026-11-05 00:00:00+00' + n * interval '1 second'
+    from generate_series(1, 1203) as n`);
+  await db.execute(sql`
+    insert into film_supply_orders (id, project_id, code, payment_terms, created_by_user_id, created_at, updated_at)
+    select gen_random_uuid(), ${ids.raceOrders}, 'O-' || lpad(n::text, 4, '0'), 'prepaid', ${ids.staff},
+           timestamptz '2026-11-05 00:00:00+00' + n * interval '1 second', timestamptz '2026-11-05 00:00:00+00'
+    from generate_series(1, 1203) as n`);
+  await db.execute(sql`
+    insert into audit_events (id, project_id, actor_user_id, action, entity_type, entity_id, after_state, occurred_at)
+    values (${uuidv7()}, ${ids.l5}, ${ids.staff}, 'FILM_SUPPLY_ORDER_CREATED', 'film_supply_order', 'L5-1', '{}'::jsonb, '2026-11-05T00:00:01Z'),
+           (${uuidv7()}, ${ids.l5}, ${ids.staff}, 'FILM_SUPPLY_ORDER_CREATED', 'film_supply_order', 'L5-2', '{}'::jsonb, '2026-11-05T00:00:02Z')`);
 });
 
 afterAll(async () => {
@@ -110,6 +145,12 @@ afterEach(() => {
 const app = createApp({ db });
 function call(key: string | null, path: string) {
   return app.request(path, { method: 'GET', headers: key ? { cookie: `${SESSION_COOKIE}=${tokens[key]}` } : {} });
+}
+/** A file's status, with its body read to the end: an unread export would keep its snapshot open. */
+async function statusOf(pending: Response | Promise<Response>): Promise<number> {
+  const response = await pending;
+  await response.arrayBuffer();
+  return response.status;
 }
 const ordersPath = (projectId: string, query = '') => `/api/projects/${projectId}/exports/film-supply-orders.csv${query}`;
 const auditPath = (projectId: string, query = '') => `/api/projects/${projectId}/exports/audit-events.csv${query}`;
@@ -186,18 +227,18 @@ describe('p7 csv: order ledger rows and columns follow the role', () => {
   });
 
   it('refuses a user who cannot open the project, a missing session, a bad id and an unknown project', async () => {
-    expect((await call('outsider', ordersPath(ids.project))).status).toBe(403);
-    expect((await call(null, ordersPath(ids.project))).status).toBe(401);
-    expect((await call('admin', ordersPath('not-a-uuid'))).status).toBe(400);
-    expect((await call('admin', ordersPath(uuidv7()))).status).toBe(404);
+    expect((await statusOf(call('outsider', ordersPath(ids.project))))).toBe(403);
+    expect((await statusOf(call(null, ordersPath(ids.project))))).toBe(401);
+    expect((await statusOf(call('admin', ordersPath('not-a-uuid'))))).toBe(400);
+    expect((await statusOf(call('admin', ordersPath(uuidv7()))))).toBe(404);
   });
 
   it('filters by status and refuses unknown statuses and unknown parameters', async () => {
     const held = parseCsv((await body(await call('admin', ordersPath(ids.project, '?status=ON_HOLD')))).slice(1));
     expect(held).toHaveLength(2);
     expect(held[1]![2]).toBe('ON_HOLD');
-    expect((await call('admin', ordersPath(ids.project, '?status=NOPE'))).status).toBe(422);
-    expect((await call('admin', ordersPath(ids.project, '?cursor=x'))).status).toBe(422);
+    expect((await statusOf(call('admin', ordersPath(ids.project, '?status=NOPE'))))).toBe(422);
+    expect((await statusOf(call('admin', ordersPath(ids.project, '?cursor=x'))))).toBe(422);
   });
 });
 
@@ -209,7 +250,7 @@ describe('p7 csv: audit record is the representative only', () => {
   });
 
   it('refuses a missing session with 401', async () => {
-    expect((await call(null, auditPath(ids.project))).status).toBe(401);
+    expect((await statusOf(call(null, auditPath(ids.project))))).toBe(401);
   });
 
   it('admin gets BOM, header, role-bearing actor columns, the partner rows, and the safe name', async () => {
@@ -244,7 +285,7 @@ describe('p7 csv: audit record is the representative only', () => {
 
   it('refuses malformed filters with 422', async () => {
     for (const query of ['?from=2026-02-30', '?from=11/10', '?from=2026-11-12&to=2026-11-10', '?action=lower', '?action=A%27%3B--', '?entityId=a%20b', '?order=desc']) {
-      expect((await call('admin', auditPath(ids.project, query))).status, query).toBe(422);
+      expect((await statusOf(call('admin', auditPath(ids.project, query)))), query).toBe(422);
     }
   });
 });
@@ -289,7 +330,7 @@ describe('p7 csv: the upper limit', () => {
     process.env.KANEI_EXPORT_MAX_ROWS = '6';
     expect(parseCsv((await body(await call('admin', ordersPath(ids.small)))).slice(1))).toHaveLength(7);
     process.env.KANEI_EXPORT_MAX_ROWS = '5';
-    expect((await call('admin', ordersPath(ids.small))).status).toBe(422);
+    expect((await statusOf(call('admin', ordersPath(ids.small))))).toBe(422);
     const held = await call('admin', ordersPath(ids.small, '?status=ON_HOLD'));
     expect(held.status).toBe(200);
     expect(parseCsv((await body(held)).slice(1))).toHaveLength(3);
@@ -326,9 +367,9 @@ async function exportRecords(projectId: string): Promise<number> {
 describe('p7 csv: the export itself is audited', () => {
   it('writes one CSV_EXPORTED row with who, which table, which filters and how many rows, and no personal value', async () => {
     const before = await exportRecords(ids.project);
-    expect((await call('admin', ordersPath(ids.project, '?status=ON_HOLD'))).status).toBe(200);
-    expect((await call('admin', auditPath(ids.project, '?action=FILM_SUPPLY_ORDER_CREATED&from=2026-11-10&to=2026-11-10&entityType=film_supply_order'))).status).toBe(200);
-    expect((await call('staff', ordersPath(ids.project))).status).toBe(200);
+    expect((await statusOf(call('admin', ordersPath(ids.project, '?status=ON_HOLD'))))).toBe(200);
+    expect((await statusOf(call('admin', auditPath(ids.project, '?action=FILM_SUPPLY_ORDER_CREATED&from=2026-11-10&to=2026-11-10&entityType=film_supply_order'))))).toBe(200);
+    expect((await statusOf(call('staff', ordersPath(ids.project))))).toBe(200);
     expect(await exportRecords(ids.project)).toBe(before + 3);
     const result = await db.execute(sql`
       select actor_user_id, entity_id, after_state, request_metadata from audit_events
@@ -353,5 +394,143 @@ describe('p7 csv: the export itself is audited', () => {
     expect(audit.length).toBeGreaterThan(1);
     expect(audit[1]![3]).toBe('CSV_EXPORTED');
     expect(audit[1]![4]).toBe('csv_export');
+  });
+});
+
+describe('p7 csv: the file is one snapshot (M-2) — a concurrent commit changes neither the rows nor the count', () => {
+  it('audit record at exactly the limit: rows committed while the file streams neither enter it nor push an existing row out', async () => {
+    process.env.KANEI_EXPORT_MAX_ROWS = '1203';
+    const response = await call('admin', auditPath(ids.raceAudit));
+    expect(response.status).toBe(200);
+    // The count has been taken; the body has not been read. Commit rows that old code would have read:
+    // one dated in the past (sorts into the stream), one dated after this request.
+    await db.execute(sql`
+      insert into audit_events (id, project_id, actor_user_id, action, entity_type, entity_id, after_state, occurred_at) values
+        (${uuidv7()}, ${ids.raceAudit}, ${ids.staff}, 'FILM_SUPPLY_ORDER_CREATED', 'film_supply_order', 'LATE-PAST', '{}'::jsonb, '2026-11-04T00:00:00Z'),
+        (${uuidv7()}, ${ids.raceAudit}, ${ids.staff}, 'FILM_SUPPLY_ORDER_CREATED', 'film_supply_order', 'LATE-FUTURE', '{}'::jsonb, '2099-01-01T00:00:00Z')`);
+    const rows = parseCsv((await body(response)).slice(1)).slice(1);
+    const targets = rows.map((row) => row[5]);
+    expect(rows).toHaveLength(1203);
+    expect(targets).not.toContain('LATE-PAST');
+    expect(targets).not.toContain('LATE-FUTURE');
+    expect(new Set(targets)).toEqual(new Set(Array.from({ length: 1203 }, (_, i) => `E-${String(i + 1).padStart(4, '0')}`)));
+    const record = await db.execute(sql`select after_state from audit_events where project_id = ${ids.raceAudit} and action = 'CSV_EXPORTED' order by occurred_at desc limit 1`);
+    expect((record.rows[0] as { after_state: { rowCount: number } }).after_state.rowCount).toBe(1203);
+  });
+
+  it('order ledger at exactly the limit: a late committed order neither enters nor pushes one out', async () => {
+    process.env.KANEI_EXPORT_MAX_ROWS = '1203';
+    const response = await call('admin', ordersPath(ids.raceOrders));
+    expect(response.status).toBe(200);
+    await db.execute(sql`
+      insert into film_supply_orders (id, project_id, code, payment_terms, created_by_user_id, created_at, updated_at)
+      values (${uuidv7()}, ${ids.raceOrders}, 'O-LATE', 'prepaid', ${ids.staff}, '2026-11-04T00:00:00Z', '2026-11-04T00:00:00Z')`);
+    await db.execute(sql`update film_supply_orders set code = 'O-RENAMED' where project_id = ${ids.raceOrders} and code = 'O-1203'`);
+    const rows = parseCsv((await body(response)).slice(1)).slice(1);
+    const codes = rows.map((row) => row[1]);
+    expect(rows).toHaveLength(1203);
+    expect(codes).not.toContain('O-LATE');
+    expect(codes).not.toContain('O-RENAMED');
+    expect(codes).toContain('O-1203');
+  });
+
+  it('a stream that is cancelled gives its connection back (the next exports still run)', async () => {
+    for (let round = 0; round < 6; round += 1) {
+      const response = await call('admin', ordersPath(ids.raceOrders));
+      expect(response.status).toBe(200);
+      await response.body!.cancel();
+    }
+    expect((await statusOf(call('admin', ordersPath(ids.project))))).toBe(200);
+  });
+});
+
+describe('p7 csv: the number of exports at once (a held snapshot is a pooled connection)', () => {
+  it('answers 429 to a fourth export while three are open, and runs again once they are released', async () => {
+    const open: Response[] = [];
+    try {
+      for (let i = 0; i < 3; i += 1) {
+        const response = await call('admin', ordersPath(ids.project));
+        expect(response.status).toBe(200);
+        open.push(response);
+      }
+      const refused = await call('admin', ordersPath(ids.project));
+      expect(refused.status).toBe(429);
+      expect(((await refused.json()) as { code: string }).code).toBe('TOO_MANY_REQUESTS');
+      expect(refused.headers.get('retry-after')).toBe('5');
+    } finally {
+      for (const response of open) await response.body!.cancel();
+    }
+    let status = 0;
+    for (let attempt = 0; attempt < 40 && status !== 200; attempt += 1) {
+      const response = await call('admin', ordersPath(ids.project));
+      status = response.status;
+      if (status === 200) await response.arrayBuffer();
+      else await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(status).toBe(200);
+  });
+
+  it('a refused (422) or invalid export releases its slot at once', async () => {
+    process.env.KANEI_EXPORT_MAX_ROWS = '1';
+    for (let i = 0; i < 8; i += 1) expect((await statusOf(call('admin', ordersPath(ids.project))))).toBe(422);
+    delete process.env.KANEI_EXPORT_MAX_ROWS;
+    expect((await statusOf(call('admin', ordersPath(ids.project))))).toBe(200);
+  });
+});
+
+describe('p7 csv: what the files and the export record must not contain or must not lose', () => {
+  it('A1: an order that is deleted (deleted_at set) is not in the ledger and not counted', async () => {
+    const text = await body(await call('admin', ordersPath(ids.project)));
+    expect(text).not.toContain('FSO-CSV-DELETED');
+    process.env.KANEI_EXPORT_MAX_ROWS = '4';
+    expect((await statusOf(call('admin', ordersPath(ids.project))))).toBe(200);
+  });
+
+  it("A3: another customer's account change (company-wide row) is not in this project's audit file", async () => {
+    const text = await body(await call('admin', auditPath(ids.project)));
+    expect(text).not.toContain(ids.otherCustomer);
+    expect(text).not.toContain('大阪府別顧客テスト9-9-9');
+    expect(text).toContain(ids.customer);
+  });
+
+  it('L-1: a filter value that is not an id (a telephone number) is not written to the export record; an id is', async () => {
+    expect((await statusOf(call('admin', auditPath(ids.project, '?entityId=03-1234-5678'))))).toBe(200);
+    expect((await statusOf(call('admin', auditPath(ids.project, `?entityId=${ids.customer}`))))).toBe(200);
+    const result = await db.execute(sql`
+      select after_state from audit_events where project_id = ${ids.project} and action = 'CSV_EXPORTED' and entity_id = 'audit_events' order by occurred_at desc limit 2`);
+    const [byId, byValue] = (result.rows as Array<{ after_state: { filters: Record<string, unknown> } }>).map((row) => row.after_state.filters);
+    expect(byValue).toEqual({ entityIdGiven: true });
+    expect(byId).toEqual({ entityId: ids.customer });
+    const everything = await db.execute(sql`select count(*)::int as n from audit_events where after_state::text like '%03-1234-5678%'`);
+    expect((everything.rows[0] as { n: number }).n).toBe(0);
+  });
+
+  it('L-5 (intent): the export records count as audit rows, so a file at the limit makes the next unfiltered one too big — a filter still works', async () => {
+    process.env.KANEI_EXPORT_MAX_ROWS = '2';
+    expect((await statusOf(call('admin', auditPath(ids.l5))))).toBe(200);
+    const next = await call('admin', auditPath(ids.l5));
+    expect(next.status).toBe(422);
+    expect(((await next.json()) as { rowCount: number }).rowCount).toBe(3);
+    const narrowed = await call('admin', auditPath(ids.l5, '?action=FILM_SUPPLY_ORDER_CREATED'));
+    expect(narrowed.status).toBe(200);
+    expect(parseCsv((await body(narrowed)).slice(1))).toHaveLength(3);
+  });
+});
+
+describe('p7 csv: a bad limit is announced at start-up (L-4)', () => {
+  it('logs a warning with the value when the app is created, and stays silent for a good one', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      process.env.KANEI_EXPORT_MAX_ROWS = '1e5';
+      createApp({ db });
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]![0])).toContain('"1e5"');
+      warn.mockClear();
+      process.env.KANEI_EXPORT_MAX_ROWS = '500';
+      createApp({ db });
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
