@@ -14,7 +14,9 @@ describe('backup/restore operational contract', () => {
     expect(backup).not.toMatch(/pgpass(?!word)|PGPASSFILE/i);
     expect(backup).not.toContain('"$DATABASE_URL"');
     expect(backup).toContain('"$pg_dump_cmd" -w --format=custom --snapshot="$snapshot_id" "$connection_database"');
-    expect(backup).toContain('if ! client_version_output=$("$pg_dump_cmd" --version); then');
+    // p7/queue M-2: the run-lock fds (9, 8) are closed for every command the script starts, so no child keeps the lock.
+    expect(backup).toContain('if ! client_version_output=$("$pg_dump_cmd" --version 9>&- 8>&-); then');
+    expect(backup).toContain('"$connection_database" 9>&- 8>&- \\');
   });
 
   it('restores via stdin and libpq environment without a credential URL argument', () => {
