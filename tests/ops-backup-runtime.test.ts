@@ -165,10 +165,53 @@ async function writeSlowStopDump(file: string, startedFile: string) {
     '#!/usr/bin/env node',
     "const { writeFileSync } = require('node:fs');",
     "if (process.argv[2] === '--version') { console.log('pg_dump (PostgreSQL) 16.16'); process.exit(0); }",
-    `writeFileSync(${JSON.stringify(startedFile)}, 'started');`,
-    "process.on('SIGTERM', () => setTimeout(() => process.exit(29), Number(process.env.STUB_STOP_DELAY_MS ?? '2000')));",
+    `writeFileSync(${JSON.stringify(startedFile)}, String(process.pid));`,
+    "process.on('SIGTERM', () => { if (process.env.STUB_IGNORE_TERM === '1') return; setTimeout(() => process.exit(29), Number(process.env.STUB_STOP_DELAY_MS ?? '2000')); });",
     'setInterval(() => undefined, 1000);'
   ].join('\n'), { mode: 0o700 });
+}
+
+/** A bash wrapper that does NOT exec its pg_dump (so the real process is a grandchild of the backup script). */
+async function writeWrapperDump(file: string, stub: string) {
+  await writeFile(file, [
+    '#!/bin/bash',
+    'if [ "$1" = "--version" ]; then echo "pg_dump (PostgreSQL) 16.16"; exit 0; fi',
+    `node ${JSON.stringify(stub)} "$@"`,
+    'echo wrapper-finished'
+  ].join('\n'), { mode: 0o700 });
+}
+
+function processIsRunning(pid: number): boolean {
+  try { process.kill(pid, 0); } catch { return false; }
+  try { return !readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]!.startsWith('Z'); } catch { return false; }
+}
+
+/**
+ * Starts the backup script with a stand-in pg_dump, sends `signal` once the stand-in has started, and reports what is left:
+ * the exit code, stderr, whether the stand-in's own process is still alive and whether the run lock is free right after the
+ * script has exited (one look, not polled). A script that does not stop within 40 s is killed so a regression cannot hang the run.
+ */
+async function stopScenario(options: { name: string; dump: string; env?: Record<string, string>; signal?: NodeJS.Signals }) {
+  const started = path.join(root, `${options.name}-started`);
+  await rm(started, { force: true });
+  expect(await waitLockFree(40_000)).toBe(true); // start from a free lock, whatever the test before left
+  let stderr = '';
+  const child = spawn(path.join(repo, 'scripts/backup-kanei.sh'), [], {
+    cwd: repo, env: backupEnv({ PG_DUMP_CMD: options.dump, ...(options.env ?? {}) }), stdio: ['ignore', 'pipe', 'pipe']
+  });
+  child.stderr.on('data', chunk => { stderr += String(chunk); });
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => child.once('exit', (code, signal) => resolve({ code, signal })));
+  for (let tenth = 0; tenth < 600 && !existsSync(started); tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
+  expect(existsSync(started)).toBe(true);
+  const standInPid = Number(readFileSync(started, 'utf8'));
+  child.kill(options.signal ?? 'SIGTERM');
+  const timer = setTimeout(() => child.kill('SIGKILL'), 40_000);
+  const { code, signal } = await exited;
+  clearTimeout(timer);
+  const lockFree = await lockIsFree();
+  const standInAlive = processIsRunning(standInPid);
+  if (standInAlive) { try { process.kill(standInPid, 'SIGKILL'); } catch { /* gone */ } }
+  return { code: signal === 'SIGKILL' ? 137 : code, stderr, lockFree, standInAlive, standInPid };
 }
 
 function backupEnv(extra: Record<string, string>) {
@@ -568,6 +611,72 @@ describe('backup and restore runtime operations', () => {
     expect(attempt.status).toBe('failed');
     expect(attempt.reason).toBe('terminated by SIGTERM');
     expect(await waitLockFree(40_000)).toBe(true); // the stubborn child ends by itself; the next test needs the lock
+  }, 120_000);
+
+  it.each([
+    ['1.5'], ['10s'], ['abc'], ['-3'], ['99999999999999999999'], ['3601'], ['x[$(touch STOPWAIT_INJECTION_MARKER)]0'], ['$(touch STOPWAIT_INJECTION_MARKER)']
+  ])('SIGTERM with BACKUP_STOP_WAIT_SECONDS=%s: stops with 143, the default wait is used, the child is gone, no command runs', async (value) => {
+    const stub = path.join(root, 'stopwait-dump.js');
+    const marker = path.join(repo, 'STOPWAIT_INJECTION_MARKER');
+    await rm(marker, { force: true });
+    await writeSlowStopDump(stub, path.join(root, 'stopwait-started'));
+    const result = await stopScenario({ name: 'stopwait', dump: stub, env: { STUB_STOP_DELAY_MS: '300', BACKUP_STOP_WAIT_SECONDS: value } });
+    expect(result.code).toBe(143);
+    expect(result.stderr).toContain('using the default 10');
+    expect(result.standInAlive).toBe(false);
+    expect(result.lockFree).toBe(true);
+    expect(existsSync(marker)).toBe(false);
+    const attempt = await lastAttempt();
+    expect(attempt.status).toBe('failed');
+    expect(attempt.reason).toBe('terminated by SIGTERM');
+  }, 120_000);
+
+  it('SIGTERM with a valid BACKUP_STOP_WAIT_SECONDS (0, 3, 3600) is taken as given and says nothing about it', async () => {
+    const stub = path.join(root, 'stopwait-ok-dump.js');
+    await writeSlowStopDump(stub, path.join(root, 'stopwait-ok-started'));
+    for (const value of ['3', '3600', '0003']) {
+      const result = await stopScenario({ name: 'stopwait-ok', dump: stub, env: { STUB_STOP_DELAY_MS: '300', BACKUP_STOP_WAIT_SECONDS: value } });
+      expect(result.code, value).toBe(143);
+      expect(result.stderr, value).not.toContain('using the default 10');
+      expect(result.standInAlive, value).toBe(false);
+      expect(result.lockFree, value).toBe(true);
+    }
+  }, 180_000);
+
+  it('SIGINT ends with 130 and reason terminated by SIGINT, the lock free', async () => {
+    const stub = path.join(root, 'sigint-dump.js');
+    await writeSlowStopDump(stub, path.join(root, 'sigint-started'));
+    const result = await stopScenario({ name: 'sigint', dump: stub, env: { STUB_STOP_DELAY_MS: '300' }, signal: 'SIGINT' });
+    // The stand-in only handles SIGTERM: SIGINT reaches it as the default action, so it ends at once.
+    expect(result.code).toBe(130);
+    expect(result.standInAlive).toBe(false);
+    expect(result.lockFree).toBe(true);
+    expect((await lastAttempt()).reason).toBe('terminated by SIGINT');
+  }, 120_000);
+
+  it('SIGTERM reaches a grandchild: a wrapper that does not exec its pg_dump leaves neither the process nor the lock', async () => {
+    const stub = path.join(root, 'grandchild-dump.js');
+    const wrapper = path.join(root, 'grandchild-wrapper.sh');
+    await writeSlowStopDump(stub, path.join(root, 'grandchild-started'));
+    await writeWrapperDump(wrapper, stub);
+    const result = await stopScenario({ name: 'grandchild', dump: wrapper, env: { STUB_STOP_DELAY_MS: '1500' } });
+    expect(result.code).toBe(143);
+    expect(result.standInAlive).toBe(false);
+    expect(result.lockFree).toBe(true);
+    expect(result.stderr).not.toContain('still running');
+  }, 120_000);
+
+  it('a grandchild that ignores SIGTERM does not keep the run lock, and the script says which processes it left', async () => {
+    const stub = path.join(root, 'stubborn-grandchild-dump.js');
+    const wrapper = path.join(root, 'stubborn-grandchild-wrapper.sh');
+    await writeSlowStopDump(stub, path.join(root, 'stubborn-grandchild-started'));
+    await writeWrapperDump(wrapper, stub);
+    const result = await stopScenario({ name: 'stubborn-grandchild', dump: wrapper, env: { STUB_IGNORE_TERM: '1', BACKUP_STOP_WAIT_SECONDS: '1' } });
+    expect(result.code).toBe(143);
+    expect(result.standInAlive).toBe(true); // it ignored TERM: still alive when the script was gone (the helper has now killed it)
+    expect(result.lockFree).toBe(true); // ...but it was not handed the lock
+    expect(result.stderr).toContain('process tree (children and descendants) still running after 1s');
+    expect(result.stderr).toContain(String(result.standInPid));
   }, 120_000);
 
   it('removes exact owned stale work folders at startup', async () => {

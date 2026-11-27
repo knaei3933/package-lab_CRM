@@ -22,6 +22,12 @@
 #                                  checked against BACKUP_MIN_FREE_MB before any work folder is made
 #   BACKUP_PGCONNECT_TIMEOUT       libpq connect timeout in seconds; default: 10
 #   BACKUP_SNAPSHOT_TIMEOUT        seconds to wait for the exported snapshot; default: 120
+#   BACKUP_STOP_WAIT_SECONDS       on SIGTERM/SIGINT (or a failed stage) the script sends TERM to its whole process tree
+#                                  (children and their descendants) and waits up to this many whole seconds for that tree
+#                                  to end before it exits, so the run lock is free when the script is. Digits only, 0-3600;
+#                                  default: 10. 0 = send TERM and do not wait. Anything else (1.5, 10s, abc, a negative or
+#                                  larger number) is ignored: the default 10 is used and one line says so on stderr. If part of
+#                                  the tree is still running when the time is up, that is written to stderr and the script exits.
 # Exit codes: 2 = refused or failed before/during publication, 3 = backup published
 #   but retention cleanup failed (the published set is kept).
 # Credentials stay only in child-process environments and are never written to
@@ -80,7 +86,7 @@ atomic_state() {
 
 write_failure_state() {
   local reason=${1:-backup failed} status=${2:-failed}
-  node --input-type=module - "$failure_tmp" "$timestamp" "$started" "$reason" "$status" <<'JS'
+  node --input-type=module - "$failure_tmp" "$timestamp" "$started" "$reason" "$status" 9>&- 8>&- <<'JS'
 import { writeFile } from 'node:fs/promises';
 const [path, timestamp, started, reason, status] = process.argv.slice(2);
 await writeFile(path, JSON.stringify({
@@ -94,7 +100,7 @@ JS
 send_alert() {
   local subject=$1 body=$2
   [[ -n "${BACKUP_ALERT_CMD:-}" ]] || return 0
-  if printf '%s\n%s\n' "$subject" "$body" | bash -c -- "$BACKUP_ALERT_CMD"; then
+  if printf '%s\n%s\n' "$subject" "$body" | bash -c -- "$BACKUP_ALERT_CMD" 9>&- 8>&-; then
     alert_sent=true
   else
     echo 'backup alert command failed; state and operator log still record the result' >&2
@@ -107,23 +113,62 @@ cleanup_verify_database() {
     PGUSER="$verify_user" PGDATABASE="${BACKUP_VERIFY_ADMIN_DATABASE:-postgres}" \
     PGPASSWORD="$verify_password" \
     PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
-    dropdb -w --force --if-exists "$verify_database" \
+    dropdb -w --force --if-exists "$verify_database" 9>&- 8>&- \
       >/dev/null 2>&1 || echo 'isolated verification database cleanup failed; inspect PostgreSQL' >&2
 }
 
+# The whole-seconds value of BACKUP_STOP_WAIT_SECONDS, validated BEFORE any arithmetic (it is operator input: nothing
+# unchecked may reach $(( )), where a value like 'x[$(cmd)]' would run a command). Prints the seconds; a bad value is
+# reported on stderr and the default is used.
+stop_wait_seconds() {
+  local raw=${BACKUP_STOP_WAIT_SECONDS-}
+  if [[ -z "$raw" ]]; then
+    printf '10\n'
+  elif [[ "$raw" =~ ^[0-9]{1,4}$ ]] && (( 10#$raw <= 3600 )); then
+    printf '%s\n' "$(( 10#$raw ))"
+  else
+    echo 'BACKUP_STOP_WAIT_SECONDS must be whole seconds from 0 to 3600 (digits only); using the default 10' >&2
+    printf '10\n'
+  fi
+}
+
+# Every descendant of $1 (children, their children, ...) is appended to the global array stop_pids. A child that does
+# not exec (a wrapper script around pg_dump) or the node inside the coproc is a grandchild: only the whole tree is reached.
+collect_descendants() {
+  local child
+  while read -r child; do
+    [[ -n "$child" && "$child" != "$BASHPID" ]] || continue
+    stop_pids+=("$child")
+    collect_descendants "$child"
+  done < <(pgrep -P "$1" 2>/dev/null)
+}
+
+pid_is_running() {
+  local state
+  state=$(ps -o stat= -p "$1" 2>/dev/null) || return 1
+  [[ -n "$state" && "$state" != Z* ]]
+}
+
 stop_children() {
-  # Direct children only: the pipeline members, the snapshot holder, the decrypt job.
-  local limit=$(( ${BACKUP_STOP_WAIT_SECONDS:-10} * 10 )) tenth remaining
-  [[ "${BACKUP_STOP_WAIT_SECONDS:-10}" =~ ^[0-9]+$ ]] || limit=100
-  pkill -TERM -P "$$" 2>/dev/null || true
-  # A child holds the run lock (fd 9, inherited) until it has really ended. Exiting before that frees the lock late and
-  # lets the next run be refused with "another backup is already running". Wait for the children, for a bounded time.
-  for (( tenth = 0; tenth < limit; tenth += 1 )); do
-    pgrep -P "$$" >/dev/null 2>&1 || return 0
-    sleep 0.1
+  local seconds limit tenth pid running
+  seconds=$(stop_wait_seconds)
+  limit=$(( seconds * 10 ))
+  stop_pids=()
+  collect_descendants "$$"
+  (( ${#stop_pids[@]} > 0 )) || return 0
+  # The whole tree, listed before the first signal (a child that dies must not hide its own children).
+  for pid in "${stop_pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+  # A process of the tree holds the run lock (a copy of fd 9) until it has really ended. Exiting before that frees the
+  # lock late and lets the next run be refused with "another backup is already running". Wait for the tree, for a bounded time.
+  for (( tenth = 0; tenth <= limit; tenth += 1 )); do
+    running=
+    for pid in "${stop_pids[@]}"; do
+      if pid_is_running "$pid"; then running+="$pid "; fi
+    done
+    [[ -n "$running" ]] || return 0
+    (( tenth < limit )) && sleep 0.1
   done
-  remaining=$(pgrep -P "$$" 2>/dev/null | tr '\n' ' ')
-  echo "backup children still running after $(( limit / 10 ))s: ${remaining}; the run lock stays held until they end" >&2
+  echo "backup process tree (children and descendants) still running after ${seconds}s: ${running}; the run lock stays held until they end" >&2
 }
 
 on_signal() {
@@ -237,7 +282,7 @@ done
 [[ -d "$DOCUMENT_STORAGE_DIR" ]] || { failure_reason='DOCUMENT_STORAGE_DIR is not a directory'; { echo "$failure_reason" >&2; exit 2; }; }
 [[ -r "$BACKUP_GPG_PUBLIC_KEY" ]] || { failure_reason='BACKUP_GPG_PUBLIC_KEY is not readable'; { echo "$failure_reason" >&2; exit 2; }; }
 [[ -d "$BACKUP_GPG_HOMEDIR" ]] || { failure_reason='BACKUP_GPG_HOMEDIR is not a directory'; { echo "$failure_reason" >&2; exit 2; }; }
-gpg --homedir "$BACKUP_GPG_HOMEDIR" --batch --quiet --list-secret-keys >/dev/null 2>&1 || {
+gpg --homedir "$BACKUP_GPG_HOMEDIR" --batch --quiet --list-secret-keys >/dev/null 2>&1 9>&- 8>&- || {
   failure_reason='verification keyring has no secret key'
   { echo "$failure_reason" >&2; exit 2; }
 }
@@ -282,7 +327,7 @@ success_tmp="$work/success.json"
 parse_url() {
   local url_name=$1
   local output_var=$2 output
-  output=$(DATABASE_URL_NAME="$url_name" node --input-type=module <<'JS'
+  output=$(DATABASE_URL_NAME="$url_name" node --input-type=module 9>&- 8>&- <<'JS'
 let url;
 try {
   url = new URL(process.env[process.env.DATABASE_URL_NAME ?? '']);
@@ -322,14 +367,14 @@ fi
 if ! env PGHOST="$verify_host" PGPORT="$verify_port" \
   PGUSER="$verify_user" PGPASSWORD="$verify_password" PGDATABASE="${BACKUP_VERIFY_ADMIN_DATABASE:-postgres}" \
   PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
-  dropdb -w --force --if-exists "$verify_database"; then
+  dropdb -w --force --if-exists "$verify_database" 9>&- 8>&-; then
   failure_reason='could not reset isolated restore verification database'
   { echo "$failure_reason" >&2; exit 2; }
 fi
 if ! env PGHOST="$verify_host" PGPORT="$verify_port" \
   PGUSER="$verify_user" PGPASSWORD="$verify_password" PGDATABASE="${BACKUP_VERIFY_ADMIN_DATABASE:-postgres}" \
   PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
-  createdb -w --template=template0 --encoding=UTF8 "$verify_database"; then
+  createdb -w --template=template0 --encoding=UTF8 "$verify_database" 9>&- 8>&-; then
   failure_reason='could not create isolated restore verification database'
   { echo "$failure_reason" >&2; exit 2; }
 fi
@@ -340,7 +385,7 @@ echo 'backup stage: verify database prepared'
 # tar, or connection file reaches either backup destination.
 echo 'backup stage: client compatibility'
 pg_dump_cmd=${PG_DUMP_CMD:-pg_dump}
-if ! client_version_output=$("$pg_dump_cmd" --version); then
+if ! client_version_output=$("$pg_dump_cmd" --version 9>&- 8>&-); then
   failure_reason='pg_dump client version inspection failed'
   { echo "$failure_reason" >&2; exit 2; }
 fi
@@ -348,7 +393,7 @@ client_major=$(printf '%s\n' "$client_version_output" | awk '{split($3, version,
 server_major=$(env PGHOST="$connection_host" PGPORT="$connection_port" PGDATABASE="$connection_database" \
   PGUSER="$connection_user" PGPASSWORD="$connection_password" \
   PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
-  psql -w --tuples-only --no-align -c 'show server_version_num' | awk '{printf "%d\n", int($1/10000)}')
+  psql -w --tuples-only --no-align -c 'show server_version_num' 9>&- 8>&- | awk '{printf "%d\n", int($1/10000)}')
 if [[ ! "$client_major" =~ ^[0-9]+$ || ! "$server_major" =~ ^[0-9]+$ || "$client_major" -lt "$server_major" ]]; then
   failure_reason='pg_dump client is older than PostgreSQL server'
   { echo "$failure_reason" >&2; exit 2; }
@@ -401,7 +446,7 @@ coproc SNAPSHOT {
   env PGHOST="$connection_host" PGPORT="$connection_port" PGDATABASE="$connection_database" \
     PGUSER="$connection_user" PGPASSWORD="$connection_password" \
     PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
-    node --input-type=module -e "$snapshot_js" "$expected_rows_file"
+    node --input-type=module -e "$snapshot_js" "$expected_rows_file" 9>&- 8>&-
 }
 snapshot_pid=$SNAPSHOT_PID
 snapshot_in=${SNAPSHOT[1]}
@@ -416,9 +461,9 @@ echo 'backup stage: database dump and encryption'
 env PGHOST="$connection_host" PGPORT="$connection_port" \
   PGUSER="$connection_user" PGPASSWORD="$connection_password" \
   PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
-  "$pg_dump_cmd" -w --format=custom --snapshot="$snapshot_id" "$connection_database" \
+  "$pg_dump_cmd" -w --format=custom --snapshot="$snapshot_id" "$connection_database" 9>&- 8>&- \
   | gpg --batch --yes --trust-model always --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
-    --output "$db_gpg" --encrypt &
+    --output "$db_gpg" --encrypt 9>&- 8>&- &
 dump_pipeline_pid=$!
 if ! wait "$dump_pipeline_pid"; then
   stop_children
@@ -429,9 +474,9 @@ close_snapshot
 [[ -s "$db_gpg" ]] || { failure_reason='encrypted database segment is empty'; { echo "$failure_reason" >&2; exit 2; }; }
 
 echo 'backup stage: document archive and encryption'
-tar --create --directory="$DOCUMENT_STORAGE_DIR" --numeric-owner . \
+tar --create --directory="$DOCUMENT_STORAGE_DIR" --numeric-owner . 9>&- 8>&- \
   | gpg --batch --yes --trust-model always --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
-    --output "$docs_gpg" --encrypt &
+    --output "$docs_gpg" --encrypt 9>&- 8>&- &
 docs_pipeline_pid=$!
 if ! wait "$docs_pipeline_pid"; then
   stop_children
@@ -456,7 +501,7 @@ cat > "$manifest" <<JSON
 JSON
 chmod 0600 "$manifest"
 if ! gpg --homedir "$BACKUP_GPG_HOMEDIR" --batch --yes --trust-model always \
-  --recipient-file "$BACKUP_GPG_PUBLIC_KEY" --output "$work/manifest.json.gpg" --encrypt "$manifest"; then
+  --recipient-file "$BACKUP_GPG_PUBLIC_KEY" --output "$work/manifest.json.gpg" --encrypt "$manifest" 9>&- 8>&-; then
   failure_reason='manifest encryption failed'
   { echo "$failure_reason" >&2; exit 2; }
 fi
@@ -479,12 +524,12 @@ if ! RESTORE_DATABASE_URL="$BACKUP_VERIFY_DATABASE_URL" \
   BACKUP_MANIFEST_GPG="$work/manifest.json.gpg" \
   PGPASSWORD="$verify_password" PGHOST="$verify_host" PGPORT="$verify_port" \
   PGDATABASE="$verify_database" PGUSER="$verify_user" \
-  "$restore_script"; then
+  "$restore_script" 9>&- 8>&-; then
   failure_reason='isolated restore verification failed'
   { echo "$failure_reason" >&2; exit 2; }
 fi
 # fail-closed if schema-preflight verification did not produce a passing report
-if ! node --input-type=module - "$schema_report" <<'JS'
+if ! node --input-type=module - "$schema_report" 9>&- 8>&- <<'JS'
 import { readFile } from 'node:fs/promises';
 const report = JSON.parse(await readFile(process.argv[2], 'utf8'));
 if (report.ok !== true) process.exit(1);
@@ -531,7 +576,7 @@ if ! node --input-type=module - "$success_tmp" "$timestamp" "$started" "$complet
   "$BACKUP_SECONDARY_ROOT/kanei-database-${timestamp}.dump.gpg" \
   "$BACKUP_SECONDARY_ROOT/kanei-documents-${timestamp}.tar.gpg" \
   "$BACKUP_SECONDARY_ROOT/kanei-manifest-${timestamp}.json.gpg" \
-  "$restore_report" "$db_sha" "$docs_sha" "$primary_manifest_sha" <<'JS'
+  "$restore_report" "$db_sha" "$docs_sha" "$primary_manifest_sha" 9>&- 8>&- <<'JS'
 import { copyFile, writeFile } from 'node:fs/promises';
 const a = process.argv.slice(2);
 const [statePath, timestamp, started, completed, primaryDb, primaryDocs, primaryManifest,
