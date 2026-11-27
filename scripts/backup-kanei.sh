@@ -113,7 +113,17 @@ cleanup_verify_database() {
 
 stop_children() {
   # Direct children only: the pipeline members, the snapshot holder, the decrypt job.
+  local limit=$(( ${BACKUP_STOP_WAIT_SECONDS:-10} * 10 )) tenth remaining
+  [[ "${BACKUP_STOP_WAIT_SECONDS:-10}" =~ ^[0-9]+$ ]] || limit=100
   pkill -TERM -P "$$" 2>/dev/null || true
+  # A child holds the run lock (fd 9, inherited) until it has really ended. Exiting before that frees the lock late and
+  # lets the next run be refused with "another backup is already running". Wait for the children, for a bounded time.
+  for (( tenth = 0; tenth < limit; tenth += 1 )); do
+    pgrep -P "$$" >/dev/null 2>&1 || return 0
+    sleep 0.1
+  done
+  remaining=$(pgrep -P "$$" 2>/dev/null | tr '\n' ' ')
+  echo "backup children still running after $(( limit / 10 ))s: ${remaining}; the run lock stays held until they end" >&2
 }
 
 on_signal() {

@@ -144,6 +144,50 @@ async function migrateDatabase(url: string) {
     timeout: 60_000
   });
 }
+/** True when nobody holds the backup run lock (the state folder's backup.lock) right now. */
+async function lockIsFree(): Promise<boolean> {
+  return execFileAsync('flock', ['-n', path.join(state, 'backup.lock'), 'true'], { timeout: 10_000 }).then(() => true, () => false);
+}
+
+/** Waits (bounded) until the run lock is free; false when it is still held at the deadline. */
+async function waitLockFree(timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await lockIsFree()) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+}
+
+/** A pg_dump stand-in that takes `STUB_STOP_DELAY_MS` to stop after SIGTERM (a child that is slow to stop, holding the lock fd). */
+async function writeSlowStopDump(file: string, startedFile: string) {
+  await writeFile(file, [
+    '#!/usr/bin/env node',
+    "const { writeFileSync } = require('node:fs');",
+    "if (process.argv[2] === '--version') { console.log('pg_dump (PostgreSQL) 16.16'); process.exit(0); }",
+    `writeFileSync(${JSON.stringify(startedFile)}, 'started');`,
+    "process.on('SIGTERM', () => setTimeout(() => process.exit(29), Number(process.env.STUB_STOP_DELAY_MS ?? '2000')));",
+    'setInterval(() => undefined, 1000);'
+  ].join('\n'), { mode: 0o700 });
+}
+
+function backupEnv(extra: Record<string, string>) {
+  return {
+    ...process.env,
+    DATABASE_URL: sourceUrl,
+    TMPDIR: root,
+    BACKUP_ROOT: primary,
+    BACKUP_SECONDARY_ROOT: secondary,
+    BACKUP_STATE_DIR: state,
+    DOCUMENT_STORAGE_DIR: documents,
+    BACKUP_GPG_PUBLIC_KEY: primaryKey,
+    BACKUP_GPG_HOMEDIR: gpgHome,
+    BACKUP_VERIFY_DATABASE_URL: verifyUrl,
+    BACKUP_ALERT_CMD: alertCommand,
+    ...extra
+  };
+}
+
 async function runBackup(extra: Record<string, string> = {}) {
   try {
     return await execFileAsync(path.join(repo, 'scripts/backup-kanei.sh'), [], {
@@ -473,7 +517,58 @@ describe('backup and restore runtime operations', () => {
     expect(await failedAlertCount()).toBe(alertsBefore + 1);
     expect(await databaseExists(verifyDb)).toBe(false);
     expect((await readdir(path.dirname(root))).filter(name => name === path.basename(root))).toHaveLength(1);
-  }, 60_000);
+    // The next test takes the same run lock: do not go on until every child of the stopped run has let it go.
+    expect(await waitLockFree(40_000)).toBe(true);
+  }, 90_000);
+
+  it('SIGTERM: the run lock is free the moment the script has exited, even when a child is slow to stop', async () => {
+    expect(await waitLockFree(40_000)).toBe(true); // start from a free lock, whatever the test before left
+    const stub = path.join(root, 'slow-stop-dump.js');
+    const started = path.join(root, 'slow-stop-started');
+    await rm(started, { force: true });
+    await writeSlowStopDump(stub, started);
+    const alertsBefore = await failedAlertCount();
+    const child = spawn(path.join(repo, 'scripts/backup-kanei.sh'), [], {
+      cwd: repo, env: backupEnv({ PG_DUMP_CMD: stub, STUB_STOP_DELAY_MS: '2000' }), stdio: ['ignore', 'pipe', 'pipe']
+    });
+    for (let tenth = 0; tenth < 600 && !existsSync(started); tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
+    expect(existsSync(started)).toBe(true);
+    const exited = new Promise<number | null>(resolve => child.once('exit', (code, signal) => resolve(signal === 'SIGTERM' ? 143 : code)));
+    child.kill('SIGTERM');
+    expect(await exited).toBe(143);
+    // Not polled: the stopped script must not leave the lock to its slow child.
+    expect(await lockIsFree()).toBe(true);
+    const attempt = await lastAttempt();
+    expect(attempt.status).toBe('failed');
+    expect(attempt.reason).toContain('SIGTERM');
+    expect(await failedAlertCount()).toBe(alertsBefore + 1);
+    expect(await databaseExists(verifyDb)).toBe(false);
+  }, 120_000);
+
+  it('SIGTERM: a child that outlasts the stop wait is recorded on stderr, and the failure record keeps its form', async () => {
+    expect(await waitLockFree(40_000)).toBe(true); // start from a free lock, whatever the test before left
+    const stub = path.join(root, 'stubborn-dump.js');
+    const started = path.join(root, 'stubborn-started');
+    await rm(started, { force: true });
+    await writeSlowStopDump(stub, started);
+    let stderr = '';
+    const child = spawn(path.join(repo, 'scripts/backup-kanei.sh'), [], {
+      cwd: repo, env: backupEnv({ PG_DUMP_CMD: stub, STUB_STOP_DELAY_MS: '6000', BACKUP_STOP_WAIT_SECONDS: '1' }), stdio: ['ignore', 'pipe', 'pipe']
+    });
+    child.stderr.on('data', chunk => { stderr += String(chunk); });
+    for (let tenth = 0; tenth < 600 && !existsSync(started); tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
+    expect(existsSync(started)).toBe(true);
+    const exited = new Promise<number | null>(resolve => child.once('exit', (code, signal) => resolve(signal === 'SIGTERM' ? 143 : code)));
+    const began = Date.now();
+    child.kill('SIGTERM');
+    expect(await exited).toBe(143);
+    expect(Date.now() - began).toBeLessThan(5_000); // it waited about one second, not for the child
+    expect(stderr).toContain('still running after 1s');
+    const attempt = await lastAttempt();
+    expect(attempt.status).toBe('failed');
+    expect(attempt.reason).toBe('terminated by SIGTERM');
+    expect(await waitLockFree(40_000)).toBe(true); // the stubborn child ends by itself; the next test needs the lock
+  }, 120_000);
 
   it('removes exact owned stale work folders at startup', async () => {
     const staleDir = path.join(root, 'kanei-backup-work-20260101000000.abcd12');
