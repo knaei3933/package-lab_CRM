@@ -101,7 +101,7 @@ beforeAll(async () => {
   await order(orderIds.filler, 'FSO-QWS-FILLER', 'DRAFT', 13);
   await audit(14, 'FILM_SUPPLY_ORDER_CREATED', orderIds.filler, { code: 'FSO-QWS-FILLER', status: 'DRAFT' });
   for (let index = 15; index < 720; index += 1) {
-    await audit(index, 'FILM_SUPPLY_ORDER_PAYMENT_TERMS_UPDATED', orderIds.filler, { paymentTerms: 'prepaid' });
+    await audit(index, 'FILM_SUPPLY_ORDER_PAYMENT_TERMS_UPDATED', orderIds.filler, { paymentTerms: 'deferred' });
   }
   // A transition after the window that moves the held order out of DRAFT in the audit only.
   await audit(800, 'FILM_SUPPLY_ORDER_TRANSITIONED', orderIds.oldHeld, { status: 'ON_HOLD', holdReason: '確認待ち' });
@@ -144,6 +144,13 @@ describe('p7/queue M-2: the order screen follows the table, not the first 500 au
     expect(byCode.get('FSO-QWS-HELD-IN-WINDOW')!.hold?.reason).toBe('窓の中の理由');
     expect(byCode.get('FSO-QWS-RELEASED')!.hold ?? null).toBeNull();
     expect(byCode.get('FSO-QWS-DRIFT')!.hold ?? null).toBeNull();
+  });
+
+  it('admin: 支払条件 is the table value, not the stale one an audit row of the window recorded', async () => {
+    signedIn.role = 'admin';
+    signedIn.token = tokens.admin;
+    const workspace = await loadWorkspace(ids.project);
+    expect(workspace.filmOrders.find((order) => order.code === 'FSO-QWS-FILLER')!.paymentTerms).toBe('prepaid');
   });
 
   it('viewer: no deleted order, and the hold reason of the audit window is never shown to the role', async () => {
