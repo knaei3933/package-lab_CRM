@@ -9558,7 +9558,8 @@ export function createApp({
     // The latest event of that organization on the current revision is the
     // rejected APPROVE itself (a newer event — the replacement — removes the row).
     const latestVerification = (column: string) => sql.raw(`(select v.${column} from evidence_manual_verifications v where v.approval_event_id = artwork_approval_events.id order by v.recorded_at desc, v.id desc limit 1)`);
-    const rejectedRows = await db.select({
+    // p7/queue (review M-3): cut like every other kind — one row more is read, so a cut says `truncated` too.
+    const rejectedRows = capped(await db.select({
       ...orderColumns,
       eventId: artworkApprovalEvents.id,
       revisionId: artworkApprovalEvents.artworkRevisionId,
@@ -9583,7 +9584,7 @@ export function createApp({
         liveOrder
       ))
       .orderBy(asc(artworkApprovalEvents.recordedAt), asc(artworkApprovalEvents.id))
-      .limit(limit);
+      .limit(limit + 1));
     for (const row of rejectedRows) {
       const organization = row.organization as ApprovalOrganization;
       const organizationName = organization === 'customer' ? '顧客' : 'セブン化学';
