@@ -49,14 +49,14 @@ const DAY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 const CURSOR_TIMESTAMP = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:[+-]\d{2}(?::?\d{2})?)$/;
 const CURSOR_ENCODING = /^[A-Za-z0-9_-]+$/;
 
-/** A real calendar day, years 0001-9999 (a year of five digits cannot be written back by the driver). */
+/** A real calendar day, years 0001-9999: the four-digit pattern already excludes year 10000+, which the driver cannot write back. */
 export function parseSearchDay(value: string): string | null {
   const match = DAY_PATTERN.exec(value);
   if (!match) return null;
   const year = Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
-  if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1) return null;
+  if (year < 1 || month < 1 || month > 12 || day < 1) return null;
   const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
   const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]!;
   return day <= daysInMonth ? value : null;

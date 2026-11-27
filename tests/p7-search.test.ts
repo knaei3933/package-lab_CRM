@@ -107,9 +107,9 @@ beforeAll(async () => {
     from generate_series(1, ${ALPHA_ORDERS}) as n`);
   await insertOrder(id.beta, 'FSO-P7S-B-001', '2026-11-01T00:10:00.123456Z');
   await insertOrder(id.beta, 'FSO-P7S-B-002', '2026-11-01T00:11:00Z', 'ON_HOLD');
-  const goneOrder = await insertOrder(id.gone, 'FSO-P7S-GONE-1', '2026-11-01T00:12:00Z');
+  await insertOrder(id.gone, 'FSO-P7S-GONE-1', '2026-11-01T00:12:00Z');
   const deleted = await insertOrder(id.alpha, 'FSO-P7S-DELETED', '2026-11-01T00:13:00Z');
-  await db.execute(sql`update film_supply_orders set deleted_at = now() where id in (${deleted}, ${goneOrder})`);
+  await db.execute(sql`update film_supply_orders set deleted_at = now() where id = ${deleted}`);
   // literal wildcard characters, kept out of the A series
   await insertOrder(id.alpha, 'LIT-10%OFF', '2026-10-01T00:00:00Z');
   await insertOrder(id.alpha, 'LIT-10XOFF', '2026-10-01T00:01:00Z');
