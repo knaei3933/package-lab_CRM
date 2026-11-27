@@ -9,12 +9,12 @@ import { standardTerm } from '../lib/terms';
 import { ClearDrafts } from '../components/ClearDrafts';
 import { StatusBadge } from '../components/StatusBadge';
 import { callApi, loadSessionUser } from '../lib/api';
-import { liveMakerPapers, loadMakerPaperCleanup, loadMakerPoBoard, loadMakerPoDetail, loadPaymentGate, makerPoName, makerPoNumberOf, sendManualVerificationsFromAuditEvents, undisclosedSendDecisionEventIds, MAKER_PO_AUDIT_WINDOW } from '../lib/maker-po-data';
+import { liveMakerPapers, loadMakerPaperCleanup, loadMakerPoBoard, loadMakerPoDetail, loadPaymentGate, makerPoName, makerPoNumberOf, sendManualVerificationsFromAuditEvents, undisclosedSendDecisionEventIds } from '../lib/maker-po-data';
 import type { MakerPoEventRow } from '../lib/maker-po-data';
 import { buildOrderFlow, currentPaymentTerms, liveMakerPo, nextStepText, ORDER_STEPS, STEP_COUNT } from '../lib/order-flow';
 import { loadApprovalCard } from '../lib/approval-card';
 import { normalizeRole } from '../lib/permissions';
-import { knownStatus, labelLookup, loadApprovalGate } from '../lib/project-data';
+import { knownStatus, labelLookup, loadApprovalGate, loadRecords } from '../lib/project-data';
 import type { ApprovalGateView, AuditEventView } from '../lib/project-data';
 import { newOrderPath, orderPath, projectPath } from '../lib/project-route';
 import { paymentTermsText } from '../lib/decision-facts';
@@ -38,6 +38,7 @@ import { DesignChangeForms } from '../components/DesignChangeForms';
 import { approvalHistoryKeys, changeEvidenceChoices, printingStartedOrderIds } from '../lib/change-request';
 import { designsOf } from '../lib/order-flow';
 import { FocusOnMount } from '../components/FocusOnMount';
+import { RecordsTruncatedNote } from '../components/RecordsTruncatedNote';
 
 /** States in which the approval gate (designs, 押印 slots, pending checks) is read. */
 const GATE_STATES = new Set(['ARTWORK_RECEIVED', 'PROOF_READY', 'APPROVAL_PENDING', 'DUAL_APPROVED', 'MAKER_PO_READY']);
@@ -50,6 +51,9 @@ const GATE_STATES = new Set(['ARTWORK_RECEIVED', 'PROOF_READY', 'APPROVAL_PENDIN
  * operation hides in a <details>; the lists (/p/{案件}/orders …) remain for the
  * rest. Every write still goes through the API, which decides it.
  */
+/** The history timeline reads the project's newest rows only (a history, not a source of the order's facts). */
+const ACTIVITY_WINDOW = 500;
+
 export async function OrderDetailScreen({
   projectId,
   projectCode,
@@ -59,11 +63,11 @@ export async function OrderDetailScreen({
   const [user, board, makerAudit, activity] = await Promise.all([
     loadSessionUser(),
     loadMakerPoBoard(projectId),
+    // p7/search R06: the representative's send decisions are read from their table (the records read), not
+    // from the first 200 maker_po_event audit rows.
+    loadRecords(projectId),
     callApi<{ events: AuditEventView[] }>(
-      `/api/projects/${encodeURIComponent(projectId)}/audit-history?entityType=maker_po_event&limit=${MAKER_PO_AUDIT_WINDOW}`
-    ),
-    callApi<{ events: AuditEventView[] }>(
-      `/api/projects/${encodeURIComponent(projectId)}/audit-history?limit=500&order=desc&excludeAction=DOCUMENT_VERSION_VIEWED,DOCUMENT_VERSION_DOWNLOADED`
+      `/api/projects/${encodeURIComponent(projectId)}/audit-history?limit=${ACTIVITY_WINDOW}&order=desc&excludeAction=DOCUMENT_VERSION_VIEWED,DOCUMENT_VERSION_DOWNLOADED`
     )
   ]);
   if (!user) return null;
@@ -114,7 +118,7 @@ export async function OrderDetailScreen({
     // the 支払条件 or the maker-paper chain.
     loadPaymentGate(order.id)
   ]);
-  const auditRows = makerAudit.ok && makerAudit.data && Array.isArray(makerAudit.data.events) ? makerAudit.data.events : [];
+  const auditRows = makerAudit.byType.get('maker_po_event') ?? [];
   const settled = new Set<string>([
     ...sendManualVerificationsFromAuditEvents(auditRows).map((verification) => verification.makerPoEventId),
     ...undisclosedSendDecisionEventIds(auditRows)
@@ -215,6 +219,7 @@ export async function OrderDetailScreen({
       : [])
   ];
   const currentStep = flow.current ? ORDER_STEPS[flow.current - 1] : null;
+  const activityWindowFull = activity.ok && Array.isArray(activity.data?.events) && (activity.data?.events.length ?? 0) >= ACTIVITY_WINDOW;
   const records = (activity.ok && activity.data && Array.isArray(activity.data.events) ? activity.data.events : [])
     .filter((event) => event.entityId === order.id || event.afterState?.filmSupplyOrderId === order.id
       || (maker && (event.entityId === maker.id || event.afterState?.makerPurchaseOrderId === maker.id)))
@@ -234,6 +239,7 @@ export async function OrderDetailScreen({
           <li aria-current="page" translate="no">{order.code}</li>
         </ol>
       </nav>
+      <RecordsTruncatedNote workspace={workspace} />
       <header className="p1-order-head">
         <div className="p1-order-title-row">
           {/* p5 R9: after the wizard (?started=1) the heading takes the focus (it was left on <body>). */}
@@ -344,7 +350,13 @@ export async function OrderDetailScreen({
         <h2 id="records-title" className="p1-section-title">記録（新しい順）</h2>
         {user.role === 'staff' ? <p className="p1-note" data-memo-note="staff">{MEMO_ADMIN_ONLY_NOTE}</p> : null}
         {records.length === 0 ? (
-          <p className="p1-muted">{activity.ok ? 'この発注の記録はまだありません。' : '記録を読み込めませんでした。'}</p>
+          <p className="p1-muted">{!activity.ok
+            ? '記録を読み込めませんでした。'
+            // The timeline is a history over the project's newest 500 audit rows; when that window is full, an order
+            // with no row in it is not an order with no record (the facts above come from the tables, not from here).
+            : activityWindowFull
+              ? 'この発注の記録は、新しい順の直近500件の中にありません。それより前にある可能性があります。'
+              : 'この発注の記録はまだありません。'}</p>
         ) : (
           <ol className="p1-record-list">
             {records.map((event) => (

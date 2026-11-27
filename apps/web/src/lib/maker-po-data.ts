@@ -1,7 +1,7 @@
 import { callApi } from './api';
 import { FILM_ORDER_CANCELLATION_STATE, isFilmOrderPastMakerAcceptance, isFrozenFilmOrderStatus } from '@kanei/core';
 import type { FilmOrderStatus } from '@kanei/core';
-import { knownStatus, loadWorkspace } from './project-data';
+import { knownStatus, loadRecords, loadWorkspace } from './project-data';
 import type { AuditEventView, FilmSupplyOrderView, Workspace } from './project-data';
 
 /**
@@ -937,11 +937,11 @@ export async function loadMakerPaperCleanup(
   let audit: AuditEventView[] | null = [];
   let auditComplete = true;
   if (needsAudit) {
-    const result = await callApi<{ events: AuditEventView[] }>(
-      `/api/projects/${encodeURIComponent(projectId)}/audit-history?entityType=maker_po_event&limit=${MAKER_PO_AUDIT_WINDOW}`
-    );
-    audit = result.ok && result.data && Array.isArray(result.data.events) ? result.data.events : null;
-    auditComplete = audit !== null && audit.length < MAKER_PO_AUDIT_WINDOW;
+    // p7/search R06: the decisions (and the cancellation flags) come from the records read — their table,
+    // not the first 200 maker_po_event audit rows. Incomplete only when the read itself was cut at its cap.
+    const records = await loadRecords(projectId);
+    audit = records.error === null ? records.byType.get('maker_po_event') ?? [] : null;
+    auditComplete = audit !== null && !records.truncated.includes('maker_po_event');
   }
   const verifications = sendManualVerificationsFromAuditEvents(audit ?? []);
   const flags = cancellationAcknowledgementFlags(audit ?? []);

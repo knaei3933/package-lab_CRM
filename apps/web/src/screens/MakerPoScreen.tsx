@@ -83,6 +83,7 @@ import {
 } from '../lib/vocabulary';
 import type { Choice } from '../lib/types';
 import { acknowledgeMakerPoCancellationAction, cancelMakerPoAction } from '../app/maker-po/actions';
+import { RecordsTruncatedNote } from '../components/RecordsTruncatedNote';
 
 /** P0 review M1: shown in place of the approval form when the 支払条件 could not be read. */
 const APPROVAL_HELD_NO_TERMS = EXPECTED_TERMS_MISSING_MESSAGE;
@@ -193,6 +194,7 @@ export async function MakerPoScreen({ projectId, projectCode }: ProjectScreenPro
           </p>
         ) : null}
         {board.workspace.error ? <div className="ui-info">{board.workspace.error}</div> : null}
+        <RecordsTruncatedNote workspace={board.workspace} />
       </header>
 
       <MakerPoCreateSection

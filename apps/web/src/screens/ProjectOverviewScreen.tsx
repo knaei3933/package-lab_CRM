@@ -24,6 +24,7 @@ import { newOrderPath, projectPath } from '../lib/project-route';
 import { failedRepresentativeQueue, loadRepresentativeQueue } from '../lib/representative-queue';
 import type { ProjectScreenProps } from './screen-props';
 import { orderScreenRefused } from '../lib/order-lookup';
+import { RecordsTruncatedNote } from '../components/RecordsTruncatedNote';
 
 /** The representative's waiting decisions in every project but the open one (UI batch E F-23). */
 async function representativeQueueFor(openProjectId: string | null) {
@@ -75,6 +76,7 @@ export async function ProjectOverviewScreen({ projectId, projectCode, projectSta
           <Heading level={1}>{projectName ?? projectCode}</Heading>
           {archived ? <ProjectArchivedBanner /> : null}
           {workspace.error ? <Banner status="error" title={workspace.error} /> : null}
+          <RecordsTruncatedNote workspace={workspace} />
         </VStack>
 
         {lifecycleVisible && projectStatus ? (

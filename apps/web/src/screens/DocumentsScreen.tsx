@@ -18,6 +18,7 @@ import {
 } from '../lib/vocabulary';
 import { HIDDEN_BY_ROLE_LABEL, HIDDEN_BY_ROLE_SHORT } from '../lib/redaction';
 import { documentDownloadHref, downloadRefusalMessage } from '../lib/document-download';
+import { RecordsTruncatedNote } from '../components/RecordsTruncatedNote';
 
 
 /** UI batch A: per-screen tab title (layout template adds 「｜KANEI CRM」). */
@@ -60,6 +61,7 @@ export async function DocumentsScreen(props: ProjectScreenProps & {
           承認と納品確認で引用するのは、ここで登録した書類のバージョンです。
         </p>
         {workspace.error ? <div className="ui-info">{workspace.error}</div> : null}
+        <RecordsTruncatedNote workspace={workspace} />
         {downloadNotice ? <div className="ui-info" role="alert">{downloadNotice}</div> : null}
       </header>
 

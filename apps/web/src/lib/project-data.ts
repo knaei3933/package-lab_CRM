@@ -550,6 +550,8 @@ export interface Workspace {
   filmOrderPage: FilmSupplyOrderView[];
   filmOrderPagination: FilmOrderPagination;
   filmOrderPageError: string | null;
+  /** p7/search R06: entity types the records read cut at its per-type cap (the lists above are then not complete). */
+  recordsTruncated: string[];
   fillingOrders: FillingOrderView[];
   sevenPurchaseOrders: SevenPurchaseOrderView[];
   documents: DocumentView[];
@@ -619,6 +621,37 @@ async function loadEvents(
   }
   return { events: Array.isArray(result.data.events) ? result.data.events : [], error: null };
 }
+
+export interface RecordsRead {
+  /** Audit-event-shaped records by entity type (the entities' current state, role-shaped by the API). */
+  byType: Map<string, AuditEventView[]>;
+  /** Entity types the API read only up to its per-type cap: the list is not complete. */
+  truncated: string[];
+  error: string | null;
+}
+
+/** p7/search R06: one read of the project's entity tables, role-shaped exactly like the audit history. */
+async function readRecords(projectId: string): Promise<RecordsRead> {
+  const result = await callApi<{ events?: AuditEventView[]; truncated?: unknown }>(
+    `/api/projects/${encodeURIComponent(projectId)}/records`
+  );
+  const byType = new Map<string, AuditEventView[]>();
+  if (!result.ok || !result.data || !Array.isArray(result.data.events)) {
+    return { byType, truncated: [], error: result.error ?? `記録が取得できませんでした（${result.status}）。` };
+  }
+  for (const event of result.data.events) {
+    if (typeof event?.entityType !== 'string') continue;
+    const list = byType.get(event.entityType);
+    if (list) list.push(event); else byType.set(event.entityType, [event]);
+  }
+  const truncated = Array.isArray(result.data.truncated)
+    ? result.data.truncated.filter((type): type is string => typeof type === 'string')
+    : [];
+  return { byType, truncated, error: null };
+}
+
+/** One read per request: the workspace and the order screen's decisions share it. */
+export const loadRecords = cache(readRecords);
 
 /** Turns the status-labels surface into a lookup that never invents a label. */
 export function labelLookup(
@@ -732,41 +765,39 @@ export async function loadWorkspace(
   // P2 R30: the order list (delivery dates) is read beside the audit replay.
   const filmOrderListRead = loadFilmOrderList(projectId);
   const filmOrderPageRead = loadFilmOrderPage(projectId, options.filmOrderCursor);
-  const [projectResult, labelResult, sessionUser, filmOrderEvents, filmLineEvents, fillingOrderEvents, fillingLineEvents, poEvents, documentEvents, versionEvents, revisionEvents, approvalEvents, filmDeliveryEvents, fillingDeliveryEvents, confirmationEvents, readinessEvents] =
+  // p7/search R06: the project's records come from the entity tables (GET /api/projects/:id/records), not from
+  // the first 500 audit rows of each entity type. Only the payment-terms history of an order (a history, not
+  // a fact the screens depend on) is still read from the audit history, narrowed to that one action.
+  const [projectResult, labelResult, sessionUser, recordsRead, paymentTermsEvents] =
     await Promise.all([
       loadProject(projectId),
       loadLabels(),
       loadSessionUser(),
-      loadEvents(projectId, 'film_supply_order'),
-      loadEvents(projectId, 'film_supply_order_line'),
-      loadEvents(projectId, 'filling_order'),
-      loadEvents(projectId, 'filling_order_line'),
-      loadEvents(projectId, 'seven_purchase_order'),
-      loadEvents(projectId, 'document'),
-      loadEvents(projectId, 'document_version', ['DOCUMENT_VERSION_UPLOADED']),
-      loadEvents(projectId, 'artwork_revision'),
-      loadEvents(projectId, 'artwork_approval_event'),
-      loadEvents(projectId, 'film_delivery'),
-      loadEvents(projectId, 'filling_delivery'),
-      loadEvents(projectId, 'delivery_confirmation'),
-      loadEvents(projectId, 'commission_readiness')
+      loadRecords(projectId),
+      loadEvents(projectId, 'film_supply_order', ['FILM_SUPPLY_ORDER_PAYMENT_TERMS_UPDATED'])
     ]);
+  const recordsOf = (entityType: string): { events: AuditEventView[]; error: string | null } =>
+    ({ events: recordsRead.byType.get(entityType) ?? [], error: recordsRead.error });
+  const filmOrderEvents = {
+    events: [...recordsOf('film_supply_order').events, ...paymentTermsEvents.events],
+    error: recordsRead.error ?? paymentTermsEvents.error
+  };
+  const filmLineEvents = recordsOf('film_supply_order_line');
+  const fillingOrderEvents = recordsOf('filling_order');
+  const fillingLineEvents = recordsOf('filling_order_line');
+  const poEvents = recordsOf('seven_purchase_order');
+  const documentEvents = recordsOf('document');
+  const versionEvents = recordsOf('document_version');
+  const revisionEvents = recordsOf('artwork_revision');
+  const approvalEvents = recordsOf('artwork_approval_event');
+  const filmDeliveryEvents = recordsOf('film_delivery');
+  const fillingDeliveryEvents = recordsOf('filling_delivery');
+  const confirmationEvents = recordsOf('delivery_confirmation');
+  const readinessEvents = recordsOf('commission_readiness');
 
   const firstError = projectResult.error
     ?? labelResult.error
-    ?? filmOrderEvents.error
-    ?? filmLineEvents.error
-    ?? fillingOrderEvents.error
-    ?? fillingLineEvents.error
-    ?? poEvents.error
-    ?? documentEvents.error
-    ?? versionEvents.error
-    ?? revisionEvents.error
-    ?? approvalEvents.error
-    ?? filmDeliveryEvents.error
-    ?? fillingDeliveryEvents.error
-    ?? confirmationEvents.error
-    ?? readinessEvents.error;
+    ?? filmOrderEvents.error;
 
   // ---- film supply orders: create + transition replay (latest status wins).
   const filmLines = readLines(filmLineEvents.events, 'filmSupplyOrderId');
@@ -872,10 +903,9 @@ export async function loadWorkspace(
       }
     }
   }
+  const filmLineOwners = lineOwnerIds(filmLineEvents.events);
   for (const order of filmOrders.values()) {
-    order.lines = [...filmLines.values()].filter((line) =>
-      isLineOfOrder(filmLineEvents.events, line.id, order.id)
-    );
+    order.lines = [...filmLines.values()].filter((line) => filmLineOwners.get(line.id)?.has(order.id) === true);
     order.lineCount = order.lines.length > 0 ? order.lines.length : order.lineCount;
   }
 
@@ -896,10 +926,9 @@ export async function loadWorkspace(
       createdAt: event.occurredAt
     });
   }
+  const fillingLineOwners = lineOwnerIds(fillingLineEvents.events);
   for (const order of fillingOrders.values()) {
-    order.lines = [...fillingLines.values()].filter((line) =>
-      isLineOfOrder(fillingLineEvents.events, line.id, order.id)
-    );
+    order.lines = [...fillingLines.values()].filter((line) => fillingLineOwners.get(line.id)?.has(order.id) === true);
     order.lineCount = order.lines.length > 0 ? order.lines.length : order.lineCount;
   }
 
@@ -1146,6 +1175,7 @@ export async function loadWorkspace(
     filmOrderPage,
     filmOrderPagination: filmOrderPageResult.page?.pagination ?? { hasMore: false, nextCursor: null },
     filmOrderPageError,
+    recordsTruncated: recordsRead.truncated,
     fillingOrders: [...fillingOrders.values()],
     sevenPurchaseOrders: [...sevenPurchaseOrders.values()],
     documents: [...documents.values()],
@@ -1191,19 +1221,26 @@ function toDeliveryView(
 /**
  * Line events carry the parent order id in afterState (and in requestMetadata).
  * Matching through the events keeps the pairing exact even when only the
- * metadata recorded it.
+ * metadata recorded it. One pass builds line id → the order ids its FIRST event names
+ * (the pairing the per-line scan used), so a project with thousands of lines is not
+ * rescanned for every order.
  */
-function isLineOfOrder(events: AuditEventView[], lineId: string, orderId: string): boolean {
+function lineOwnerIds(events: AuditEventView[]): Map<string, Set<string>> {
+  const owners = new Map<string, Set<string>>();
   for (const event of events) {
-    if (event.entityId !== lineId) continue;
+    if (owners.has(event.entityId)) continue;
     const after = state(event.afterState);
     const metadata = state(event.requestMetadata);
-    return text(after, 'filmSupplyOrderId') === orderId
-      || text(after, 'fillingOrderId') === orderId
-      || text(metadata, 'filmSupplyOrderId') === orderId
-      || text(metadata, 'fillingOrderId') === orderId;
+    const ids = new Set<string>();
+    for (const value of [
+      text(after, 'filmSupplyOrderId'), text(after, 'fillingOrderId'),
+      text(metadata, 'filmSupplyOrderId'), text(metadata, 'fillingOrderId')
+    ]) {
+      if (value !== null) ids.add(value);
+    }
+    owners.set(event.entityId, ids);
   }
-  return false;
+  return owners;
 }
 
 interface RawDesignGate {

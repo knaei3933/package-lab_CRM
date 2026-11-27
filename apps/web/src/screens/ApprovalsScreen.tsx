@@ -28,6 +28,7 @@ import { HIDDEN_BY_ROLE_LABEL, HIDDEN_BY_ROLE_SHORT } from '../lib/redaction';
 import { PendingVerificationSection } from '../components/EvidenceVerificationSection';
 import { liveMakerPapers, withDisplayNumbers } from '../lib/maker-po-data';
 import type { MakerPoViewRow } from '../lib/maker-po-data';
+import { RecordsTruncatedNote } from '../components/RecordsTruncatedNote';
 
 
 /** UI batch A: per-screen tab title (layout template adds 「｜KANEI CRM」). */
@@ -99,6 +100,7 @@ export async function ApprovalsScreen({ projectId, projectCode }: ProjectScreenP
           書類バージョンを引用して記録します。どちらの組織が先でも構いません。
         </p>
         {workspace.error ? <div className="ui-info">{workspace.error}</div> : null}
+        <RecordsTruncatedNote workspace={workspace} />
       </header>
 
       {orderIds.length === 0 ? (

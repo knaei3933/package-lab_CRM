@@ -20,6 +20,7 @@ import { shortId } from '../lib/short-id';
 import type { DeliveryView } from '../lib/project-data';
 import { HIDDEN_BY_ROLE_LABEL } from '../lib/redaction';
 import { formatTimestamp, READINESS_BLOCKING_LABELS, unitChoices, VERIFICATION_STATUS_LABELS } from '../lib/vocabulary';
+import { RecordsTruncatedNote } from '../components/RecordsTruncatedNote';
 
 
 /** UI batch A: per-screen tab title (layout template adds 「｜KANEI CRM」). */
@@ -106,6 +107,7 @@ export async function DeliveriesScreen({ projectId, projectCode }: ProjectScreen
           セブン化学発注書の本登録がそろったとき、手数料計算の準備が整います（{readinessStateLabel('READY')}）。
         </p>
         {workspace.error ? <div className="ui-info">{workspace.error}</div> : null}
+        <RecordsTruncatedNote workspace={workspace} />
       </header>
 
       <div className="ui-card">

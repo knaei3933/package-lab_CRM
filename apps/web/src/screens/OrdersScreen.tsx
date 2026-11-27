@@ -42,6 +42,7 @@ import { formatTimestamp, unitChoices, VERIFICATION_STATUS_LABELS } from '../lib
 import { formatQuantityWithUnit } from '../lib/number-format';
 import { Bilingual } from '../components/Bilingual';
 import { EXPORT_TIME_LIMIT_HELP, exportHref, exportRefusalMessage } from '../lib/export-download';
+import { RecordsTruncatedNote } from '../components/RecordsTruncatedNote';
 
 
 /** UI batch A: per-screen tab title (layout template adds 「｜KANEI CRM」). */
@@ -102,6 +103,7 @@ export async function OrdersScreen({ projectId, projectCode, filmOrderCursor, ex
           <TechDetails context="案件ID">{projectId}</TechDetails>
         )}
         {workspace.error ? <Banner status="error" title={workspace.error} /> : null}
+        <RecordsTruncatedNote workspace={workspace} />
         {/* P4 §0: the other read-only lists (not in the menu any more). */}
         <nav className="p4w2-lists" aria-label="ほかの一覧（閲覧）">
           {READ_ONLY_LISTS.filter((list) => openableHrefsForRole(role).includes(list.href))
