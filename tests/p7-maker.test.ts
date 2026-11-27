@@ -303,9 +303,33 @@ describe('PATCH /api/maker-accounts/:accountId/activation (stop / resume)', () =
     expect((await dbAccount(created.id)).updated_at).toEqual(before.updated_at);
   });
 
+  /**
+   * Hold the account row with an open transaction, fire three writes, and release only when all of
+   * them are waiting on a lock: whether the route took the row lock FOR UPDATE then decides the result
+   * (without it, all three read the old state and each writes its own audit row).
+   */
+  async function threeWritesBehindALock(accountId: string, requests: Array<() => Promise<{ status: number; body: any }>>) {
+    const holder = await pool.connect();
+    try {
+      await holder.query('begin');
+      await holder.query('select id from accounts where id = $1 for update', [accountId]);
+      const pending = requests.map((request) => request());
+      const deadline = Date.now() + 8_000;
+      for (;;) {
+        const { rows } = await pool.query("select count(*)::int as n from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and pid <> pg_backend_pid()");
+        if (rows[0].n >= requests.length || Date.now() > deadline) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      await holder.query('commit');
+      return await Promise.all(pending);
+    } finally {
+      holder.release();
+    }
+  }
+
   it('three parallel stops: one stops it (changed true), the others change nothing, one audit row', async () => {
     const created = await createMaker();
-    const answers = await Promise.all([1, 2, 3].map((n) => patch('admin', activationUrl(created.id), { isActive: false }, `mk-par-${tag()}-${n}`)));
+    const answers = await threeWritesBehindALock(created.id, [1, 2, 3].map((n) => () => patch('admin', activationUrl(created.id), { isActive: false }, `mk-par-${tag()}-${n}`)));
     expect(answers.map((answer) => answer.status)).toEqual([200, 200, 200]);
     expect(answers.filter((answer) => answer.body.changed === true)).toHaveLength(1);
     expect(answers.filter((answer) => answer.body.changed === false)).toHaveLength(2);
@@ -316,10 +340,11 @@ describe('PATCH /api/maker-accounts/:accountId/activation (stop / resume)', () =
   it('three parallel renames to the same new name: one writes the audit row, the others change nothing', async () => {
     const created = await createMaker();
     const name = `合成MK並行${tag()}`;
-    const answers = await Promise.all([1, 2, 3].map((n) => patch('admin', identityUrl(created.id), { name }, `mk-ren-${tag()}-${n}`)));
+    const answers = await threeWritesBehindALock(created.id, [1, 2, 3].map((n) => () => patch('admin', identityUrl(created.id), { name }, `mk-ren-${tag()}-${n}`)));
     expect(answers.map((answer) => answer.status)).toEqual([200, 200, 200]);
     expect(answers.filter((answer) => answer.body.changed === true)).toHaveLength(1);
     expect(await auditRows(created.id, 'MAKER_ACCOUNT_IDENTITY_UPDATED')).toHaveLength(1);
+    expect((await dbAccount(created.id)).name).toBe(name);
   });
 
   it('a stopped maker cannot become a new project (422 PROJECT_ACCOUNT_INVALID); resuming it allows it again', async () => {
