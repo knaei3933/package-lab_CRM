@@ -25,6 +25,10 @@ import { PROFILE_FIELDS, PROFILE_PARSERS, type ProfileField } from './partner-pr
  * - PATCH /api/partner-accounts/:accountId/identity     { name, externalCode } → 200, PARTNER_IDENTITY_UPDATED
  * - PATCH /api/partner-accounts/:accountId/activation   { isActive } → 200, PARTNER_ACTIVATION_UPDATED
  * - GET   /api/partner-accounts/history                 the recent audit rows of these accounts (admin only)
+ * p7/seven (go-live rehearsal F1: an empty production database had no way to get its セブン化学 row):
+ * - POST  /api/partner-accounts/seven                   create THE セブン化学 account (role seven) once → 201, SEVEN_ACCOUNT_CREATED;
+ *                                                       409 SEVEN_ACCOUNT_EXISTS while a non-deleted セブン化学 row exists (active or stopped).
+ *   Same fields, checks and audit shape as the customer creation. Creation only: no edit / stop path for セブン化学.
  * All three are admin only (`partner_account:manage`): an address and a telephone number are company
  * information the other roles never read (the GET answers and every audit view keep them back).
  *
@@ -41,8 +45,11 @@ export interface P5RouteDeps {
   recordAuditEvent: (writer: Pick<AppDatabase, 'insert'>, input: AuditInput) => Promise<void>;
 }
 
-/** P7: customers are created here; the セブン化学 account stays a fixed master row. */
+/** P7: customers are created here; the セブン化学 account has its own once-only route (p7/seven). */
 const CREATABLE_ROLE = 'end_customer' as const;
+const SEVEN_ROLE = 'seven' as const;
+/** pg_advisory_xact_lock key space of the セブン化学 creation (user creation uses 215470, login 215468/215469). */
+const SEVEN_CREATE_LOCK = 215471;
 /** This batch changes only customers; セブン化学 and makers stay on their existing paths. */
 const CUSTOMER_ROLE = CREATABLE_ROLE;
 
@@ -193,7 +200,7 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
   });
 
   // ---- P7: create a customer, edit its postal code / address / telephone, read the history.
-  const PARTNER_ACTIONS = ['PARTNER_ACCOUNT_CREATED', 'PARTNER_PROFILE_UPDATED', 'PARTNER_IDENTITY_UPDATED', 'PARTNER_ACTIVATION_UPDATED', 'PARTNER_CONTACT_EMAIL_UPDATED'] as const;
+  const PARTNER_ACTIONS = ['PARTNER_ACCOUNT_CREATED', 'SEVEN_ACCOUNT_CREATED', 'PARTNER_PROFILE_UPDATED', 'PARTNER_IDENTITY_UPDATED', 'PARTNER_ACTIVATION_UPDATED', 'PARTNER_CONTACT_EMAIL_UPDATED'] as const;
 
   function profileInvalid(context: any, field: ProfileField, message: string) {
     return reply(context, { error: message, code: 'PARTNER_PROFILE_INVALID', field }, 422);
@@ -267,6 +274,85 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
       }
       throw error;
     }
+    return reply(context, {
+      id: row.id, name, role: row.role, externalCode, contactEmail: null,
+      postalCode: row.postalCode, address: row.address, phone: row.phone, isActive: true, projectCodes: []
+    }, 201);
+  });
+
+  /**
+   * p7/seven: the セブン化学 account, once. Fields, normalisation and 422s are the customer creation's
+   * (name ≤ 200 code points, optional code ≤ 64, postal code 7 digits, address ≤ 300, phone; NUL and
+   * control/format characters refused). One transaction-scoped advisory lock serialises every creation
+   * attempt, so two or more requests sent at the same time give one row: the first commits, the rest
+   * read it after the lock and answer 409. A stopped or later-renamed row still counts (there is one
+   * セブン化学); only a soft-deleted row (no path in the app) does not.
+   */
+  app.post('/api/partner-accounts/seven', async (context) => {
+    const auth = await authorize(context, 'partner_account:manage');
+    if (!auth.ok) return auth.response;
+    const body = await context.req.json().catch(() => null) as Record<string, unknown> | null;
+    const nameInvalid = () => reply(context, { error: 'セブン化学の名前（200 文字まで）を入力してください', code: 'PARTNER_ACCOUNT_INVALID', field: 'name' }, 422);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return nameInvalid();
+    const name = typeof body.name === 'string' ? body.name.replace(/\s+/g, ' ').trim() : '';
+    if (name.length === 0 || [...name].length > 200 || hasUnsafePostgresText(name) || /[\p{Cc}\p{Cf}]/u.test(name)) return nameInvalid();
+    const rawCode = body.externalCode;
+    const externalCode = rawCode === undefined || rawCode === null || rawCode === ''
+      ? null
+      : typeof rawCode === 'string' && rawCode.trim().length > 0 && rawCode.trim().length <= 64 && !hasUnsafePostgresText(rawCode) && !/[\p{Cc}\p{Cf}]/u.test(rawCode)
+        ? rawCode.trim()
+        : undefined;
+    if (externalCode === undefined) {
+      return reply(context, { error: '取引先コードは 64 文字までで入力してください', code: 'PARTNER_ACCOUNT_INVALID', field: 'externalCode' }, 422);
+    }
+    const profile = parseProfile(body, PROFILE_FIELDS);
+    if (!profile.ok) return profileInvalid(context, profile.field, profile.message);
+    const outcome = await db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(${SEVEN_CREATE_LOCK}, 1)`);
+      const [existing] = await tx.select({ id: accounts.id }).from(accounts)
+        .where(and(eq(accounts.role, SEVEN_ROLE), isNull(accounts.deletedAt))).limit(1);
+      if (existing) return { exists: true as const };
+      if (externalCode !== null) {
+        const [sameCode] = await tx.select({ id: accounts.id }).from(accounts).where(eq(accounts.externalCode, externalCode)).limit(1);
+        if (sameCode) return { duplicateCode: true as const };
+      }
+      // Taken after the lock, so the audit time is the order the creation was applied in.
+      const now = new Date();
+      const row = {
+        id: uuidv7(now), name, role: SEVEN_ROLE, externalCode, contactEmail: null as string | null,
+        postalCode: profile.values.postalCode ?? null, address: profile.values.address ?? null, phone: profile.values.phone ?? null,
+        isActive: true, createdAt: now, updatedAt: now
+      };
+      await tx.insert(accounts).values(row);
+      await recordAuditEvent(tx, {
+        projectId: null,
+        actorUserId: auth.user.id,
+        action: 'SEVEN_ACCOUNT_CREATED',
+        entityType: 'account',
+        entityId: row.id,
+        afterState: { id: row.id, name, role: row.role, externalCode, postalCode: row.postalCode, address: row.address, phone: row.phone },
+        occurredAt: now,
+        requestMetadata: { operation: 'partner_account:manage' }
+      });
+      return { row };
+    }).catch((error) => {
+      // The unique constraints stay the last defence (external_code, (name, role)).
+      if (postgresCode(error) === '23505') {
+        const constraint = String((error as { cause?: { constraint?: string } }).cause?.constraint ?? (error as { constraint?: string }).constraint ?? '');
+        return /external_code/.test(constraint) ? { duplicateCode: true as const } : { exists: true as const };
+      }
+      throw error;
+    });
+    if ('exists' in outcome) {
+      return reply(context, {
+        error: 'セブン化学はすでに登録されています。2 つめは登録できません。一覧で確認してください',
+        code: 'SEVEN_ACCOUNT_EXISTS'
+      }, 409);
+    }
+    if ('duplicateCode' in outcome) {
+      return reply(context, { error: 'この取引先コードはすでに使われています', code: 'PARTNER_ACCOUNT_DUPLICATE', field: 'externalCode' }, 409);
+    }
+    const { row } = outcome;
     return reply(context, {
       id: row.id, name, role: row.role, externalCode, contactEmail: null,
       postalCode: row.postalCode, address: row.address, phone: row.phone, isActive: true, projectCodes: []

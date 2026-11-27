@@ -344,6 +344,10 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
   // ---- P7 users: representative-only account lifecycle
   USER_NOT_FOUND: '利用者が見つかりません',
   USER_LOGIN_NAME_EXISTS: 'このログイン名はすでに使われています。別のログイン名を入力してください',
+  // ---- p7/seven: the セブン化学 account (once) and the own-password change
+  SEVEN_ACCOUNT_EXISTS: 'セブン化学はすでに登録されています。2 つめは登録できません',
+  CURRENT_PASSWORD_REQUIRED: 'いまのパスワードを入力してください',
+  CURRENT_PASSWORD_INCORRECT: 'いまのパスワードが正しくありません',
   USER_ONE_TIME_KEY_FORBIDDEN: 'はじめのパスワードは一度だけ表示します。画面からもう一度新しい操作として送ってください',
   USER_ADMIN_TARGET_FORBIDDEN: '代表者の停止・役割変更はこの画面では行えません',
   USER_SELF_DEACTIVATION_FORBIDDEN: '自分自身は停止できません',

@@ -165,7 +165,7 @@ import {
   writeStoredFile,
   type DocumentContentCheck
 } from './document-storage.js';
-import { hashPassword, verifyPassword } from './password.js';
+import { generateInitialPassword, hashPassword, verifyPassword } from './password.js';
 import {
   LOGIN_FAILURE_LIMIT,
   LOGIN_FAILURE_WINDOW_MS,
@@ -294,6 +294,8 @@ function decodeFilmOrderCursor(value: string): FilmOrderCursor | null {
 }
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+/** p7/seven: the signed-in person's own password change. */
+const OWN_PASSWORD_PATH = '/api/me/password';
 // A syntactically valid scrypt record for the fixed decoy password. It is not
 // an account credential and cannot authenticate; verification is only timing
 // filler for unknown usernames.
@@ -1040,6 +1042,8 @@ export function createApp({
     // would show the same secret again, even with no-store on the HTTP answer.
     // Authentication and role errors still take their normal path, without
     // filling the idempotency store.
+    // p7/seven: the own-password change answers a new one-time password too; the route itself refuses the key.
+    if (context.req.path === OWN_PASSWORD_PATH) return next();
     if (/^\/api\/users(?:\/[^/]+)?\/(?:password-reset)?$/.test(context.req.path) || context.req.path === '/api/users') {
       const user = await getSessionUser(context.req.raw, db);
       if (user && canPerform(toActor(user), 'user_account:manage', 'F1').allowed) {
@@ -1263,6 +1267,76 @@ export function createApp({
     }
   });
 
+  /**
+   * The login lock (identity = login name + client address, and the forwarded source when a trusted
+   * proxy is configured). Shared by the login and by p7/seven's own-password change, so a wrong
+   * current password counts exactly like a wrong login password, in the same bucket: a session thief
+   * cannot use the change form to guess the password past the login lock. Call inside a transaction.
+   */
+  async function loginGuardGate(tx: Pick<AppDatabase, 'execute' | 'select'>, input: {
+    enforceSourceLimit: boolean; sourceEntityId: string; guardEntityId: string; remoteAddress: string; now: Date;
+  }): Promise<{ locked: true; retryAfterSeconds: number } | { locked: false; sourceFailureCount: number; identityFailureCount: number }> {
+    const { enforceSourceLimit, sourceEntityId, guardEntityId, remoteAddress, now } = input;
+    let sourceFailures: Array<{ occurredAt: Date; entityId: string }> = [];
+    if (enforceSourceLimit) {
+      // Only a trusted forwarded source rotates identities; serialize the
+      // source first so username rotation cannot bypass its count.
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${sourceEntityId}, 215469))`);
+        const sourceEvents = await tx.select({
+        action: auditEvents.action,
+        occurredAt: auditEvents.occurredAt,
+        entityId: auditEvents.entityId
+      }).from(auditEvents)
+        .where(and(
+          eq(auditEvents.entityType, 'login_guard'),
+          sql`${auditEvents.occurredAt} > now() - interval '${sql.raw(String(Math.round(LOGIN_FAILURE_WINDOW_MS / 1000)))} seconds'`,
+          sql`${auditEvents.requestMetadata} ->> 'remoteAddress' = ${remoteAddress}`
+        ))
+        .orderBy(desc(auditEvents.occurredAt), desc(auditEvents.id));
+      const sourceResetAt = sourceEvents
+        .filter((event) => event.action === 'LOGIN_GUARD_RESET' && event.entityId === sourceEntityId)
+        .map((event) => event.occurredAt)
+        .sort((left, right) => right.getTime() - left.getTime())[0];
+      sourceFailures = sourceEvents.filter((event) =>
+        event.action === 'LOGIN_FAILED'
+        && (!sourceResetAt || event.occurredAt > sourceResetAt)
+      );
+      if (sourceFailures.length >= LOGIN_IP_FAILURE_LIMIT) {
+        const ipLatest = sourceFailures[0]?.occurredAt ?? now;
+        const ipRetry = ipLatest.getTime() + loginIpDelayDurationMs(sourceFailures.length) - now.getTime();
+        if (ipRetry > 0) return { locked: true as const, retryAfterSeconds: Math.max(1, Math.ceil(ipRetry / 1000)) };
+      }
+    }
+
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${guardEntityId}, 215468))`);
+    const identityEvents = await tx.select({
+      action: auditEvents.action,
+      occurredAt: auditEvents.occurredAt,
+      entityId: auditEvents.entityId
+    }).from(auditEvents)
+      .where(and(
+        eq(auditEvents.entityType, 'login_guard'),
+        eq(auditEvents.entityId, guardEntityId),
+        sql`${auditEvents.occurredAt} > now() - interval '${sql.raw(String(Math.round(LOGIN_FAILURE_WINDOW_MS / 1000)))} seconds'`
+      ))
+      .orderBy(desc(auditEvents.occurredAt), desc(auditEvents.id));
+    const identityResetAt = identityEvents
+      .filter((event) => event.action === 'LOGIN_GUARD_RESET')
+      .map((event) => event.occurredAt)
+      .sort((left, right) => right.getTime() - left.getTime())[0];
+    const recentFailures = identityEvents.filter((event) =>
+      event.action === 'LOGIN_FAILED'
+      && (!identityResetAt || event.occurredAt > identityResetAt)
+    );
+    const latestFailureAt = recentFailures[0]?.occurredAt;
+    if (recentFailures.length >= LOGIN_FAILURE_LIMIT && latestFailureAt) {
+      const lockDuration = loginLockDurationMs(recentFailures.length);
+      const retryAfterMs = latestFailureAt.getTime() + lockDuration - now.getTime();
+      if (retryAfterMs > 0) return { locked: true as const, retryAfterSeconds: Math.max(1, Math.ceil(retryAfterMs / 1000)) };
+    }
+    return { locked: false, sourceFailureCount: sourceFailures.length, identityFailureCount: recentFailures.length };
+  }
+
   async function handleLogin(context: Context<AuthContext>, deadline: { passed: boolean }): Promise<Response> {
     const body = await context.req.json().catch(() => null) as {
       username?: unknown;
@@ -1294,63 +1368,8 @@ export function createApp({
     // The guard lookup, password work, and append-only failure write share one
     // identity lock. Parallel guesses cannot all pass the count check.
     const outcome = await db.transaction(async (tx) => {
-      let sourceFailures: Array<{ occurredAt: Date; entityId: string }> = [];
-      if (enforceSourceLimit) {
-        // Only a trusted forwarded source rotates identities; serialize the
-        // source first so username rotation cannot bypass its count.
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${sourceEntityId}, 215469))`);
-          const sourceEvents = await tx.select({
-          action: auditEvents.action,
-          occurredAt: auditEvents.occurredAt,
-          entityId: auditEvents.entityId
-        }).from(auditEvents)
-          .where(and(
-            eq(auditEvents.entityType, 'login_guard'),
-            sql`${auditEvents.occurredAt} > now() - interval '${sql.raw(String(Math.round(LOGIN_FAILURE_WINDOW_MS / 1000)))} seconds'`,
-            sql`${auditEvents.requestMetadata} ->> 'remoteAddress' = ${remoteAddress}`
-          ))
-          .orderBy(desc(auditEvents.occurredAt), desc(auditEvents.id));
-        const sourceResetAt = sourceEvents
-          .filter((event) => event.action === 'LOGIN_GUARD_RESET' && event.entityId === sourceEntityId)
-          .map((event) => event.occurredAt)
-          .sort((left, right) => right.getTime() - left.getTime())[0];
-        sourceFailures = sourceEvents.filter((event) =>
-          event.action === 'LOGIN_FAILED'
-          && (!sourceResetAt || event.occurredAt > sourceResetAt)
-        );
-        if (sourceFailures.length >= LOGIN_IP_FAILURE_LIMIT) {
-          const ipLatest = sourceFailures[0]?.occurredAt ?? now;
-          const ipRetry = ipLatest.getTime() + loginIpDelayDurationMs(sourceFailures.length) - now.getTime();
-          if (ipRetry > 0) return { outcome: 'locked' as const, retryAfterSeconds: Math.max(1, Math.ceil(ipRetry / 1000)) };
-        }
-      }
-
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${guardEntityId}, 215468))`);
-      const identityEvents = await tx.select({
-        action: auditEvents.action,
-        occurredAt: auditEvents.occurredAt,
-        entityId: auditEvents.entityId
-      }).from(auditEvents)
-        .where(and(
-          eq(auditEvents.entityType, 'login_guard'),
-          eq(auditEvents.entityId, guardEntityId),
-          sql`${auditEvents.occurredAt} > now() - interval '${sql.raw(String(Math.round(LOGIN_FAILURE_WINDOW_MS / 1000)))} seconds'`
-        ))
-        .orderBy(desc(auditEvents.occurredAt), desc(auditEvents.id));
-      const identityResetAt = identityEvents
-        .filter((event) => event.action === 'LOGIN_GUARD_RESET')
-        .map((event) => event.occurredAt)
-        .sort((left, right) => right.getTime() - left.getTime())[0];
-      const recentFailures = identityEvents.filter((event) =>
-        event.action === 'LOGIN_FAILED'
-        && (!identityResetAt || event.occurredAt > identityResetAt)
-      );
-      const latestFailureAt = recentFailures[0]?.occurredAt;
-      if (recentFailures.length >= LOGIN_FAILURE_LIMIT && latestFailureAt) {
-        const lockDuration = loginLockDurationMs(recentFailures.length);
-        const retryAfterMs = latestFailureAt.getTime() + lockDuration - now.getTime();
-        if (retryAfterMs > 0) return { outcome: 'locked' as const, retryAfterSeconds: Math.max(1, Math.ceil(retryAfterMs / 1000)) };
-      }
+      const gate = await loginGuardGate(tx, { enforceSourceLimit, sourceEntityId, guardEntityId, remoteAddress, now });
+      if (gate.locked) return { outcome: 'locked' as const, retryAfterSeconds: gate.retryAfterSeconds };
 
       if (!credentialMatches) {
         await recordAuditEvent(tx, {
@@ -1363,8 +1382,8 @@ export function createApp({
           afterState: {
             reason: 'invalid_credentials_or_inactive_user',
             observedAt: now.toISOString(),
-            sourceFailureCount: sourceFailures.length + 1,
-            identityFailureCount: recentFailures.length + 1
+            sourceFailureCount: gate.sourceFailureCount + 1,
+            identityFailureCount: gate.identityFailureCount + 1
           },
           occurredAt: now,
           requestMetadata: { operation: 'auth:login_failed', remoteAddress }
@@ -1416,6 +1435,123 @@ export function createApp({
     }
     deleteCookie(context, 'kanei_mvp_session', { path: '/' });
     return context.json({ status: 'logged_out' }, 200);
+  });
+
+  /**
+   * p7/seven (BOOTSTRAP_ADMIN.md オーナー判断まち 1): the signed-in person changes their OWN password.
+   * Every role (admin・staff・viewer・auditor) uses this one path; there is no target id, so no one
+   * changes another person's password here (the representative's reset of others stays
+   * POST /api/users/:id/password-reset).
+   *
+   * - body `{ currentPassword }` only (any other key → 422): the current password is always checked;
+   * - the new password follows the existing rule of every password in this system: the server makes
+   *   it (generateInitialPassword, 24 characters) and shows it once in this answer — never cached
+   *   (no Idempotency-Key: 400 USER_ONE_TIME_KEY_FORBIDDEN; Cache-Control private, no-store);
+   * - a wrong current password is a LOGIN_FAILED row of the login lock for (login name, client
+   *   address) — the same count, window and lock as the login (loginGuardGate); while locked → 429;
+   * - on success, in one transaction: the hash, every session of this person revoked (this one too),
+   *   and one USER_PASSWORD_CHANGED audit row holding neither the password nor any hash; then a new
+   *   session is issued like the login does (new token, new cookie) — the session that asked does not
+   *   survive the change, the browser that asked continues on the fresh one.
+   */
+  app.post(OWN_PASSWORD_PATH, async (context) => {
+    context.header('Cache-Control', 'private, no-store');
+    const user = await getSessionUser(context.req.raw, db);
+    if (!user) return context.json({ error: '認証が必要です', code: 'AUTH_REQUIRED' }, 401);
+    if (context.req.header('Idempotency-Key') !== undefined) {
+      return context.json({ error: ERROR_MESSAGES_JA.USER_ONE_TIME_KEY_FORBIDDEN!, code: 'USER_ONE_TIME_KEY_FORBIDDEN' }, 400);
+    }
+    const body = await context.req.json().catch(() => null) as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some((key) => key !== 'currentPassword')) {
+      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED', field: 'body' }, 422);
+    }
+    const current = body.currentPassword;
+    if (typeof current !== 'string' || current.length === 0 || current.length > 1024) {
+      return context.json({ error: ERROR_MESSAGES_JA.CURRENT_PASSWORD_REQUIRED!, code: 'CURRENT_PASSWORD_REQUIRED', field: 'currentPassword' }, 422);
+    }
+    const [self] = await db.select({ username: users.username, passwordHash: users.passwordHash })
+      .from(users).where(eq(users.id, user.id)).limit(1);
+    if (!self) return context.json({ error: '認証が必要です', code: 'AUTH_REQUIRED' }, 401);
+    const credentialMatches = await verifyPassword(current, self.passwordHash);
+    const client = clientAddress(context, trustedProxyCidrs);
+    const remoteAddress = client.address;
+    const enforceSourceLimit = client.source === 'forwarded' && trustedProxyConfigured;
+    const guardEntityId = loginGuardIdentity(self.username, remoteAddress);
+    const sourceEntityId = loginGuardSourceEntity(remoteAddress);
+    const newPassword = generateInitialPassword();
+    const newHash = await hashPassword(newPassword);
+    const { token, tokenHash } = issueToken();
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + SESSION_TTL_MS);
+    const outcome = await db.transaction(async (tx) => {
+      const gate = await loginGuardGate(tx, { enforceSourceLimit, sourceEntityId, guardEntityId, remoteAddress, now });
+      if (gate.locked) return { outcome: 'locked' as const, retryAfterSeconds: gate.retryAfterSeconds };
+      if (!credentialMatches) {
+        await recordAuditEvent(tx, {
+          projectId: null,
+          actorUserId: null,
+          action: 'LOGIN_FAILED',
+          entityType: 'login_guard',
+          entityId: guardEntityId,
+          beforeState: null,
+          afterState: {
+            reason: 'invalid_current_password',
+            observedAt: now.toISOString(),
+            sourceFailureCount: gate.sourceFailureCount + 1,
+            identityFailureCount: gate.identityFailureCount + 1
+          },
+          occurredAt: now,
+          requestMetadata: { operation: 'auth:password_change_failed', remoteAddress }
+        });
+        return { outcome: 'invalid' as const };
+      }
+      // The row lock orders this change against a representative's reset / stop of the same person.
+      const [target] = await tx.select({ id: users.id, role: users.role, isActive: users.isActive, deletedAt: users.deletedAt, passwordHash: users.passwordHash })
+        .from(users).where(eq(users.id, user.id)).limit(1).for('update');
+      // Stopped meanwhile, or the password changed since it was checked (a reset, or a parallel change).
+      if (!target || !target.isActive || target.deletedAt !== null) return { outcome: 'gone' as const };
+      if (target.passwordHash !== self.passwordHash) return { outcome: 'invalid' as const };
+      await tx.update(users).set({ passwordHash: newHash, updatedAt: now }).where(eq(users.id, user.id));
+      const revoked = await tx.update(sessions).set({ revokedAt: now })
+        .where(and(eq(sessions.userId, user.id), isNull(sessions.revokedAt)))
+        .returning({ id: sessions.id });
+      await tx.insert(sessions).values({
+        id: uuidv7(now), userId: user.id, tokenHash: sessionTokenHashForRole(tokenHash, target.role), expiresAt
+      });
+      await recordAuditEvent(tx, {
+        projectId: null,
+        id: uuidv7(now),
+        actorUserId: user.id,
+        action: 'USER_PASSWORD_CHANGED',
+        entityType: 'user_account',
+        entityId: user.id,
+        beforeState: null,
+        afterState: { id: user.id, passwordChanged: true, revokedSessionCount: revoked.length },
+        occurredAt: now,
+        requestMetadata: { operation: 'auth:password_change', remoteAddress }
+      });
+      return { outcome: 'changed' as const, revokedSessionCount: revoked.length };
+    });
+    if (outcome.outcome === 'locked') {
+      context.header('Retry-After', String(outcome.retryAfterSeconds));
+      return context.json({
+        error: '試行回数が多いため、しばらくしてから再試行してください',
+        code: 'LOGIN_TEMPORARILY_LOCKED',
+        retryAfterSeconds: outcome.retryAfterSeconds
+      }, 429);
+    }
+    if (outcome.outcome === 'invalid') {
+      return context.json({ error: ERROR_MESSAGES_JA.CURRENT_PASSWORD_INCORRECT!, code: 'CURRENT_PASSWORD_INCORRECT', field: 'currentPassword' }, 422);
+    }
+    if (outcome.outcome === 'gone') return context.json({ error: '認証が必要です', code: 'AUTH_REQUIRED' }, 401);
+    setCookie(context, 'kanei_mvp_session', token, {
+      httpOnly: true,
+      sameSite: 'Lax',
+      secure: secureCookies,
+      path: '/',
+      expires: expiresAt
+    });
+    return context.json({ oneTimePassword: newPassword, revokedSessionCount: outcome.revokedSessionCount }, 200);
   });
 
   app.get('/api/me', async (context) => {
