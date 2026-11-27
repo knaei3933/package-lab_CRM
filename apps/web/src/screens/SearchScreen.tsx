@@ -135,7 +135,7 @@ export async function SearchScreen({ params }: { params: Record<string, string |
                       </th>
                       <td data-label="案件コード">
                         <Link href={projectPath(row.projectCode)} translate="no" title={row.projectName}>{row.projectCode}</Link>
-                        {row.projectStatus === 'ARCHIVED' ? <span className="p7-search-archived"> 使用停止</span> : null}
+                        {row.projectStatus === 'ARCHIVED' ? <>{" "}<span className="p7-search-archived">使用停止</span></> : null}
                       </td>
                       <td data-label="状態"><StatusBadge domain="filmOrder" status={row.status} label={labelOf(row.status)} /></td>
                       <td data-label="作成日">{formatTimestamp(row.createdAt)}</td>
