@@ -81,11 +81,11 @@ const codes = {
   ackRec: 'FSO-F5-ACK-REC', ackTwice: 'FSO-F5-ACK-TWICE', ackOld: 'FSO-F5-ACK-OLD',
   finalVerified: 'FSO-F5-FINAL-VERIFIED', finalManual: 'FSO-F5-FINAL-MANUAL', finalOld: 'FSO-F5-FINAL-OLD', finalProvisional: 'FSO-F5-FINAL-PROV',
   createRec: 'FSO-F5-CREATE-REC', createTwice: 'FSO-F5-CREATE-TWICE', createOld: 'FSO-F5-CREATE-OLD', createRecancel: 'FSO-F5-CREATE-RECANCEL',
-  termsNever: 'FSO-F5-TERMS-NEVER', termsSql: 'FSO-F5-TERMS-SQL', termsPatch: 'FSO-F5-TERMS-PATCH', createReleased: 'FSO-F5-CREATE-RELEASED', createBackTwice: 'FSO-F5-CREATE-BACK2', createResolved: 'FSO-F5-CREATE-RESOLVED', termsBack: 'FSO-F5-TERMS-BACK', termsOld: 'FSO-F5-TERMS-OLD'
+  termsNever: 'FSO-F5-TERMS-NEVER', termsNoKey: 'FSO-F5-TERMS-NOKEY', termsNull: 'FSO-F5-TERMS-NULL', createOtherRelease: 'FSO-F5-CREATE-OTHERREL', termsSql: 'FSO-F5-TERMS-SQL', termsPatch: 'FSO-F5-TERMS-PATCH', createReleased: 'FSO-F5-CREATE-RELEASED', createBackTwice: 'FSO-F5-CREATE-BACK2', createResolved: 'FSO-F5-CREATE-RESOLVED', termsBack: 'FSO-F5-TERMS-BACK', termsOld: 'FSO-F5-TERMS-OLD'
 };
 const EXPECT = {
   ackRec: T(10, 3), ackTwice: T(12, 3), finalVerified: T(11, 3), finalManual: T(13, 3), finalProvisional: T(14, 3),
-  createRec: T(15, 3), createTwice: T(17, 3), createRecancel: T(19, 3), termsNever: T(1), termsBack: T(20, 3), termsPatch: T(21, 3), createReleased: T(21, 4), createBackTwice: T(22, 3), createResolved: T(23, 3)
+  createRec: T(15, 3), createTwice: T(17, 3), createRecancel: T(19, 3), termsNever: T(1), createOtherEntry: T(8, 6), termsBack: T(20, 3), termsPatch: T(21, 3), createReleased: T(21, 4), createBackTwice: T(22, 3), createResolved: T(23, 3)
 };
 
 beforeAll(async () => {
@@ -154,6 +154,15 @@ beforeAll(async () => {
   await audit(patched, 'FILM_SUPPLY_ORDER_CREATED', { paymentTerms: 'prepaid' }, T(2));
   await audit(patched, 'FILM_SUPPLY_ORDER_PAYMENT_TERMS_UPDATED', { paymentTerms: 'undetermined' }, EXPECT.termsPatch);
   // back at MAKER_PO_READY after a hold release / a cancellation review's resumption (their own audit actions)
+  // released from a hold / resumed from a review into a state OTHER than MAKER_PO_READY: not a coming back to the step, never counted
+  const other = await ready(codes.createOtherRelease, [EXPECT.createOtherEntry]);
+  await audit(other, 'FILM_SUPPLY_ORDER_HOLD_RELEASED', { status: 'DUAL_APPROVED' }, T(24, 1));
+  await audit(other, 'FILM_SUPPLY_ORDER_CANCELLATION_REVIEW_RESOLVED', { status: 'PROOF_READY' }, T(24, 2));
+  // an old creation record with no paymentTerms key (before migration 0015's form), and one that wrote null
+  const noKey = await addOrder(codes.termsNoKey, 'DRAFT', 'undetermined', T(2));
+  await audit(noKey, 'FILM_SUPPLY_ORDER_CREATED', {}, T(2));
+  const nullTerms = await addOrder(codes.termsNull, 'DRAFT', 'undetermined', T(2));
+  await audit(nullTerms, 'FILM_SUPPLY_ORDER_CREATED', { paymentTerms: null }, T(2));
   const released = await ready(codes.createReleased, [T(8, 3)]);
   await audit(released, 'FILM_SUPPLY_ORDER_HOLD_RELEASED', { status: 'MAKER_PO_READY' }, EXPECT.createReleased);
   const twice = await ready(codes.createBackTwice, [T(8, 4)]);
@@ -213,6 +222,8 @@ describe('inbox: since when each of the four kinds waits (the time of the record
     expect(since(body.items, codes.createReleased, 'maker_po_creation')).toBe(iso(EXPECT.createReleased));
     expect(since(body.items, codes.createBackTwice, 'maker_po_creation')).toBe(iso(EXPECT.createBackTwice));
     expect(since(body.items, codes.createResolved, 'maker_po_creation')).toBe(iso(EXPECT.createResolved));
+    // released into DUAL_APPROVED / resumed into PROOF_READY later: those are not a coming back to MAKER_PO_READY — the entry time stays
+    expect(since(body.items, codes.createOtherRelease, 'maker_po_creation')).toBe(iso(EXPECT.createOtherEntry));
   });
 
   it('支払条件未定 (payment_terms_undetermined): the newest record that set it to 未定, the creation time if it was never changed, null if only other changes are on record', async () => {
@@ -221,6 +232,9 @@ describe('inbox: since when each of the four kinds waits (the time of the record
     expect(since(body.blocked, codes.termsBack, 'payment_terms_undetermined')).toBe(iso(EXPECT.termsBack));
     expect(since(body.blocked, codes.termsOld, 'payment_terms_undetermined')).toBeNull();
     expect(since(body.blocked, codes.termsSql, 'payment_terms_undetermined')).toBeNull();
+    // the creation record has no paymentTerms key / wrote null: it does not say 未定, so no time
+    expect(since(body.blocked, codes.termsNoKey, 'payment_terms_undetermined')).toBeNull();
+    expect(since(body.blocked, codes.termsNull, 'payment_terms_undetermined')).toBeNull();
     expect(since(body.blocked, codes.termsPatch, 'payment_terms_undetermined')).toBe(iso(EXPECT.termsPatch));
   });
 
