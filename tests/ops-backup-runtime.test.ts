@@ -631,10 +631,10 @@ describe('backup and restore runtime operations', () => {
     expect(attempt.reason).toBe('terminated by SIGTERM');
   }, 120_000);
 
-  it('SIGTERM with a valid BACKUP_STOP_WAIT_SECONDS (0, 3, 3600) is taken as given and says nothing about it', async () => {
+  it('SIGTERM with a valid BACKUP_STOP_WAIT_SECONDS (0, 3, 3600) is taken as given (read as decimal: 0008 is 8) and says nothing about it', async () => {
     const stub = path.join(root, 'stopwait-ok-dump.js');
     await writeSlowStopDump(stub, path.join(root, 'stopwait-ok-started'));
-    for (const value of ['3', '3600', '0003']) {
+    for (const value of ['3', '3600', '0003', '0008']) {
       const result = await stopScenario({ name: 'stopwait-ok', dump: stub, env: { STUB_STOP_DELAY_MS: '300', BACKUP_STOP_WAIT_SECONDS: value } });
       expect(result.code, value).toBe(143);
       expect(result.stderr, value).not.toContain('using the default 10');
