@@ -393,10 +393,10 @@ describe('NAS cutover scripts', () => {
     const script = `. "${path.join(repo, 'scripts/nas-cutover-common.sh')}"; clear_postgres_environment; env | grep -E '^PG' | sort`;
     const { stdout } = await execFileAsync('bash', ['-c', script], {
       env: {
-        PATH: process.env.PATH ?? '', HOME: root,
+        PATH: process.env.PATH ?? '', HOME: root, NODE_ENV: 'test',
         PG_RESTORE_CMD: '/op/pg_restore', PG_DUMP_CMD: '/op/pg_dump', PGPASSFILE: '/op/.pgpass',
         PGHOST: 'ambient.example', PGDATABASE: 'ambient', PGUSER: 'ambient', PGSERVICE: 'ambient', PGPASSWORD: 'fake', PGSSLMODE: 'disable'
-      } as NodeJS.ProcessEnv
+      }
     });
     expect(stdout.trim().split('\n').sort()).toEqual(['PGPASSFILE=/op/.pgpass', 'PG_DUMP_CMD=/op/pg_dump', 'PG_RESTORE_CMD=/op/pg_restore']);
   });
