@@ -6,6 +6,11 @@ clear_postgres_environment() {
   # validated DATABASE_URL; p7/ops scripts also construct their own env maps.
   while IFS= read -r -d '' entry; do
     local variable=${entry%%=*}
+    # PG_RESTORE_CMD / PG_DUMP_CMD are the operator's own tool choices and PGPASSFILE is a credential file the operator
+    # names on purpose: they are not ambient libpq defaults and stay (D7). Every other PG* variable is cleared.
+    case "$variable" in
+      PG_RESTORE_CMD|PG_DUMP_CMD|PGPASSFILE) continue ;;
+    esac
     if [[ "$variable" == PG* ]]; then
       unset "$variable"
     fi

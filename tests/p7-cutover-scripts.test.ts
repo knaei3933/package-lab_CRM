@@ -387,6 +387,20 @@ describe('NAS cutover scripts', () => {
     expect(output.split('\n').filter(line => line.trim().length > 0).length).toBeLessThanOrEqual(3);
   });
 
+  // D7: clear_postgres_environment removes inherited libpq settings so no ambient default reaches a database. It also removed the
+  // operator's own tool choices (PG_RESTORE_CMD, PG_DUMP_CMD) and an explicitly given PGPASSFILE, because their names start with PG.
+  it('clears inherited libpq settings but keeps the operator\'s tool overrides and PGPASSFILE', async () => {
+    const script = `. "${path.join(repo, 'scripts/nas-cutover-common.sh')}"; clear_postgres_environment; env | grep -E '^PG' | sort`;
+    const { stdout } = await execFileAsync('bash', ['-c', script], {
+      env: {
+        PATH: process.env.PATH ?? '', HOME: root,
+        PG_RESTORE_CMD: '/op/pg_restore', PG_DUMP_CMD: '/op/pg_dump', PGPASSFILE: '/op/.pgpass',
+        PGHOST: 'ambient.example', PGDATABASE: 'ambient', PGUSER: 'ambient', PGSERVICE: 'ambient', PGPASSWORD: 'ambient-value', PGSSLMODE: 'disable'
+      }
+    });
+    expect(stdout.trim().split('\n').sort()).toEqual(['PGPASSFILE=/op/.pgpass', 'PG_DUMP_CMD=/op/pg_dump', 'PG_RESTORE_CMD=/op/pg_restore']);
+  });
+
   // D6: an entry whose tag is a string but not a valid migration name (empty, wrong shape) or whose SQL file is missing
   // used to end in a Node stack trace and rc 1; it is the same kind of refusal as the cases above: one short line, rc 2.
   it.each([
