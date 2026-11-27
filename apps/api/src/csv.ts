@@ -10,7 +10,21 @@
 export const CSV_BOM = '\uFEFF';
 export const CSV_LINE_END = '\r\n';
 
-const FORMULA_LEADERS = new Set(['=', '+', '-', '@', '\t', '\r']);
+/**
+ * Characters a spreadsheet reads as the start of a formula: ASCII = + - @, TAB and CR, and the
+ * full-width ＝ ＋ － ＠ plus the minus sign − (some locales and input methods fold these to ASCII).
+ */
+const FORMULA_LEADERS = new Set(['=', '+', '-', '@', '\t', '\r', '\uFF1D', '\uFF0B', '\uFF0D', '\uFF20', '\u2212']);
+/** White space a spreadsheet skips before it decides a cell is a formula. */
+const LEADING_SPACE = /^[\s\u00A0\u3000]*/u;
+
+function startsLikeFormula(text: string): boolean {
+  if (text === '') return false;
+  if (FORMULA_LEADERS.has(text[0]!)) return true;
+  const rest = text.slice(LEADING_SPACE.exec(text)?.[0].length ?? 0);
+  const first = rest === '' ? undefined : [...rest][0];
+  return first !== undefined && FORMULA_LEADERS.has(first);
+}
 
 /** Text of one cell, before quoting. null / undefined are empty; an object is JSON. */
 export function csvCellText(value: unknown): string {
@@ -19,7 +33,7 @@ export function csvCellText(value: unknown): string {
   if (value instanceof Date) text = Number.isNaN(value.getTime()) ? '' : value.toISOString();
   else if (typeof value === 'object') text = JSON.stringify(value);
   else text = String(value);
-  return text !== '' && FORMULA_LEADERS.has(text[0]!) ? `'${text}` : text;
+  return startsLikeFormula(text) ? `'${text}` : text;
 }
 
 /** One cell, neutralised and quoted. */
@@ -40,10 +54,22 @@ export function safeFilenamePart(value: string): string {
 
 export const DEFAULT_EXPORT_MAX_ROWS = 10_000;
 
-/** KANEI_EXPORT_MAX_ROWS (positive integer) or 10000. Read per request. */
+const MAX_ROWS_PATTERN = /^[1-9][0-9]{0,8}$/;
+
+/** KANEI_EXPORT_MAX_ROWS (positive integer, at most 9 digits) or 10000. Read per request. */
 export function exportMaxRows(env: Readonly<Record<string, string | undefined>> = process.env): number {
   const raw = env.KANEI_EXPORT_MAX_ROWS;
-  return raw !== undefined && /^[1-9][0-9]{0,8}$/.test(raw) ? Number(raw) : DEFAULT_EXPORT_MAX_ROWS;
+  return raw !== undefined && MAX_ROWS_PATTERN.test(raw) ? Number(raw) : DEFAULT_EXPORT_MAX_ROWS;
+}
+
+/**
+ * A set but unusable KANEI_EXPORT_MAX_ROWS falls back to 10000 — say so, once at start-up, so the
+ * operator who typed 1e5 or 0 sees that the limit is not what they wrote. The value is not a secret.
+ */
+export function exportMaxRowsWarning(env: Readonly<Record<string, string | undefined>> = process.env): string | null {
+  const raw = env.KANEI_EXPORT_MAX_ROWS;
+  if (raw === undefined || raw === '' || MAX_ROWS_PATTERN.test(raw)) return null;
+  return `KANEI_EXPORT_MAX_ROWS=${JSON.stringify(raw)} is not a positive integer of at most 9 digits; the CSV export limit stays at ${DEFAULT_EXPORT_MAX_ROWS} rows`;
 }
 
 /**
@@ -59,6 +85,8 @@ export function csvStream<TRow, TKey>(options: {
   toCells: (row: TRow) => readonly unknown[];
   maxRows: number;
   batchSize?: number;
+  /** Called once when the stream ends, fails or is cancelled (release the snapshot here). */
+  onClose?: () => void;
 }): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   const batchSize = options.batchSize ?? 500;
@@ -66,32 +94,54 @@ export function csvStream<TRow, TKey>(options: {
   let sent = 0;
   let started = false;
   let done = false;
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    options.onClose?.();
+  };
+
+  async function step(controller: ReadableStreamDefaultController<Uint8Array>): Promise<void> {
+    if (!started) {
+      started = true;
+      controller.enqueue(encoder.encode(CSV_BOM + csvLine(options.header)));
+      return;
+    }
+    if (done) {
+      controller.close();
+      close();
+      return;
+    }
+    const size = Math.min(batchSize, options.maxRows - sent);
+    if (size <= 0) {
+      done = true;
+      controller.close();
+      close();
+      return;
+    }
+    const batch = await options.fetchBatch(after, size);
+    if (batch.rows.length === 0 || batch.last === null) {
+      done = true;
+      controller.close();
+      close();
+      return;
+    }
+    sent += batch.rows.length;
+    after = batch.last;
+    controller.enqueue(encoder.encode(batch.rows.map((row) => csvLine(options.toCells(row))).join('')));
+  }
+
   return new ReadableStream<Uint8Array>({
+    cancel() {
+      close();
+    },
     async pull(controller) {
-      if (!started) {
-        started = true;
-        controller.enqueue(encoder.encode(CSV_BOM + csvLine(options.header)));
-        return;
+      try {
+        await step(controller);
+      } catch (error) {
+        close();
+        throw error;
       }
-      if (done) {
-        controller.close();
-        return;
-      }
-      const size = Math.min(batchSize, options.maxRows - sent);
-      if (size <= 0) {
-        done = true;
-        controller.close();
-        return;
-      }
-      const batch = await options.fetchBatch(after, size);
-      if (batch.rows.length === 0 || batch.last === null) {
-        done = true;
-        controller.close();
-        return;
-      }
-      sent += batch.rows.length;
-      after = batch.last;
-      controller.enqueue(encoder.encode(batch.rows.map((row) => csvLine(options.toCells(row))).join('')));
     }
   });
 }

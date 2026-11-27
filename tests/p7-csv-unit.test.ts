@@ -1,11 +1,12 @@
-import { describe, expect, it } from 'vitest';
-import { CSV_BOM, csvCell, csvLine, csvStream, exportMaxRows, safeFilenamePart } from '../apps/api/src/csv.js';
+import { describe, expect, it, vi } from 'vitest';
+import { CSV_BOM, csvCell, csvLine, csvStream, exportMaxRows, exportMaxRowsWarning, safeFilenamePart } from '../apps/api/src/csv.js';
 import {
   exportHref,
   exportRefusalForStatus,
   exportRefusalLocation,
   exportRefusalMessage,
-  exportUpstreamPath
+  exportUpstreamPath,
+  isOwnSiteRequest
 } from '../apps/web/src/lib/export-download.js';
 
 const PROJECT = '01a1ec53-af67-75da-a932-e03a00000009';
@@ -20,6 +21,31 @@ describe('p7 csv: cell neutralisation and quoting', () => {
     ['\rCR', "\"'\rCR\""]
   ])('a cell starting with %j cannot be a formula', (value, expected) => {
     expect(csvCell(value)).toBe(expected);
+  });
+
+  it.each([
+    [' =1+1', "' =1+1"],
+    ['  +SUM(A1)', "'  +SUM(A1)"],
+    ['\u3000-2', "'\u3000-2"],
+    ['\u00A0@cmd', "'\u00A0@cmd"],
+    ['\t\t=x', "'\t\t=x"],
+    ['\n=cmd', "\"'\n=cmd\""],
+    ['\r\n+1', "\"'\r\n+1\""],
+    ['\uFF1Dx', "'\uFF1Dx"],
+    ['\uFF0Bx', "'\uFF0Bx"],
+    ['\uFF0Dx', "'\uFF0Dx"],
+    ['\uFF20x', "'\uFF20x"],
+    ['\u2212x', "'\u2212x"],
+    [' \uFF1Dx', "' \uFF1Dx"]
+  ])('L-2: a cell that only starts like a formula after blanks or in full width is neutralised too (%j)', (value, expected) => {
+    expect(csvCell(value)).toBe(expected);
+  });
+
+  it('L-2: leaves text that merely starts with blanks, or has a formula character later, alone', () => {
+    expect(csvCell(' hello')).toBe(' hello');
+    expect(csvCell('\u3000会社')).toBe('\u3000会社');
+    expect(csvCell('全角ＡＢ＝')).toBe('全角ＡＢ＝');
+    expect(csvCell('   ')).toBe('   ');
   });
 
   it('leaves ordinary text, digits and dates alone', () => {
@@ -67,6 +93,18 @@ describe('p7 csv: file name, limit, stream', () => {
     expect(exportMaxRows({ KANEI_EXPORT_MAX_ROWS: '0' })).toBe(10000);
     expect(exportMaxRows({ KANEI_EXPORT_MAX_ROWS: '1e3' })).toBe(10000);
     expect(exportMaxRows({ KANEI_EXPORT_MAX_ROWS: '-5' })).toBe(10000);
+  });
+
+  it('L-4: a set but unusable limit is explained (with the value), a good or absent one is not', () => {
+    expect(exportMaxRowsWarning({})).toBeNull();
+    expect(exportMaxRowsWarning({ KANEI_EXPORT_MAX_ROWS: '' })).toBeNull();
+    expect(exportMaxRowsWarning({ KANEI_EXPORT_MAX_ROWS: '25' })).toBeNull();
+    for (const bad of ['1e5', '0', '-5', '1234567890', 'ten', '12.5']) {
+      const warning = exportMaxRowsWarning({ KANEI_EXPORT_MAX_ROWS: bad });
+      expect(warning, bad).toContain(JSON.stringify(bad));
+      expect(warning, bad).toContain('10000');
+      expect(exportMaxRows({ KANEI_EXPORT_MAX_ROWS: bad })).toBe(10000);
+    }
   });
 
   async function read(stream: ReadableStream<Uint8Array>): Promise<string> {
@@ -117,7 +155,72 @@ describe('p7 csv: file name, limit, stream', () => {
   });
 });
 
+describe('p7 csv: the stream releases what it holds (M-2 snapshot)', () => {
+  const source = (rows: number[], fail = false) => async (after: number | null, size: number) => {
+    if (fail) throw new Error('db gone');
+    const start = after ?? 0;
+    const batch = rows.filter((n) => n > start).slice(0, size);
+    return { rows: batch, last: batch.at(-1) ?? null };
+  };
+  async function drain(stream: ReadableStream<Uint8Array>) {
+    const reader = stream.getReader();
+    for (;;) if ((await reader.read()).done) return;
+  }
+
+  it('calls onClose once when the file ends', async () => {
+    const onClose = vi.fn();
+    await drain(csvStream({ header: ['n'], maxRows: 10, batchSize: 2, fetchBatch: source([1, 2, 3]), toCells: (n: number) => [n], onClose }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('calls onClose once when the reader cancels (client went away)', async () => {
+    const onClose = vi.fn();
+    const stream = csvStream({ header: ['n'], maxRows: 10, batchSize: 2, fetchBatch: source([1, 2, 3, 4, 5]), toCells: (n: number) => [n], onClose });
+    const reader = stream.getReader();
+    await reader.read();
+    await reader.cancel();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('calls onClose once and fails loudly when a batch cannot be read', async () => {
+    const onClose = vi.fn();
+    const stream = csvStream({ header: ['n'], maxRows: 10, batchSize: 2, fetchBatch: source([1], true), toCells: (n: number) => [n], onClose });
+    await expect(drain(stream)).rejects.toThrow('db gone');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('calls onClose when the row ceiling ends the file', async () => {
+    const onClose = vi.fn();
+    await drain(csvStream({ header: ['n'], maxRows: 2, batchSize: 2, fetchBatch: source([1, 2, 3, 4]), toCells: (n: number) => [n], onClose }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('p7 csv: the web relay helpers', () => {
+  const at = (headers: Record<string, string>) => {
+    const url = new URL('http://web/api/exports/audit-events');
+    return isOwnSiteRequest(new Request(url, { headers }), url);
+  };
+
+  it('L-3: decides by Sec-Fetch-Site, then Origin, then Referer', () => {
+    expect(at({ 'sec-fetch-site': 'same-origin' })).toBe(true);
+    expect(at({ 'sec-fetch-site': 'none' })).toBe(true);
+    expect(at({ 'sec-fetch-site': 'cross-site' })).toBe(false);
+    expect(at({ 'sec-fetch-site': 'cross-site', origin: 'http://web' })).toBe(false);
+    expect(at({ 'sec-fetch-site': 'same-site' })).toBe(false);
+    expect(at({ 'sec-fetch-site': 'same-site', origin: 'http://web' })).toBe(true);
+    expect(at({ 'sec-fetch-site': 'same-site', origin: 'http://web:3999' })).toBe(false);
+    expect(at({ 'sec-fetch-site': 'same-site', origin: 'http://evil.example' })).toBe(false);
+    expect(at({ 'sec-fetch-site': 'same-site', origin: 'null' })).toBe(false);
+    expect(at({ origin: 'http://web' })).toBe(true);
+    expect(at({ origin: 'http://evil.example' })).toBe(false);
+    expect(at({ referer: 'http://web/p/PRJ/orders' })).toBe(true);
+    expect(at({ referer: 'http://evil.example/p/PRJ/orders' })).toBe(false);
+    expect(at({ origin: 'http://evil.example', referer: 'http://web/p/PRJ/orders' })).toBe(false);
+    expect(at({})).toBe(false);
+    expect(at({ referer: 'not a url' })).toBe(false);
+  });
+
   it('builds the same-origin link with the project id and code only', () => {
     expect(exportHref('film-supply-orders', PROJECT, 'P7.MAIN')).toBe(`/api/exports/film-supply-orders?projectId=${PROJECT}&code=P7.MAIN`);
   });
