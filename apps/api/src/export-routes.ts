@@ -1,6 +1,9 @@
 import type { Hono } from 'hono';
 import { and, asc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import type { Pool, PoolClient } from 'pg';
+import * as schema from '@kanei/db/schema';
 import { accounts, auditEvents, filmSupplyOrderLines, filmSupplyOrders, projects, sevenPurchaseOrders, users } from '@kanei/db/schema';
 import { canPerform, FILM_SUPPLY_ORDER_STATUS_LABELS, normalizePaymentTerms, PAYMENT_TERMS_LABELS_JA } from '@kanei/core';
 import { getSessionUser, toActor, type AppDatabase } from './auth.js';
@@ -33,6 +36,9 @@ import { csvStream, exportMaxRows, exportMaxRowsWarning, safeFilenamePart } from
  */
 export interface ExportRouteDeps {
   db: AppDatabase;
+  /** Test hooks: shorter waits than the 300 s idle / 15 min lifetime defaults (which stay the production values). */
+  snapshotIdleTimeoutMs?: number | undefined;
+  snapshotMaxLifetimeMs?: number | undefined;
   recordAuditEvent: (writer: Pick<AppDatabase, 'insert'>, input: AuditInput) => Promise<void>;
 }
 
@@ -42,34 +48,119 @@ const ENTITY_TEXT_PATTERN = /^[A-Za-z0-9_.:-]{1,80}$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 const MAX_CONCURRENT_EXPORTS = 3;
-const SNAPSHOT_IDLE_TIMEOUT_MS = 300_000;
-const SNAPSHOT_MAX_LIFETIME_MS = 900_000;
+/** Provisional rule (ask the owner): one open export per signed-in person; the total above still applies. */
+const MAX_EXPORTS_PER_USER = 1;
+const DEFAULT_SNAPSHOT_IDLE_TIMEOUT_MS = 300_000;
+const DEFAULT_SNAPSHOT_MAX_LIFETIME_MS = 900_000;
 let activeExports = 0;
+const activeByUser = new Map<string, number>();
 
-type Reader = Pick<AppDatabase, 'select'>;
-interface Snapshot { tx: Reader; release: () => void }
+/**
+ * The entity types the application writes to audit_events. Built from every `entityType: '…'` literal in
+ * apps/ and packages/ (grep of the source at p7/csv; all writers pass a literal) — plus `csv_export`, this
+ * file's own. A filter value outside this list is refused, so the export record can never carry free text.
+ */
+export const AUDIT_ENTITY_TYPES: readonly string[] = [
+  'account', 'artwork_approval_event', 'artwork_revision', 'commission_readiness', 'csv_export',
+  'delivery_confirmation', 'document', 'document_version', 'film_delivery', 'film_supply_order',
+  'film_supply_order_line', 'filling_delivery', 'filling_order', 'filling_order_line', 'login_guard',
+  'maker_po_event', 'maker_purchase_order', 'maker_recipient_address', 'pre_order_reference', 'project',
+  'project_assignment', 'seven_purchase_order', 'user', 'user_account'
+];
 
-/** One read-only REPEATABLE READ transaction, kept open until `release()` (or its lifetime) ends it. */
-async function openSnapshot(db: AppDatabase): Promise<Snapshot> {
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  const timer = setTimeout(release, SNAPSHOT_MAX_LIFETIME_MS);
-  const ready = new Promise<Reader>((resolve, reject) => {
-    db.transaction(async (tx) => {
-      await tx.execute(sql`select set_config('idle_in_transaction_session_timeout', ${String(SNAPSHOT_IDLE_TIMEOUT_MS)}, true)`);
-      resolve(tx as unknown as Reader);
-      await gate;
-    }, { isolationLevel: 'repeatable read', accessMode: 'read only' })
-      .catch(reject)
-      .finally(() => { clearTimeout(timer); activeExports -= 1; });
-  });
-  activeExports += 1;
-  return { tx: await ready, release };
+type Reader = Pick<AppDatabase, 'select' | 'execute'>;
+export interface Snapshot {
+  tx: Reader;
+  /** Why the snapshot ended early (connection lost, idle timeout, lifetime), or null while healthy. */
+  failure: () => Error | null;
+  /** Throws when the snapshot has failed or been released: a batch must never read from a dead connection. */
+  assertOpen: () => void;
+  release: () => void;
+}
+export interface SnapshotOptions { idleTimeoutMs: number; maxLifetimeMs: number }
+
+/**
+ * One read-only REPEATABLE READ transaction on its own pooled connection, kept open until `release()`.
+ *
+ * The connection is leased with pool.connect() so that an `error` on it (the server closing it after
+ * idle_in_transaction_session_timeout, pg_terminate_backend, a network loss) has a listener: that error
+ * ends THIS export only — the snapshot is marked failed, the connection is returned to the pool (destroyed),
+ * and the slots are given back. Without the listener Node ends the whole process on an unhandled 'error'.
+ * The stream's next batch then throws (assertOpen), so the download breaks loudly instead of ending short.
+ */
+export async function openSnapshot(
+  db: AppDatabase,
+  slotOwner: string,
+  options: SnapshotOptions = { idleTimeoutMs: DEFAULT_SNAPSHOT_IDLE_TIMEOUT_MS, maxLifetimeMs: DEFAULT_SNAPSHOT_MAX_LIFETIME_MS }
+): Promise<Snapshot> {
+  const pool = (db as unknown as { $client: Pool }).$client;
+  const giveBackSlots = () => {
+    activeExports -= 1;
+    const mine = (activeByUser.get(slotOwner) ?? 1) - 1;
+    if (mine <= 0) activeByUser.delete(slotOwner);
+    else activeByUser.set(slotOwner, mine);
+  };
+  let client: PoolClient;
+  try {
+    client = await pool.connect();
+  } catch (error) {
+    giveBackSlots();
+    throw error;
+  }
+  let failure: Error | null = null;
+  let released = false;
+  let timer: NodeJS.Timeout | undefined;
+  const release = (cause?: Error) => {
+    if (released) return;
+    released = true;
+    if (cause !== undefined && failure === null) failure = cause;
+    if (timer !== undefined) clearTimeout(timer);
+    client.removeListener('error', onError);
+    // A failed connection is destroyed (release(error)); a healthy one rolls back and goes back to the pool.
+    const done = () => client.release(failure !== null ? failure : undefined);
+    if (failure !== null) done();
+    else client.query('ROLLBACK').catch(() => { failure = failure ?? new Error('rollback failed'); }).finally(done);
+    giveBackSlots();
+  };
+  const onError = (error: Error) => {
+    console.error('[export] snapshot connection lost:', error.message);
+    release(error);
+  };
+  client.on('error', onError);
+  try {
+    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    await client.query("select set_config('idle_in_transaction_session_timeout', $1, true), set_config('application_name', 'kanei-csv-export', true)", [String(options.idleTimeoutMs)]);
+  } catch (error) {
+    release(error instanceof Error ? error : new Error(String(error)));
+    throw error;
+  }
+  timer = setTimeout(() => release(new Error('export snapshot lifetime exceeded')), options.maxLifetimeMs);
+  const tx = drizzle(client, { schema }) as unknown as Reader;
+  return {
+    tx,
+    failure: () => failure,
+    assertOpen: () => {
+      if (failure !== null) throw failure;
+      if (released) throw new Error('export snapshot already released');
+    },
+    release: () => release()
+  };
 }
 
-function busy(): Response {
+/** Takes one global and one per-person slot, or answers 429. The slots come back in Snapshot.release. */
+export function takeSlot(userId: string): Response | null {
+  if ((activeByUser.get(userId) ?? 0) >= MAX_EXPORTS_PER_USER) return busy(true);
+  if (activeExports >= MAX_CONCURRENT_EXPORTS) return busy(false);
+  activeExports += 1;
+  activeByUser.set(userId, (activeByUser.get(userId) ?? 0) + 1);
+  return null;
+}
+
+function busy(own: boolean): Response {
   return Response.json({
-    error: '書き出しが混み合っています。しばらく待ってから、もう一度書き出してください',
+    error: own
+      ? 'すでに書き出し中です。いまの書き出しが終わってから、もう一度書き出してください'
+      : '書き出しが混み合っています。しばらく待ってから、もう一度書き出してください',
     code: 'TOO_MANY_REQUESTS'
   }, { status: 429, headers: { 'retry-after': '5', 'cache-control': 'no-store' } });
 }
@@ -121,7 +212,11 @@ type AuditRow = {
   occurredAt: Date; requestMetadata: unknown; actorName: string | null; actorRole: string | null; keyOccurredAt: string;
 };
 
-export function registerExportRoutes(app: Hono<any>, { db, recordAuditEvent }: ExportRouteDeps): void {
+export function registerExportRoutes(app: Hono<any>, { db, recordAuditEvent, snapshotIdleTimeoutMs, snapshotMaxLifetimeMs }: ExportRouteDeps): void {
+  const snapshotOptions: SnapshotOptions = {
+    idleTimeoutMs: snapshotIdleTimeoutMs ?? DEFAULT_SNAPSHOT_IDLE_TIMEOUT_MS,
+    maxLifetimeMs: snapshotMaxLifetimeMs ?? DEFAULT_SNAPSHOT_MAX_LIFETIME_MS
+  };
   const limitWarning = exportMaxRowsWarning();
   if (limitWarning !== null) console.warn(`[api] ${limitWarning}`);
   app.get('/api/projects/:projectId/exports/film-supply-orders.csv', async (context) => {
@@ -151,8 +246,10 @@ export function registerExportRoutes(app: Hono<any>, { db, recordAuditEvent }: E
       isNull(filmSupplyOrders.deletedAt),
       status === undefined ? undefined : sql`${filmSupplyOrders.status}::text = ${status}`
     )!;
-    if (activeExports >= MAX_CONCURRENT_EXPORTS) return busy();
-    const snapshot = await openSnapshot(db);
+    const refusal = takeSlot(user.id);
+    if (refusal !== null) return refusal;
+    // openSnapshot gives the slots back itself when it cannot get or start a connection.
+    const snapshot = await openSnapshot(db, user.id, snapshotOptions);
     let handedOver = false;
     try {
       const limit = exportMaxRows();
@@ -192,6 +289,7 @@ export function registerExportRoutes(app: Hono<any>, { db, recordAuditEvent }: E
         maxRows: limit,
         onClose: snapshot.release,
         fetchBatch: async (after, size) => {
+          snapshot.assertOpen();
           const rows: OrderRow[] = await snapshot.tx.select({
             id: filmSupplyOrders.id,
             code: filmSupplyOrders.code,
@@ -256,7 +354,7 @@ export function registerExportRoutes(app: Hono<any>, { db, recordAuditEvent }: E
     if (query.action !== undefined && (actions.length > 20 || !actions.every((name) => ACTION_PATTERN.test(name)))) {
       return validation('操作の指定が正しくありません');
     }
-    if (query.entityType !== undefined && !ENTITY_TEXT_PATTERN.test(query.entityType)) return validation('対象の種類の指定が正しくありません');
+    if (query.entityType !== undefined && !AUDIT_ENTITY_TYPES.includes(query.entityType)) return validation('対象の種類の指定が正しくありません');
     if (query.entityId !== undefined && !ENTITY_TEXT_PATTERN.test(query.entityId)) return validation('対象IDの指定が正しくありません');
     if ((query.from !== undefined && !validCalendarDate(query.from)) || (query.to !== undefined && !validCalendarDate(query.to))) {
       return validation('日付は YYYY-MM-DD で指定してください');
@@ -283,8 +381,10 @@ export function registerExportRoutes(app: Hono<any>, { db, recordAuditEvent }: E
       ),
       ...filters
     )!;
-    if (activeExports >= MAX_CONCURRENT_EXPORTS) return busy();
-    const snapshot = await openSnapshot(db);
+    const refusal = takeSlot(user.id);
+    if (refusal !== null) return refusal;
+    // openSnapshot gives the slots back itself when it cannot get or start a connection.
+    const snapshot = await openSnapshot(db, user.id, snapshotOptions);
     let handedOver = false;
     try {
       const limit = exportMaxRows();
@@ -322,6 +422,7 @@ export function registerExportRoutes(app: Hono<any>, { db, recordAuditEvent }: E
         maxRows: limit,
         onClose: snapshot.release,
         fetchBatch: async (after, size) => {
+          snapshot.assertOpen();
           const rows: AuditRow[] = await snapshot.tx.select({
             id: auditEvents.id,
             action: auditEvents.action,

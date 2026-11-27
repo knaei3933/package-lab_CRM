@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { sql } from 'drizzle-orm';
 import { createDatabase, uuidv7 } from '@kanei/db';
 import { createApp } from '../apps/api/src/app.js';
+import { openSnapshot, takeSlot } from '../apps/api/src/export-routes.js';
 import { issueToken, SESSION_COOKIE, sessionTokenHashForRole } from '../apps/api/src/auth.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
@@ -445,36 +446,154 @@ describe('p7 csv: the file is one snapshot (M-2) — a concurrent commit changes
 });
 
 describe('p7 csv: the number of exports at once (a held snapshot is a pooled connection)', () => {
-  it('answers 429 to a fourth export while three are open, and runs again once they are released', async () => {
+  it('M-4: one person has one open export (a second is 429), the others are not held up; three in all, then 429 for anyone', async () => {
     const open: Response[] = [];
     try {
-      for (let i = 0; i < 3; i += 1) {
-        const response = await call('admin', ordersPath(ids.project));
-        expect(response.status).toBe(200);
+      const first = await call('admin', ordersPath(ids.project));
+      expect(first.status).toBe(200);
+      open.push(first);
+      // The same person: 429 with the own-export wording, and nothing taken.
+      const own = await call('admin', ordersPath(ids.project));
+      expect(own.status).toBe(429);
+      const ownAnswer = (await own.json()) as { code: string; error: string };
+      expect(ownAnswer.code).toBe('TOO_MANY_REQUESTS');
+      expect(ownAnswer.error).toContain('すでに書き出し中');
+      expect(own.headers.get('retry-after')).toBe('5');
+      // Other people are not held up by the admin's open export.
+      for (const key of ['staff', 'viewer']) {
+        const response = await call(key, ordersPath(ids.project));
+        expect(response.status, key).toBe(200);
         open.push(response);
       }
-      const refused = await call('admin', ordersPath(ids.project));
-      expect(refused.status).toBe(429);
-      expect(((await refused.json()) as { code: string }).code).toBe('TOO_MANY_REQUESTS');
-      expect(refused.headers.get('retry-after')).toBe('5');
+      // Three are open: a fourth person is refused on the total.
+      const crowded = await call('auditor', ordersPath(ids.project));
+      expect(crowded.status).toBe(429);
+      expect(((await crowded.json()) as { error: string }).error).toContain('混み合って');
     } finally {
       for (const response of open) await response.body!.cancel();
     }
-    let status = 0;
-    for (let attempt = 0; attempt < 40 && status !== 200; attempt += 1) {
-      const response = await call('admin', ordersPath(ids.project));
-      status = response.status;
-      if (status === 200) await response.arrayBuffer();
-      else await new Promise((resolve) => setTimeout(resolve, 50));
+    // Everything given back: admin and auditor can export again.
+    for (const key of ['admin', 'auditor']) {
+      let status = 0;
+      for (let attempt = 0; attempt < 40 && status !== 200; attempt += 1) {
+        const response = await call(key, ordersPath(ids.project));
+        status = response.status;
+        if (status === 200) await response.arrayBuffer();
+        else await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(status, key).toBe(200);
     }
-    expect(status).toBe(200);
   });
 
-  it('a refused (422) or invalid export releases its slot at once', async () => {
+  it('a refused (422) or invalid export releases its slots at once', async () => {
     process.env.KANEI_EXPORT_MAX_ROWS = '1';
-    for (let i = 0; i < 8; i += 1) expect((await statusOf(call('admin', ordersPath(ids.project))))).toBe(422);
+    for (let i = 0; i < 8; i += 1) expect((await call('admin', ordersPath(ids.project))).status).toBe(422);
     delete process.env.KANEI_EXPORT_MAX_ROWS;
     expect((await statusOf(call('admin', ordersPath(ids.project))))).toBe(200);
+  });
+});
+
+/** Backends the CSV export snapshots hold right now (their application_name is set inside the snapshot). */
+async function exportBackends(): Promise<number> {
+  const result = await db.execute(sql`select count(*)::int as n from pg_stat_activity where application_name = 'kanei-csv-export' and datname = current_database()`);
+  return Number((result.rows[0] as { n: number }).n);
+}
+async function waitFor(check: () => Promise<boolean>, ms = 8000): Promise<boolean> {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    if (await check()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return false;
+}
+
+describe('p7 csv: a snapshot connection that the database closes ends that export only (H-1)', () => {
+  /** Opens an export, never reads it, and lets the server close its connection by `cut`. */
+  async function lostSnapshot(target: ReturnType<typeof createApp>, cut: () => Promise<void>) {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const response = await target.request(ordersPath(ids.raceOrders), { method: 'GET', headers: { cookie: `${SESSION_COOKIE}=${tokens.admin}` } });
+      expect(response.status).toBe(200);
+      expect(await exportBackends()).toBe(1);
+      await cut();
+      // (d) the connection is gone and the process is still here (an unhandled 'error' would end the test run)
+      expect(await waitFor(async () => (await exportBackends()) === 0)).toBe(true);
+      expect(await waitFor(async () => error.mock.calls.some((call) => String(call[0]).includes('[export] snapshot connection lost')))).toBe(true);
+      // (b) other requests are answered
+      const other = await target.request(ordersPath(ids.project), { method: 'GET', headers: { cookie: `${SESSION_COOKIE}=${tokens.staff}` } });
+      expect(other.status).toBe(200);
+      await other.arrayBuffer();
+      const me = await target.request('/api/me', { method: 'GET', headers: { cookie: `${SESSION_COOKIE}=${tokens.admin}` } });
+      expect(me.status).toBe(200);
+      // (c) the interrupted download ends as a failure, never as a short file
+      await expect(response.arrayBuffer()).rejects.toThrow();
+      // (d) the slots are back: the same person exports again, and three people at once still fit
+      const again: Response[] = [];
+      try {
+        for (const key of ['admin', 'staff', 'viewer']) {
+          const next = await target.request(ordersPath(ids.project), { method: 'GET', headers: { cookie: `${SESSION_COOKIE}=${tokens[key]}` } });
+          expect(next.status, key).toBe(200);
+          again.push(next);
+        }
+      } finally {
+        for (const next of again) await next.body!.cancel();
+      }
+      expect(await waitFor(async () => (await exportBackends()) === 0)).toBe(true);
+    } finally {
+      error.mockRestore();
+    }
+  }
+
+  it('idle in transaction: the server closes a reader that stopped (timeout injected short; the default stays 300 s)', async () => {
+    const fast = createApp({ db, exportSnapshotIdleTimeoutMs: 400 });
+    await lostSnapshot(fast, async () => undefined);
+  });
+
+  it('pg_terminate_backend: an operator or failover cutting the connection ends that export only', async () => {
+    const plain = createApp({ db });
+    await lostSnapshot(plain, async () => {
+      await db.execute(sql`select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'kanei-csv-export' and datname = current_database()`);
+    });
+  });
+
+  it('the 15-minute lifetime (injected short) ends a snapshot that is still held, the same way', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const short = createApp({ db, exportSnapshotMaxLifetimeMs: 300 });
+      const response = await short.request(ordersPath(ids.raceOrders), { method: 'GET', headers: { cookie: `${SESSION_COOKIE}=${tokens.admin}` } });
+      expect(response.status).toBe(200);
+      expect(await waitFor(async () => (await exportBackends()) === 0)).toBe(true);
+      await expect(response.arrayBuffer()).rejects.toThrow('lifetime');
+      const next = await short.request(ordersPath(ids.project), { method: 'GET', headers: { cookie: `${SESSION_COOKIE}=${tokens.admin}` } });
+      expect(next.status).toBe(200);
+      await next.arrayBuffer();
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  it('a connection that cannot be leased (pool exhausted, database down) gives the taken slots back', async () => {
+    const broken = { $client: { connect: async () => { throw new Error('no connection'); } } } as unknown as Parameters<typeof openSnapshot>[0];
+    for (let i = 0; i < 5; i += 1) {
+      expect(takeSlot('no-connection-probe')).toBeNull();
+      await expect(openSnapshot(broken, 'no-connection-probe')).rejects.toThrow('no connection');
+    }
+    // Had the slots leaked, the per-person cap (1) or the total (3) would now refuse.
+    expect(takeSlot('no-connection-probe')).toBeNull();
+    const healthy = await openSnapshot(db, 'no-connection-probe', { idleTimeoutMs: 60_000, maxLifetimeMs: 60_000 });
+    healthy.release();
+    expect(await waitFor(async () => (await exportBackends()) === 0)).toBe(true);
+  });
+
+  it('L-6: the snapshot is read-only (a write inside it is refused by the database)', async () => {
+    expect(takeSlot('read-only-probe')).toBeNull();
+    const snapshot = await openSnapshot(db, 'read-only-probe', { idleTimeoutMs: 60_000, maxLifetimeMs: 60_000 });
+    try {
+      await expect(snapshot.tx.execute(sql`create temp table p7csv_readonly_probe (a int)`)).rejects.toMatchObject({ cause: { message: expect.stringMatching(/read-only/i) } });
+    } finally {
+      snapshot.release();
+    }
+    expect(await waitFor(async () => (await exportBackends()) === 0)).toBe(true);
   });
 });
 
@@ -503,6 +622,17 @@ describe('p7 csv: what the files and the export record must not contain or must 
     expect(byId).toEqual({ entityId: ids.customer });
     const everything = await db.execute(sql`select count(*)::int as n from audit_events where after_state::text like '%03-1234-5678%'`);
     expect((everything.rows[0] as { n: number }).n).toBe(0);
+  });
+
+  it('L-1b: entityType must be a known audit entity type; a phone-number-like value is refused like any other bad filter and never recorded', async () => {
+    const refused = await call('admin', auditPath(ids.project, '?entityType=03-1234-5678'));
+    expect(refused.status).toBe(422);
+    expect(((await refused.json()) as { code: string }).code).toBe('VALIDATION_FAILED');
+    expect(await statusOf(call('admin', auditPath(ids.project, '?entityType=film_supply_order')))).toBe(200);
+    const everything = await db.execute(sql`select count(*)::int as n from audit_events where after_state::text like '%03-1234-5678%'`);
+    expect((everything.rows[0] as { n: number }).n).toBe(0);
+    const record = await db.execute(sql`select after_state from audit_events where project_id = ${ids.project} and action = 'CSV_EXPORTED' and entity_id = 'audit_events' order by occurred_at desc limit 1`);
+    expect((record.rows[0] as { after_state: { filters: unknown } }).after_state.filters).toEqual({ entityType: 'film_supply_order' });
   });
 
   it('L-5 (intent): the export records count as audit rows, so a file at the limit makes the next unfiltered one too big — a filter still works', async () => {

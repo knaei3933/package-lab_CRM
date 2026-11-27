@@ -198,6 +198,9 @@ import {
 
 export interface AppOptions {
   db: AppDatabase;
+  /** P7 csv (test hooks): the CSV export snapshot's idle / lifetime limits; defaults 300 s / 15 min. */
+  exportSnapshotIdleTimeoutMs?: number | undefined;
+  exportSnapshotMaxLifetimeMs?: number | undefined;
   secureCookies?: boolean;
   allowedOrigins?: readonly string[];
   trustedProxyCidrs?: readonly string[];
@@ -965,7 +968,9 @@ export function createApp({
   port = 3081,
   loginTimeoutMs = 15_000,
   healthDbTimeoutMs = 2_000,
-  idempotencyStore
+  idempotencyStore,
+  exportSnapshotIdleTimeoutMs,
+  exportSnapshotMaxLifetimeMs
 }: AppOptions) {
   // Every route transaction rechecks the target project under one advisory
   // lock; this wrapper is the production write guard and needs no extra pool.
@@ -11627,7 +11632,7 @@ export function createApp({
   registerP4Routes(app, { db, recordAuditEvent });
   registerP5Routes(app, { db, recordAuditEvent });
   registerUserRoutes(app, { db, recordAuditEvent });
-  registerExportRoutes(app, { db, recordAuditEvent });
+  registerExportRoutes(app, { db, recordAuditEvent, snapshotIdleTimeoutMs: exportSnapshotIdleTimeoutMs, snapshotMaxLifetimeMs: exportSnapshotMaxLifetimeMs });
 
   return app;
 }
