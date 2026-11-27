@@ -37,6 +37,7 @@ const BIG = 60;
 const EVENT_COUNT = 250;
 const DECISION_COUNT = 230;
 const orderCode = (n: number) => `FSO-R06-${String(n).padStart(3, '0')}`;
+const cap = { quoteDoc: '', quoteVersion: '', paper: '', event: '' };
 const closed = { order: '', paper: '', event: '' };
 const big = { revision2: '', order: '', line: '', docA: '', docB: '', versionA1: '', versionA2: '', versionB: '', revision: '', approval: '', delivery: '', paper: '', events: [] as string[], newestDecisionEvent: '' };
 const jar = vi.hoisted(() => ({ session: '' as string | null, project: '' as string | null }));
@@ -159,6 +160,10 @@ beforeAll(async () => {
   await db.execute(sql`insert into audit_events (id, project_id, actor_user_id, action, entity_type, entity_id, before_state, after_state, occurred_at)
     select gen_random_uuid(), ${ids.project}::uuid, ${ids.admin}::uuid, 'FILM_SUPPLY_ORDER_TRANSITIONED', 'film_supply_order', o.id::text,
       '{"status":"DRAFT"}'::jsonb, '{"status":"ON_HOLD"}'::jsonb, timestamptz '2026-11-05 03:00:00+00' from film_supply_orders o where o.code = ${orderCode(ORDER_COUNT)}`);
+  // an OLDER hold of the same order by another person: the newest one (the representative's) is the answer
+  await db.execute(sql`insert into audit_events (id, project_id, actor_user_id, action, entity_type, entity_id, before_state, after_state, occurred_at)
+    select gen_random_uuid(), ${ids.project}::uuid, ${ids.staff}::uuid, 'FILM_SUPPLY_ORDER_TRANSITIONED', 'film_supply_order', o.id::text,
+      '{"status":"DRAFT"}'::jsonb, '{"status":"ON_HOLD"}'::jsonb, timestamptz '2026-11-04 03:00:00+00' from film_supply_orders o where o.code = ${orderCode(ORDER_COUNT)}`);
   // Order 61: a cancelled maker paper whose one send was confirmed by the representative (a decision row, no audit row).
   const { rows: closedRows } = await db.execute(sql`select id from film_supply_orders where code = ${orderCode(BIG + 1)}`);
   closed.order = String(closedRows[0]!.id); closed.paper = uuidv7(); closed.event = uuidv7(new Date(at.getTime() + 500));
@@ -189,6 +194,22 @@ beforeAll(async () => {
     values (${capOrder}, ${ids.capProject}, 'FSO-R06-CAP', 'DRAFT', ${ids.capSevenPo}, 'on_delivery', ${ids.staff})`);
   await db.execute(sql`insert into film_supply_order_lines (id, film_supply_order_id, line_number, description, ordered_quantity, unit)
     select gen_random_uuid(), ${capOrder}::uuid, n, 'cap', 1, 'sheets' from generate_series(1, 2001) as n`);
+  // Rows of EVERY kind in the second project too (and none of them may show in the main project's answer):
+  // a quote document with a price in its file name, a settled send, a readiness evaluation, a cancellation flag.
+  cap.quoteDoc = uuidv7(); cap.quoteVersion = uuidv7(); cap.paper = uuidv7(); cap.event = uuidv7();
+  const capAt = new Date('2026-11-03T00:00:00Z');
+  await db.insert(documents).values({ id: cap.quoteDoc, projectId: ids.capProject, documentType: 'film_quote_kanei', issuerEntity: 'kanei', originalFilename: '見積_単価4321円.pdf', createdByUserId: ids.staff, createdAt: capAt, updatedAt: capAt });
+  await db.insert(documentVersions).values({ id: cap.quoteVersion, documentId: cap.quoteDoc, versionNumber: 1, sha256: 'f'.repeat(64), byteSize: 9, storagePath: 'r06/q1', originalFilename: '見積_単価4321円.pdf', declaredMimeType: 'application/pdf', detectedMimeType: 'application/pdf', sizeCheckPassed: true, typeCheckPassed: true, createdByUserId: ids.staff, createdAt: capAt });
+  await db.insert(makerPurchaseOrders).values({ id: cap.paper, filmSupplyOrderId: capOrder, snapshot: {}, snapshotSha256: 'e'.repeat(64), status: 'CANCELLED', createdByUserId: ids.staff, createdAt: capAt, updatedAt: capAt } as typeof makerPurchaseOrders.$inferInsert);
+  await db.insert(makerPoEvents).values({ id: cap.event, makerPurchaseOrderId: cap.paper, eventType: 'SEND_EVIDENCE_REGISTERED', verificationStatus: 'PENDING_MANUAL_VERIFICATION', recordedByUserId: ids.staff, recordedAt: capAt });
+  await db.insert(makerPoSendManualVerifications).values({ id: uuidv7(), makerPoEventId: cap.event, makerPurchaseOrderId: cap.paper, result: 'confirmed', verifierName: '合成確認者CAP', verifiedAt: capAt, reasonNote: 'cap の根拠', recordedByUserId: ids.admin, recordedAt: capAt });
+  await db.execute(sql`insert into audit_events (id, project_id, actor_user_id, action, entity_type, entity_id, after_state, occurred_at) values
+    (${uuidv7()}, ${ids.capProject}, ${ids.admin}, 'COMMISSION_READINESS_EVALUATED', 'commission_readiness', ${ids.capProject}::text, '{"readinessState":"MISSING_DATA","isReady":false,"blocking":["FILM_DELIVERY_NOT_RECORDED"]}'::jsonb, '2026-11-03T01:00:00Z'),
+    (${uuidv7()}, ${ids.capProject}, ${ids.admin}, 'MAKER_PO_CANCELLED', 'maker_po_event', ${cap.event}::text, '{"newMakerPoRequiresCancellationAcknowledgement":true}'::jsonb, '2026-11-03T02:00:00Z')`);
+  // A deleted order (with a line) in the MAIN project: it must not show.
+  await db.execute(sql`with o as (insert into film_supply_orders (id, project_id, code, status, seven_purchase_order_id, payment_terms, created_by_user_id, deleted_at)
+      values (gen_random_uuid(), ${ids.project}, 'FSO-R06-DELETED', 'DRAFT', ${ids.sevenPo}, 'on_delivery', ${ids.staff}, now()) returning id)
+    insert into film_supply_order_lines (id, film_supply_order_id, line_number, description, ordered_quantity, unit) select gen_random_uuid(), o.id, 1, 'deleted', 1, 'sheets' from o`);
   // A deleted project the staff user is still assigned to.
   await db.insert(projects).values({ ...base, id: ids.goneProject, code: 'R06.GONE', name: '合成削除', status: 'ACTIVE', endCustomerAccountId: ids.cust, sevenAccountId: ids.seven, makerAccountId: ids.maker, deletedAt: new Date() });
   await db.insert(projectAssignments).values({ id: uuidv7(), userId: ids.staff, projectId: ids.goneProject });
@@ -406,5 +427,67 @@ describe('web screens on the records read (real API, in-process)', () => {
     expect(workspace.filmOrders).toHaveLength(ORDER_COUNT);
     expect(workspace.filmOrders.every((order) => order.lines.length === 0 && order.detailsHidden)).toBe(true);
     expect(workspace.documents.every((doc) => doc.detailsHidden)).toBe(true);
+  });
+});
+
+
+describe('second project: nothing of it shows in the first, and its own answer has every kind of row (fix 2)', () => {
+  it('keeps the other project\'s documents, decisions, readiness evaluation and cancellation flags out of this answer', async () => {
+    const main = (await records('admin')).body;
+    const text = JSON.stringify(main);
+    expect(text).not.toContain('見積_単価4321円');
+    expect(text).not.toContain(cap.event);
+    expect(text).not.toContain('合成確認者CAP');
+    expect(ofType(main, 'commission_readiness')).toEqual([]);
+    expect(main.events.some((event) => event.action === 'MAKER_PO_CANCELLED')).toBe(false);
+    expect(ofType(main, 'document').map((event) => event.entityId)).not.toContain(cap.quoteDoc);
+    // a deleted order (and its line) of this project is not listed either
+    expect(JSON.stringify(main)).not.toContain('FSO-R06-DELETED');
+    expect(ofType(main, 'film_supply_order_line')).toHaveLength(ORDER_COUNT);
+  });
+
+  it('answers the second project with its own rows of every kind', async () => {
+    const own = (await records('admin', ids.capProject)).body;
+    expect(ofType(own, 'document').map((event) => event.entityId)).toEqual([cap.quoteDoc]);
+    expect(ofType(own, 'document_version')).toHaveLength(1);
+    expect(own.events.filter((event) => event.action === 'MAKER_PO_SEND_MANUAL_VERIFICATION_RECORDED').map((event) => event.entityId)).toEqual([cap.event]);
+    expect(ofType(own, 'commission_readiness')[0]?.afterState).toMatchObject({ readinessState: 'MISSING_DATA', blocking: ['FILM_DELIVERY_NOT_RECORDED'] });
+    expect(own.events.find((event) => event.action === 'MAKER_PO_CANCELLED')?.afterState).toEqual({ newMakerPoRequiresCancellationAcknowledgement: true });
+  });
+
+  it('answers who held the order from the NEWEST hold, not the oldest', async () => {
+    const hold = (await records('admin')).body.events.find((event) => event.action === 'FILM_SUPPLY_ORDER_TRANSITIONED');
+    expect(hold?.actor?.displayName).toBe('合成R06-admin');
+    expect(hold?.occurredAt).toBe('2026-11-05T03:00:00.000Z');
+  });
+});
+
+describe('a quote\'s file name (it may carry the price) is the representative\'s and the operators\' only (fix 2, M-1)', () => {
+  const NAME = '見積_単価4321円';
+  it('shows it to admin and staff on the version row, never to the auditor or the viewer', async () => {
+    const answer = async (who: Who) => (await records(who, ids.capProject)).text;
+    expect(await answer('admin')).toContain(NAME);
+    expect(await answer('staff')).toContain(NAME);
+    expect(await answer('auditor')).not.toContain(NAME);
+    expect(await answer('viewer')).not.toContain(NAME);
+    // the same row's other facts stay readable to the auditor (it is the file NAME that is hidden)
+    const version = ofType((await records('auditor', ids.capProject)).body, 'document_version')[0]!;
+    expect(version.afterState).toMatchObject({ documentType: 'film_quote_kanei', versionNumber: 1, sha256: 'f'.repeat(64) });
+    expect(version.afterState).not.toHaveProperty('originalFilename');
+  });
+});
+
+describe('refusals read like the audit history\'s (fix 2, L-2)', () => {
+  it('uses the same words for 401, 403 and 400 as GET /audit-history', async () => {
+    const audit = async (who: Who | null, projectId: string) => {
+      const response = await app.request(`/api/projects/${projectId}/audit-history`, { headers: who ? { cookie: `${SESSION_COOKIE}=${tokens[who]!}` } : {} });
+      return { status: response.status, body: await response.json() as { error: string; code: string } };
+    };
+    for (const [who, projectId] of [[null, ids.project], ['outsider', ids.project], ['admin', 'not-a-uuid']] as const) {
+      const [one, two] = [await records(who, projectId), await audit(who, projectId)];
+      expect(one.status).toBe(two.status);
+      expect(one.body.code).toBe(two.body.code);
+      expect((one.body as unknown as { error: string }).error).toBe(two.body.error);
+    }
   });
 });

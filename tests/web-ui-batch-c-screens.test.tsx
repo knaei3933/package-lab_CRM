@@ -13,6 +13,7 @@ import {
 import { buildAuditViewForRole } from '../apps/api/src/audit-view.js';
 import type { AuditHistoryRow } from '../apps/api/src/audit-view.js';
 import { projectScreen } from './helpers/project-screen.js';
+import { recordsRowsOf } from './helpers/records-shape.js';
 
 /**
  * UI batch C, part 2 (screens): the maker-PO stage function, the status tone
@@ -210,7 +211,7 @@ function serveAs(role: Role, rows: AuditHistoryRow[] = ROWS, sendEvents: unknown
       return ok({ id: PROJECT_ID, code: 'CMP-F1-C', name: '合成C', route: 'F1', status: 'ACTIVE' });
     }
     if (apiPath === '/api/status-labels') return ok(japaneseStatusSurface());
-    if (apiPath.includes('/records')) return ok({ events: JSON.parse(JSON.stringify(buildAuditViewForRole(role, rows))), truncated: [] });
+    if (apiPath.includes('/records')) return ok({ events: JSON.parse(JSON.stringify(buildAuditViewForRole(role, recordsRowsOf(rows)))), truncated: [] });
     if (apiPath.includes('/audit-history')) {
       const entityType = new URL(apiPath, 'http://x').searchParams.get('entityType');
       const selected = rows.filter((row) => row.entityType === entityType);

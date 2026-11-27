@@ -20,6 +20,7 @@ import type { AuditHistoryRow } from '../apps/api/src/audit-view.js';
 import { buildMakerPoViewForRole } from '../apps/api/src/maker-po-view.js';
 import type { MakerPoRecord } from '../apps/api/src/maker-po-view.js';
 import { projectScreen } from './helpers/project-screen.js';
+import { recordsRowsOf } from './helpers/records-shape.js';
 
 /**
  * UI batch B (flow visibility): the progress stepper and 「次にやること」, the
@@ -238,7 +239,7 @@ function serveAs(role: Role | null, rows: AuditHistoryRow[] = ROWS, viewRole: Ro
       return ok({ id: PROJECT_ID, code: 'CMP-F1-B', name: '合成B', route: 'F1', status: 'ACTIVE' });
     }
     if (apiPath === '/api/status-labels') return ok(japaneseStatusSurface());
-    if (apiPath.includes('/records')) return ok({ events: JSON.parse(JSON.stringify(buildAuditViewForRole(viewRole, rows))), truncated: [] });
+    if (apiPath.includes('/records')) return ok({ events: JSON.parse(JSON.stringify(buildAuditViewForRole(viewRole, recordsRowsOf(rows)))), truncated: [] });
     if (apiPath.includes('/audit-history')) {
       const entityType = new URL(apiPath, 'http://x').searchParams.get('entityType');
       const selected = rows.filter((row) => row.entityType === entityType);

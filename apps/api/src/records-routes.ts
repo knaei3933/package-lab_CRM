@@ -22,7 +22,6 @@ import {
 import { canPerform } from '@kanei/core';
 import { getSessionUser, toActor, type AppDatabase } from './auth.js';
 import { buildAuditViewForRole, type AuditHistoryRow } from './audit-view.js';
-import { ERROR_MESSAGES_JA } from './error-codes.js';
 
 /**
  * p7/search R06: the project's records, read from the tables themselves.
@@ -83,16 +82,19 @@ export function registerRecordsRoutes(app: Hono<any>, deps: RecordsRouteDeps): v
 
   app.get('/api/projects/:projectId/records', async (context) => {
     const user = await getSessionUser(context.req.raw, db);
-    if (!user) return context.json({ error: ERROR_MESSAGES_JA.AUTH_REQUIRED, code: 'AUTH_REQUIRED' }, 401);
+    if (!user) return context.json({ error: '認証が必要です', code: 'AUTH_REQUIRED' }, 401);
     const projectId = context.req.param('projectId');
     if (!UUID_PATTERN.test(projectId)) {
-      return context.json({ error: ERROR_MESSAGES_JA.INVALID_PATH_PARAMETER, code: 'INVALID_PATH_PARAMETER' }, 400);
+      return context.json({
+        error: '経路パラメータ（projectId）はUUIDである必要があります',
+        code: 'INVALID_PATH_PARAMETER'
+      }, 400);
     }
     const [project] = await db.select({ id: projects.id, deletedAt: projects.deletedAt }).from(projects)
       .where(eq(projects.id, projectId)).limit(1);
     if (!project || project.deletedAt) return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
     if (!canPerform(toActor(user), 'audit_history:read', 'F1', projectId).allowed) {
-      return context.json({ error: ERROR_MESSAGES_JA.FORBIDDEN, code: 'FORBIDDEN' }, 403);
+      return context.json({ error: '権限がありません', code: 'FORBIDDEN' }, 403);
     }
 
     const rowActor = (id: string | null, name: string | null, role: unknown): Actor => (id && name !== null ? { id, displayName: name, role: role === null ? null : String(role) } : null);
@@ -152,6 +154,8 @@ export function registerRecordsRoutes(app: Hono<any>, deps: RecordsRouteDeps): v
       db.select({
         id: documentVersions.id, documentId: documentVersions.documentId, versionNumber: documentVersions.versionNumber,
         sha256: documentVersions.sha256, originalFilename: documentVersions.originalFilename, createdAt: documentVersions.createdAt,
+        // The audit row of an upload carries the document type; the auditor filter hides a quote's file name by it.
+        documentType: documents.documentType,
         actorId: users.id, actorName: users.displayName, actorRole: users.role
       }).from(documentVersions)
         .innerJoin(documents, eq(documents.id, documentVersions.documentId))
@@ -222,19 +226,39 @@ export function registerRecordsRoutes(app: Hono<any>, deps: RecordsRouteDeps): v
     ]);
 
     const orders = take('film_supply_order', orderRows);
-    // Who held an order and when is history: ONE point read of the newest hold row per held order (by entity id),
-    // not a window. The reason itself is the order row's own column.
+    // The three exception states (a hold and the two reviews) keep two facts only in the audit trail, so they are read
+    // by entity id, two point reads at most for the whole project (never a window, never one read per order):
+    //  - the state the order was in before it entered the exception (the web's `lastNormalStatus`: the newest
+    //    transition into an exception state whose own `before` state was a normal one);
+    //  - who put an order on hold and when (the newest transition into ON_HOLD).
+    // The reason of a hold is the order row's own column.
+    const EXCEPTION_STATES = ['ON_HOLD', 'CHANGE_REVIEW', 'CANCELLATION_REVIEW'];
+    const exceptionIds = orders.filter((order) => EXCEPTION_STATES.includes(String(order.status))).map((order) => order.id);
     const heldIds = orders.filter((order) => String(order.status) === 'ON_HOLD').map((order) => order.id);
-    const holdRows = heldIds.length === 0 ? [] : await db.selectDistinctOn([auditEvents.entityId], {
-      entityId: auditEvents.entityId, occurredAt: auditEvents.occurredAt,
-      actorId: users.id, actorName: users.displayName, actorRole: users.role
-    }).from(auditEvents).leftJoin(users, eq(users.id, auditEvents.actorUserId))
-      .where(and(
-        eq(auditEvents.projectId, projectId), eq(auditEvents.entityType, 'film_supply_order'),
-        inArray(auditEvents.entityId, heldIds), sql`${auditEvents.afterState}->>'status' = 'ON_HOLD'`
-      ))
-      .orderBy(auditEvents.entityId, desc(auditEvents.occurredAt), desc(auditEvents.id));
+    const projectOrderTrail = (ids: string[]) => and(
+      eq(auditEvents.projectId, projectId), eq(auditEvents.entityType, 'film_supply_order'), inArray(auditEvents.entityId, ids)
+    );
+    const [entryRows, holdRows] = await Promise.all([
+      exceptionIds.length === 0 ? [] : db.selectDistinctOn([auditEvents.entityId], {
+        entityId: auditEvents.entityId, beforeStatus: sql<string>`${auditEvents.beforeState}->>'status'`,
+        afterStatus: sql<string>`${auditEvents.afterState}->>'status'`, occurredAt: auditEvents.occurredAt,
+        actorId: users.id, actorName: users.displayName, actorRole: users.role
+      }).from(auditEvents).leftJoin(users, eq(users.id, auditEvents.actorUserId))
+        .where(and(
+          projectOrderTrail(exceptionIds),
+          sql`${auditEvents.afterState}->>'status' in ('ON_HOLD', 'CHANGE_REVIEW', 'CANCELLATION_REVIEW')`,
+          sql`${auditEvents.beforeState}->>'status' is not null and ${auditEvents.beforeState}->>'status' not in ('ON_HOLD', 'CHANGE_REVIEW', 'CANCELLATION_REVIEW', 'CANCELLED')`
+        ))
+        .orderBy(auditEvents.entityId, desc(auditEvents.occurredAt), desc(auditEvents.id)),
+      heldIds.length === 0 ? [] : db.selectDistinctOn([auditEvents.entityId], {
+        entityId: auditEvents.entityId, occurredAt: auditEvents.occurredAt,
+        actorId: users.id, actorName: users.displayName, actorRole: users.role
+      }).from(auditEvents).leftJoin(users, eq(users.id, auditEvents.actorUserId))
+        .where(and(projectOrderTrail(heldIds), sql`${auditEvents.afterState}->>'status' = 'ON_HOLD'`))
+        .orderBy(auditEvents.entityId, desc(auditEvents.occurredAt), desc(auditEvents.id))
+    ]);
     const heldBy = new Map(holdRows.map((row) => [row.entityId, row]));
+    const enteredFrom = new Map(entryRows.map((row) => [row.entityId, row]));
     const lines = take('film_supply_order_line', lineRows);
     const fillings = take('filling_order', fillingRows);
     const fillingLines = take('filling_order_line', fillingLineRows);
@@ -255,12 +279,17 @@ export function registerRecordsRoutes(app: Hono<any>, deps: RecordsRouteDeps): v
         id: order.id, code: order.code, status: String(order.status), sevenPurchaseOrderId: order.sevenPurchaseOrderId,
         paymentTerms: order.paymentTerms, lineCount: order.lineCount
       }));
-      // The reason of a hold lives on the order row (who held it and when is history, kept in the audit trail).
-      if (String(order.status) === 'ON_HOLD') {
-        const heldRow = heldBy.get(order.id);
-        pending.push(record('film_supply_order', 'FILM_SUPPLY_ORDER_TRANSITIONED', order.id, heldRow?.occurredAt ?? order.updatedAt, {
-          status: 'ON_HOLD', holdReason: order.holdReason
-        }, heldRow ? rowActor(heldRow.actorId, heldRow.actorName, heldRow.actorRole) : null));
+      // An order in an exception state also gets one transition record: `beforeState.status` is the state it left
+      // (role-shaped like the audit row: `status` is on every role's allowlist), the hold reason is the row's own column.
+      if (EXCEPTION_STATES.includes(String(order.status))) {
+        const entered = enteredFrom.get(order.id);
+        const heldRow = String(order.status) === 'ON_HOLD' ? heldBy.get(order.id) : undefined;
+        const row = heldRow ?? entered;
+        const transition = record('film_supply_order', 'FILM_SUPPLY_ORDER_TRANSITIONED', order.id, row?.occurredAt ?? order.updatedAt,
+          String(order.status) === 'ON_HOLD' ? { status: 'ON_HOLD', holdReason: order.holdReason } : { status: String(order.status) },
+          row ? rowActor(row.actorId, row.actorName, row.actorRole) : null);
+        if (entered?.beforeStatus) transition.row.beforeState = { status: entered.beforeStatus };
+        pending.push(transition);
       }
     }
     for (const line of lines) {
@@ -311,7 +340,7 @@ export function registerRecordsRoutes(app: Hono<any>, deps: RecordsRouteDeps): v
     }
     for (const version of versions) {
       pending.push(record('document_version', 'DOCUMENT_VERSION_UPLOADED', version.id, version.createdAt, {
-        id: version.id, documentId: version.documentId, versionNumber: version.versionNumber,
+        id: version.id, documentId: version.documentId, documentType: String(version.documentType), versionNumber: version.versionNumber,
         sha256: version.sha256, originalFilename: version.originalFilename
       }, rowActor(version.actorId, version.actorName, version.actorRole)));
     }

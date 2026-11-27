@@ -5,6 +5,7 @@ import { cloneElement, isValidElement } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { recordsRowsOf } from './helpers/records-shape.js';
 
 /**
  * p6 int (audit44c REMAINING §1, conductor decisions 2026-11-23): the web half of
@@ -346,7 +347,7 @@ describe('H10: the viewer\'s overview names the order beside its stage', () => {
     callApi.mockImplementation(async (url: string) => {
       const target = String(url);
       if (target.includes('/audit-history') || target.includes('/records')) {
-        const view = buildAuditViewForRole('viewer', ROWS.map((entry) => ({ ...entry, occurredAt: new Date(entry.occurredAt) })) as never);
+        const view = buildAuditViewForRole('viewer', (target.includes('/records') ? recordsRowsOf(ROWS) : ROWS).map((entry) => ({ ...entry, occurredAt: new Date(entry.occurredAt) })) as never);
         return ok({ events: JSON.parse(JSON.stringify(view)) });
       }
       if (target.includes('/status-labels')) return ok({ filmSupplyOrderStates: [] });

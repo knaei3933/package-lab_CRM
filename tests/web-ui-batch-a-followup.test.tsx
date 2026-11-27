@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildAuditViewForRole } from '../apps/api/src/audit-view.js';
 import type { AuditHistoryRow } from '../apps/api/src/audit-view.js';
 import { projectScreen } from './helpers/project-screen.js';
+import { recordsRowsOf } from './helpers/records-shape.js';
 
 /**
  * UI batch A follow-up (review of 938abf6: M1, M2, M4, L1, L3, L5).
@@ -172,7 +173,7 @@ function serveAs(role: Role) {
     }
     // p7/search R06: the workspace reads the records (the same role-shaped rows, all entity types in one answer).
     if (apiPath.includes('/records')) {
-      return { ok: true, status: 200, error: null, data: { events: JSON.parse(JSON.stringify(buildAuditViewForRole(role, ROWS))), truncated: [] } };
+      return { ok: true, status: 200, error: null, data: { events: JSON.parse(JSON.stringify(buildAuditViewForRole(role, recordsRowsOf(ROWS)))), truncated: [] } };
     }
     if (apiPath.includes('/audit-history')) {
       const entityType = new URL(apiPath, 'http://x').searchParams.get('entityType');

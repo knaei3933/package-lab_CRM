@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildAuditViewForRole } from '../apps/api/src/audit-view.js';
 import type { AuditHistoryRow } from '../apps/api/src/audit-view.js';
+import { recordsRowsOf } from './helpers/records-shape.js';
 
 /**
  * UI batch A (P1-4), end to end through the web data layer: loadWorkspace()
@@ -76,7 +77,7 @@ function serveAs(role: 'admin' | 'staff' | 'viewer') {
       return { ok: true, status: 200, error: null, data: { filmSupplyOrderStates: [], makerPurchaseOrderStatuses: [], commissionReadinessStates: [], fillingDeliveryConfirmationStates: [], approvalOrganizations: [] } };
     }
     const entityType = new URL(path, 'http://x').searchParams.get('entityType');
-    const rows = path.includes('/records') ? ROWS : ROWS.filter((row) => row.entityType === entityType);
+    const rows = path.includes('/records') ? recordsRowsOf(ROWS) : ROWS.filter((row) => row.entityType === entityType);
     // JSON round trip: absent keys stay absent, exactly as over HTTP.
     const events = JSON.parse(JSON.stringify(buildAuditViewForRole(role, rows)));
     return { ok: true, status: 200, error: null, data: { events } };
