@@ -60,6 +60,7 @@ export const EVIDENCE_PATH = '/evidence';
 
 export const DASHBOARD_PATH = '/dashboard';
 export const GUIDE_PATH = '/guide';
+export const SEARCH_PATH = '/search';
 /** P1 R26: the role's home — 承認箱 (representative), 自分の作業 (staff), 履歴 (viewer). */
 export const HOME_PATH = '/home';
 
@@ -91,6 +92,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
     title: '一覧',
     items: [
       { href: '/orders', label: '発注の一覧', ko: '발주 목록', roles: READERS },
+      { href: SEARCH_PATH, label: '発注の検索', ko: '발주 검색', roles: READERS },
       { href: '/approvals', label: '承認（閲覧）', ko: '승인(열람)', roles: ['auditor'] },
       { href: '/maker-po', label: 'メーカー発注（閲覧）', ko: '제조사 발주(열람)', roles: ['viewer', 'auditor'] },
       { href: '/deliveries', label: '納品・手数料（閲覧）', ko: '납품·수수료(열람)', roles: ['viewer'] },
@@ -190,6 +192,12 @@ export const SCREEN_GUIDES: Readonly<Record<string, ScreenGuide>> = {
     step: 1,
     phase: '受付・発注',
     doHere: 'フィルム発注とセブン化学発注書の一覧です（閲覧用）。記録・状態の変更・保留や取消は、各行の「発注の画面」で行います。新しい発注は「新しいフィルム発注を登録する」から。',
+    next: null
+  },
+  [SEARCH_PATH]: {
+    step: null,
+    phase: '一覧',
+    doHere: '全案件のフィルム発注を、案件コード・発注コード、状態、期間（顧客は代表者のみ）で探します。見えるのは自分が開ける案件の発注だけです。ここでは記録しません。',
     next: null
   },
   '/documents': {

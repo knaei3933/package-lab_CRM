@@ -119,14 +119,14 @@ describe('sidebar menu by role (A)', () => {
     // P5 R5: 取引先の連絡先 (admin only) joins 設定 after メーカーの宛先.
     // p7/proj: 案件の登録 (admin only) heads 設定.
     // p7/users: 利用者の管理 (admin only) follows 取引先の連絡先.
-    expect(navHrefsForRole('admin')).toEqual(['/home', '/dashboard', '/orders', '/evidence', '/projects/new', '/makers', '/partners', '/users', '/guide', '/status']);
-    expect(navHrefsForRole('staff')).toEqual(['/home', '/dashboard', '/orders', '/evidence', '/guide', '/status']);
+    expect(navHrefsForRole('admin')).toEqual(['/home', '/dashboard', '/orders', '/search', '/evidence', '/projects/new', '/makers', '/partners', '/users', '/guide', '/status']);
+    expect(navHrefsForRole('staff')).toEqual(['/home', '/dashboard', '/orders', '/search', '/evidence', '/guide', '/status']);
     expect(navGroupsForRole('admin').map((group) => group.key)).toEqual(['home', 'lists', 'master', 'help']);
   });
 
   it('a viewer is not shown 文書 and 承認 (the API refuses it document:read and artwork_approval:read)', () => {
     // The viewer cannot open the order screen (H10①): it keeps the screens it reads, named 「（閲覧）」.
-    expect(navHrefsForRole('viewer')).toEqual(['/home', '/dashboard', '/orders', '/maker-po', '/deliveries', '/guide', '/status']);
+    expect(navHrefsForRole('viewer')).toEqual(['/home', '/dashboard', '/orders', '/search', '/maker-po', '/deliveries', '/guide', '/status']);
     // A group with no item left for the role is dropped, not shown empty.
     expect(navGroupsForRole('viewer').map((group) => group.key)).not.toContain('master');
   });
