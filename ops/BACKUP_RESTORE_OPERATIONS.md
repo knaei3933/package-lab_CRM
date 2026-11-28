@@ -155,7 +155,7 @@ BACKUP_ROOT=/... BACKUP_SECONDARY_ROOT=/... BACKUP_STATE_DIR=/... \
 
 ## 11. 同時実行・スナップショット・停止
 
-- `backup.lock`（`BACKUP_STATE_DIR` 内）を最初に取る。続けて `TMPDIR` 内の `.kanei-backup-tmp.lock` も取る。掃除は `TMPDIR` を単位に作業フォルダを消すため、ロックも同じ単位で持つ（掃除の側を「pid が生きていない・年齢」で絞る案より、実装が単純で、2 つの実行が互いの作業フォルダに触れない保証が強い）。`BACKUP_STATE_DIR` がちがっても `TMPDIR` が同じ後着は、`another backup is using this TMPDIR`・終了コード 2 で断られ、状態・保存先・作業フォルダに何もしない。別の `TMPDIR` を使えば並行できる。
+- `backup.lock`（`BACKUP_STATE_DIR` 内）を最初に取る。続けて `TMPDIR` 内の `.kanei-backup-tmp.lock` も取る。掃除は `TMPDIR` を単位に作業フォルダを消すため、ロックも同じ単位で持つ（掃除の側を「pid が生きていない・年齢」で絞る案より、実装が単純で、2 つの実行が互いの作業フォルダに触れない保証が強い）。`BACKUP_STATE_DIR` がちがっても `TMPDIR` が同じ後着は、`another backup is using this TMPDIR`・終了コード 2 で断られ、状態・保存先・作業フォルダに何もしない。別の `TMPDIR` を使えば並行できる。ロックのファイル（2 つとも）が別のユーザーの持ち物なら（`TMPDIR` を共有の `/tmp` にしたとき、ほかのユーザーが先に作った場合など）、`refused: <パス> is owned by another user`・終了コード 2 で断る。`TMPDIR` のロックのときは、ほかの断りと同じく失敗として記録し、通知する（静かには断らない）。
 - ロックを取れなかった後着の説明（以下、同じ `backup.lock` の場合）:ロックを取れなかった後着は、メッセージ `another backup is already running`・終了コード 2 で終わり、他の実行の作業フォルダ・`last-attempt.json`・保存先を何も変えない（作業フォルダも作らない）。SIGKILL 残渣の exact 名の work directory は、ロックを取れた実行だけが消す。
 - 行数の記録と `pg_dump` は同じ時点で行う。1 本の `REPEATABLE READ` トランザクションが `pg_export_snapshot()` を取り、その中で表ごとの行数を数え、`pg_dump --snapshot=<id>` が同じ時点を dump する。dump 中も書き込みは止まらず、数えたあとに入った行で不合格にならない。保持用の接続は成功・失敗・SIGTERM/SIGINT・親の SIGKILL（stdin の EOF）のいずれでも ROLLBACK して閉じ、`idle in transaction` を残さない。
 - パスワードはファイルに書かない。子プロセスの環境変数（`PGPASSWORD`）だけで渡し、argv にも出さない。`restore-verification.sh` と `run-restore-drill.sh` も同じで、`pgpass` 系のファイルは作らない（`PGPASSFILE` を呼び出し側が渡した場合だけ、そのファイルを使う）。

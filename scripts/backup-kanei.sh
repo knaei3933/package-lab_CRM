@@ -296,6 +296,14 @@ lock_fd_matches_path() {
   at_path=$(stat -c '%d:%i:%F' -- "$lock_path" 2>/dev/null) || return 1
   [[ "$opened" == "$at_path" && "$opened" == *:regular* ]]
 }
+# The lock is opened read-only, so in a shared sticky folder (TMPDIR=/tmp) a lock file made by ANOTHER user opens too, and if
+# that user keeps it flocked every run would be refused as "another backup is using this TMPDIR" with nothing recorded (L-A).
+# What was opened must belong to this user; a foreign one is refused like the other lock refusals.
+lock_fd_owned_by_me() {
+  local owner
+  owner=$(stat -L -c '%u' "/proc/self/fd/$1" 2>/dev/null) || return 1
+  [[ "$owner" == "$(id -u)" ]]
+}
 if [[ -L "$state_dir/backup.lock" ]]; then
   echo "refused: $state_dir/backup.lock is a symbolic link" >&2
   exit 2
@@ -308,6 +316,10 @@ fi
 [[ -e "$state_dir/backup.lock" ]] || ( set -o noclobber; : > "$state_dir/backup.lock" ) 2>/dev/null || true
 if ! { exec 9<"$state_dir/backup.lock"; } 2>/dev/null || ! lock_fd_matches_path 9 "$state_dir/backup.lock"; then
   echo "refused: $state_dir/backup.lock changed while it was opened" >&2
+  exit 2
+fi
+if ! lock_fd_owned_by_me 9; then
+  echo "refused: $state_dir/backup.lock is owned by another user" >&2
   exit 2
 fi
 if ! flock -n 9; then
@@ -345,6 +357,11 @@ fi
 [[ -e "$tmp_root/.kanei-backup-tmp.lock" ]] || ( set -o noclobber; : > "$tmp_root/.kanei-backup-tmp.lock" ) 2>/dev/null || true
 if ! { exec 8<"$tmp_root/.kanei-backup-tmp.lock"; } 2>/dev/null || ! lock_fd_matches_path 8 "$tmp_root/.kanei-backup-tmp.lock"; then
   failure_reason="refused: $tmp_root/.kanei-backup-tmp.lock changed while it was opened"
+  { echo "$failure_reason" >&2; exit 2; }
+fi
+# Checked before the flock, so a foreign lock is never mistaken for another run of this user (that one stays quiet).
+if ! lock_fd_owned_by_me 8; then
+  failure_reason="refused: $tmp_root/.kanei-backup-tmp.lock is owned by another user"
   { echo "$failure_reason" >&2; exit 2; }
 fi
 if ! flock -n 8; then

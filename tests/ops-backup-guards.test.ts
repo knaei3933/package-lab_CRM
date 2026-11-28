@@ -62,13 +62,15 @@ async function makeCase(options: { documents?: boolean } = {}) {
 }
 type Case = Awaited<ReturnType<typeof makeCase>>;
 
-function runScript(c: Case, extra: Record<string, string> = {}) {
-  return new Promise<{ code: number; stdout: string; stderr: string }>(resolve => {
+/** `pathPrefix` puts more stand-ins in front of the shared ones; `timeoutMs` bounds a run that could block (it is then SIGKILLed). */
+function runScript(c: Case, extra: Record<string, string> = {}, options: { pathPrefix?: string; timeoutMs?: number } = {}) {
+  return new Promise<{ code: number; stdout: string; stderr: string; killed: boolean }>(resolve => {
     execFile('bash', [script], {
       cwd: process.cwd(),
-      timeout: 60_000,
+      timeout: options.timeoutMs ?? 60_000,
+      killSignal: 'SIGKILL',
       env: childEnv({
-        PATH: `${bin}:${process.env.PATH ?? ''}`,
+        PATH: `${options.pathPrefix ? `${options.pathPrefix}:` : ''}${bin}:${process.env.PATH ?? ''}`,
         HOME: c.root,
         GUARD_CALLS: c.calls,
         DATABASE_URL: FAKE_URL,
@@ -86,9 +88,29 @@ function runScript(c: Case, extra: Record<string, string> = {}) {
       })
     }, (error, stdout, stderr) => {
       const code = error ? (typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : -1) : 0;
-      resolve({ code, stdout: String(stdout), stderr: String(stderr) });
+      const killed = Boolean(error && (error as { killed?: boolean }).killed);
+      resolve({ code, stdout: String(stdout), stderr: String(stderr), killed });
     });
   });
+}
+
+/**
+ * L-A: a stat stand-in that reports another owner (uid 0) for what is open on descriptor `fd`, and is the real stat for every other
+ * call. Another local user cannot be made here, so this is how a lock file someone else created in a shared sticky TMPDIR is shown
+ * to the script. The descriptor is inherited by the stand-in (and by the real stat it runs), so /proc/self/fd/<fd> names the same file.
+ */
+async function foreignOwnerStat(c: Case, fd: string) {
+  const realStat = ['/usr/bin/stat', '/bin/stat'].find(candidate => existsSync(candidate));
+  expect(realStat, 'a real stat binary').toBeDefined();
+  const fakeBin = path.join(c.root, 'stat-bin');
+  await mkdir(fakeBin, { mode: 0o700 });
+  await writeFile(path.join(fakeBin, 'stat'), [
+    '#!/bin/bash',
+    `out=$(${realStat} "$@") || exit $?`,
+    `case " $* " in *" /proc/self/fd/${fd}"|*" /proc/self/fd/${fd} "*) [[ "$out" == "$(id -u)" ]] && out=0 ;; esac`,
+    'printf "%s\\n" "$out"'
+  ].join('\n'), { mode: 0o700 });
+  return fakeBin;
 }
 
 const LOCKS = [
@@ -198,6 +220,69 @@ describe('backup lock files', () => {
     it('refuses when what was opened is not a regular file', async () => {
       // the directory itself is moved to the path, so device and inode agree and only the file type refuses it
       expect(await harness('exec 9<d && mv lock lock.old && mv d lock')).toBe('REFUSE');
+    });
+  });
+
+  // L-A: the locks are opened read-only, so in a shared sticky TMPDIR (/tmp) a lock file another user made (and keeps flocked)
+  // would open fine and refuse every run "quietly" (no state, no alert). What was opened must belong to this user.
+  describe('lock file owned by another user (L-A)', () => {
+    it('lock_fd_owned_by_me refuses an existing file this user does not own (opened read-only, never written)', async () => {
+      expect(process.getuid?.(), 'this check needs a non-root user').not.toBe(0);
+      const foreign = ['/etc/passwd', '/etc/group', '/etc/hostname'].find(candidate => existsSync(candidate) && statSync(candidate).uid !== process.getuid?.());
+      expect(foreign, 'an existing readable file owned by someone else').toBeDefined();
+      const before = readFileSync(foreign as string);
+      const c = await makeCase();
+      const file = path.join(c.root, 'owner-harness.sh');
+      await writeFile(file, [
+        '#!/bin/bash',
+        'set -u',
+        `body=$(awk '/^lock_fd_owned_by_me\\(\\) \\{/ {on=1} on {print} on && /^\\}/ {exit}' ${JSON.stringify(script)})`,
+        '[[ -n "$body" ]] || { echo no-function; exit 9; }',
+        'eval "$body"',
+        'printf "mine\\n" > "$2"',
+        'exec 9<"$1"',
+        'if lock_fd_owned_by_me 9; then echo FOREIGN-MATCH; else echo FOREIGN-REFUSE; fi',
+        'exec 9<"$2"',
+        'if lock_fd_owned_by_me 9; then echo OWN-MATCH; else echo OWN-REFUSE; fi'
+      ].join('\n'), { mode: 0o700 });
+      const out = await new Promise<string>(resolve => execFile('bash', [file, foreign as string, path.join(c.root, 'own')], { timeout: 30_000 }, (_e, stdout) => resolve(String(stdout).trim())));
+      expect(out.split('\n')).toEqual(['FOREIGN-REFUSE', 'OWN-MATCH']);
+      expect(readFileSync(foreign as string).equals(before)).toBe(true);
+    });
+
+    it('refuses a TMPDIR lock owned by another user with rc 2 and a fixed line, recorded as failed and alerted (not quietly)', async () => {
+      const c = await makeCase();
+      const lock = path.join(c.tmp, '.kanei-backup-tmp.lock');
+      await writeFile(lock, '', { mode: 0o644 });
+      const alert = path.join(c.root, 'alert.txt');
+      const result = await runScript(c, { BACKUP_ALERT_CMD: `cat > ${JSON.stringify(alert)}` }, { pathPrefix: await foreignOwnerStat(c, '8') });
+      const line = `refused: ${lock} is owned by another user`;
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain(line);
+      expect(result.stderr).not.toContain('another backup is using this TMPDIR');
+      expect(result.stderr).not.toContain('DOCUMENT_STORAGE_DIR');
+      const state = JSON.parse(readFileSync(path.join(c.state, 'last-attempt.json'), 'utf8')) as { status: string; reason: string };
+      expect(state.status).toBe('failed');
+      expect(state.reason).toBe(line);
+      expect(readFileSync(alert, 'utf8')).toMatch(/^KANEI backup FAILED /);
+      expect(readFileSync(alert, 'utf8')).toContain(`reason: ${line};`);
+    });
+
+    it('refuses a run lock in the state folder owned by another user with rc 2 and a fixed line', async () => {
+      const c = await makeCase();
+      const lock = path.join(c.state, 'backup.lock');
+      await writeFile(lock, '', { mode: 0o644 });
+      const result = await runScript(c, {}, { pathPrefix: await foreignOwnerStat(c, '9') });
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain(`refused: ${lock} is owned by another user`);
+      expect(result.stderr).not.toContain('DOCUMENT_STORAGE_DIR');
+    });
+
+    it('still passes both locks when they are this user\'s own files (the stand-in changes nothing else)', async () => {
+      const c = await makeCase();
+      const result = await runScript(c, {}, { pathPrefix: await foreignOwnerStat(c, '7') });
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain('DOCUMENT_STORAGE_DIR is not a directory');
     });
   });
 });
