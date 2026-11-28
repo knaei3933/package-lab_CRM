@@ -21,6 +21,13 @@
   line-height: 1.6;
 }
 
+/* p7/polish fix 1 (review L-3): the limit under the 表示名 field, in the field's label. */
+.p7-users-hint {
+  color: var(--ink-sub);
+  font-size: 0.8125rem;
+  font-weight: 400;
+}
+
 .p7-users-card {
   margin-top: 1rem;
   padding: clamp(1rem, 4vw, 1.25rem);

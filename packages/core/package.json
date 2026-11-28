@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./project-input": "./src/project-input.ts"
+    "./project-input": "./src/project-input.ts",
+    "./user-input": "./src/user-input.ts"
   }
 }

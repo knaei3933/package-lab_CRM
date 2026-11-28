@@ -4,6 +4,7 @@ import { notFound } from 'next/navigation';
 import { revalidatePath } from 'next/cache';
 import { callApi, loadSessionUser } from '../lib/api';
 import { refusalState } from '../lib/action-result';
+import { DISPLAY_NAME_MAX, displayNameLength } from '@kanei/core/user-input';
 import type { ActionState } from '../lib/types';
 
 const MANAGEABLE_ROLES = new Set(['staff', 'viewer', 'auditor']);
@@ -33,13 +34,34 @@ async function lifecycleAction(path: string, method: 'POST' | 'PATCH', body?: un
   };
 }
 
+/**
+ * p7/polish fix 1 (review L-3): the API answers a long display name with a bare
+ * 422, which the screen can only call 「入力内容に誤りがあります」. Counted here with
+ * the API's own function, the refusal names the field, the limit and the count.
+ * The API still decides; this only says it first.
+ */
+function displayNameTooLong(displayName: string): ActionState | null {
+  const count = displayNameLength(displayName);
+  if (count <= DISPLAY_NAME_MAX) return null;
+  return {
+    ok: false,
+    message: `表示名は${DISPLAY_NAME_MAX}文字までです（いま${count}文字）。短くしてから追加してください。`,
+    messageKo: `표시 이름은 ${DISPLAY_NAME_MAX}자까지입니다(지금 ${count}자). 줄인 뒤 추가하세요.`,
+    code: 'VALIDATION_FAILED',
+    settled: true
+  };
+}
+
 export async function createUserAction(_prev: ActionState | null, formData: FormData): Promise<ActionState> {
   await requireAdminAction();
+  const displayName = text(formData, 'displayName').trim();
+  const tooLong = displayNameTooLong(displayName);
+  if (tooLong) return tooLong;
   const answer = await callApi<{ user?: { id?: unknown }; initialPassword?: unknown }>('/api/users', {
     method: 'POST',
     body: {
       username: text(formData, 'username').trim(),
-      displayName: text(formData, 'displayName').trim(),
+      displayName,
       role: text(formData, 'role')
     }
   });

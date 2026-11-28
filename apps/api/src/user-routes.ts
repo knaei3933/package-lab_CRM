@@ -4,6 +4,7 @@ import { and, asc, eq, sql } from 'drizzle-orm';
 import { projectAssignments, sessions, users } from '@kanei/db/schema';
 import { uuidv7 } from '@kanei/db';
 import { canPerform, MANAGEABLE_USER_ROLES, type UserRole } from '@kanei/core';
+import { DISPLAY_NAME_MAX, displayNameLength } from '@kanei/core/user-input';
 import { getSessionUser, ROLE_AWARE_SESSION_PREFIX, sessionTokenHashForRole, toActor, type AppDatabase } from './auth.js';
 import { generateInitialPassword, hashPassword } from './password.js';
 import type { AuditInput } from './p2-routes.js';
@@ -88,7 +89,8 @@ export function parseDisplayName(value: unknown): { ok: true; value: string } | 
   // \p{Cf} also rejects zero-width spaces and bidi overrides; this matches the
   // customer name rule in p5-routes.ts rather than a users-only vocabulary.
   // p7/polish D23: counted in code points, like the customer name (p5-routes.ts) and the project name.
-  return value_.length >= 1 && [...value_].length <= 64 && !hasUnsafePostgresText(value_) && !/[\p{Cc}\p{Cf}]/u.test(value_)
+  // fix 1 (review L-3): the count lives in @kanei/core/user-input, which the web server action also calls.
+  return value_.length >= 1 && displayNameLength(value_) <= DISPLAY_NAME_MAX &&!hasUnsafePostgresText(value_) && !/[\p{Cc}\p{Cf}]/u.test(value_)
     ? { ok: true, value: value_ } : { ok: false };
 }
 

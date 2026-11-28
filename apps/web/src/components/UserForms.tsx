@@ -5,6 +5,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { ActionForm, type FormAction } from './ActionForm';
 import type { ConfirmOptions } from './form-feedback';
 import type { ActionState } from '../lib/types';
+import { DISPLAY_NAME_MAX } from '@kanei/core/user-input';
 
 const ROLES = [
   { value: 'staff', label: '担当者', ko: '담당자' },
@@ -58,6 +59,7 @@ export function PasswordOnce({ password }: { password: string }) {
 export function UserCreateForm({ action }: { action: FormAction }) {
   const [state, formAction, pending] = useActionState(action, null);
   const password = state?.ok && typeof state.oneTimePassword === 'string' ? state.oneTimePassword : null;
+  const displayNameHintId = useId();
   return (
     <form action={formAction} className="p7-users-form" aria-busy={pending}>
       <label className="p7-users-field">
@@ -67,7 +69,10 @@ export function UserCreateForm({ action }: { action: FormAction }) {
       <label className="p7-users-field">
         表示名 <Ko>표시 이름</Ko>
         {/* The API allows 64 code points; HTML maxLength counts UTF-16 units, so leave room for 64 of any width. */}
-        <input name="displayName" type="text" required maxLength={128} autoComplete="off" />
+        <input name="displayName" type="text" required maxLength={128} autoComplete="off" aria-describedby={displayNameHintId} />
+        <span id={displayNameHintId} className="p7-users-hint">
+          {DISPLAY_NAME_MAX}文字まで。 <Ko>{`${DISPLAY_NAME_MAX}자까지`}</Ko>
+        </span>
       </label>
       <label className="p7-users-field">
         役割 <Ko>역할</Ko>
@@ -76,7 +81,7 @@ export function UserCreateForm({ action }: { action: FormAction }) {
         </select>
       </label>
       <button type="submit" className="p7-users-button" disabled={pending}>追加する <Ko>추가</Ko></button>
-      {state && !state.ok ? <p className="p7-users-error" role="alert">{state.message}</p> : null}
+      {state && !state.ok ? <p className="p7-users-error" role="alert">{state.message}{state.messageKo ? <> <Ko>{state.messageKo}</Ko></> : null}</p> : null}
       {state?.ok ? <p className="p7-users-ok">{state.message}</p> : null}
       {password ? <PasswordOnce password={password} /> : null}
     </form>
