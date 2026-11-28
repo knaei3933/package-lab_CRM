@@ -6,7 +6,14 @@
  *   (current password checked and counted by the login lock, other sessions cut, old password dead,
  *   no value or hash in the audit row, all four roles, no way to change another person's).
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// fix2 N-5: the real hashPassword, counted (the API and this file share the module), so a test can see
+// whether step 2 ran scrypt for a ticket that does not pass.
+vi.mock('../apps/api/src/password.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../apps/api/src/password.js')>();
+  return { ...real, hashPassword: vi.fn(real.hashPassword) };
+});
 import { sql } from 'drizzle-orm';
 import { mkdtemp } from 'node:fs/promises';
 import os from 'node:os';
@@ -323,6 +330,43 @@ describe('POST /api/me/password + /confirm (own password, two steps)', () => {
     expect(Number((await pool.query("select count(*)::int as n from audit_events where action = 'LOGIN_FAILED'")).rows[0].n)).toBe(0);
     const confirmed = await confirmPassword(tokens.staff, { confirmToken: prepared.body.confirmToken, newPassword: prepared.body.pendingPassword });
     expect(confirmed.status, confirmed.text).toBe(200);
+  });
+
+  it('fix2 N-5: step 2 makes the new hash (scrypt) only for a ticket that passes — broken, foreign, expired, used tickets and typos run none', async () => {
+    const counted = vi.mocked(hashPassword);
+    const prepared = await changePassword(tokens.staff, { currentPassword: startPassword('staff') });
+    const ticket = prepared.body.confirmToken as string;
+    const pendingPassword = prepared.body.pendingPassword as string;
+    const parts = ticket.split('.');
+    const expired = issueOwnPasswordTicket({
+      userId: ids.staff, currentHash: await storedHash('staff'), newPassword: pendingPassword, now: new Date(Date.now() - 11 * 60_000)
+    }).ticket;
+    const otherPerson = (await changePassword(tokens.auditor, { currentPassword: startPassword('auditor') })).body.confirmToken as string;
+    const refusals: Array<[string, string, number]> = [
+      ['x', pendingPassword, 409],
+      [[...parts.slice(0, 5), 'AAAA'].join('.'), pendingPassword, 409],
+      [otherPerson, pendingPassword, 409],
+      [expired, pendingPassword, 409],
+      [ticket, `${pendingPassword}x`, 422]
+    ];
+    counted.mockClear();
+    for (const [confirmToken, newPassword, status] of refusals) {
+      const refused = await confirmPassword(tokens.staff, { confirmToken, newPassword });
+      expect(refused.status, `${confirmToken.slice(0, 12)} ${refused.text}`).toBe(status);
+    }
+    // 40 at once with a broken ticket: all refused, still no scrypt.
+    const burst = await Promise.all(Array.from({ length: 40 }, () => confirmPassword(tokens.staff, { confirmToken: 'x', newPassword: pendingPassword })));
+    expect(burst.map((answer) => answer.status)).toEqual(Array(40).fill(409));
+    expect(counted).not.toHaveBeenCalled();
+    // The passing ticket: exactly one hash, and it switches.
+    const confirmed = await confirmPassword(tokens.staff, { confirmToken: ticket, newPassword: pendingPassword });
+    expect(confirmed.status, confirmed.text).toBe(200);
+    expect(counted).toHaveBeenCalledTimes(1);
+    // Used once: the same ticket again runs no scrypt either.
+    counted.mockClear();
+    expect((await confirmPassword(sessionCookieOf(confirmed.headers), { confirmToken: ticket, newPassword: pendingPassword })).status).toBe(409);
+    expect(counted).not.toHaveBeenCalled();
+    expect((await login('staff', pendingPassword)).status).toBe(201);
   });
 
   it('a ticket works once: a second confirmation with it is 409 PASSWORD_CHANGE_TICKET_INVALID and the new password stays', async () => {

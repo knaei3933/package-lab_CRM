@@ -1553,7 +1553,6 @@ export function createApp({
     if (typed.length === 0 || typed.length > 1024) {
       return context.json({ error: ERROR_MESSAGES_JA.NEW_PASSWORD_MISMATCH!, code: 'NEW_PASSWORD_MISMATCH', field: 'newPassword' }, 422);
     }
-    const newHash = await hashPassword(typed);
     const { token, tokenHash } = issueToken();
     const now = new Date();
     const expiresAt = new Date(now.getTime() + SESSION_TTL_MS);
@@ -1567,6 +1566,9 @@ export function createApp({
       if (!target || !target.isActive || target.deletedAt !== null) return { outcome: 'gone' as const };
       const check = checkOwnPasswordTicket(confirmToken, { userId: caller.user.id, currentHash: target.passwordHash, typedPassword: typed, now });
       if (!check.ok) return { outcome: check.reason };
+      // fix2 (N-5): scrypt only for a ticket that passed (under the lock) — a broken, foreign, expired, used
+      // ticket or a typo costs no hash. The order gate → row lock → ticket → hash keeps the lock and race rules.
+      const newHash = await hashPassword(typed);
       await tx.update(users).set({ passwordHash: newHash, updatedAt: now }).where(eq(users.id, caller.user.id));
       // Every session is revoked; the count names only those still valid (L-5: expired rows are not "logins").
       const revoked = await tx.update(sessions).set({ revokedAt: now })
