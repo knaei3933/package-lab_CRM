@@ -19,7 +19,11 @@ const runtime = vi.hoisted(() => ({
   index: 0,
   state: null as unknown,
   pending: false,
-  dispatched: [] as unknown[]
+  dispatched: [] as unknown[],
+  // fix 4 (review 4 Low-B): set only while the startTransition stand-in runs its scope;
+  // each dispatch records whether it came from inside a transition.
+  inTransition: false,
+  dispatchedInTransition: [] as boolean[]
 }));
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
@@ -30,7 +34,10 @@ vi.mock('react', async (importOriginal) => {
   };
   return {
     ...actual,
-    useActionState: () => [runtime.state, (payload: unknown) => { runtime.dispatched.push(payload); }, runtime.pending],
+    useActionState: () => [runtime.state, (payload: unknown) => {
+      runtime.dispatched.push(payload);
+      runtime.dispatchedInTransition.push(runtime.inTransition);
+    }, runtime.pending],
     useState: (initial: unknown) => {
       const i = slot(() => (typeof initial === 'function' ? (initial as () => unknown)() : initial));
       return [runtime.slots[i], (next: unknown) => { runtime.slots[i] = next; }];
@@ -38,7 +45,14 @@ vi.mock('react', async (importOriginal) => {
     useRef: (value: unknown) => runtime.slots[slot(() => ({ current: value === undefined ? null : value }))],
     useEffect: () => undefined,
     useId: () => ':r0:',
-    startTransition: (scope: () => void) => scope()
+    startTransition: (scope: () => void) => {
+      runtime.inTransition = true;
+      try {
+        scope();
+      } finally {
+        runtime.inTransition = false;
+      }
+    }
   };
 });
 
@@ -77,6 +91,8 @@ function passwordShown(element: FormElement): string | null {
 beforeEach(() => {
   runtime.slots = [];
   runtime.dispatched.length = 0;
+  runtime.inTransition = false;
+  runtime.dispatchedInTransition.length = 0;
   vi.stubGlobal('FormData', FakeFormData);
 });
 afterEach(() => {
@@ -91,6 +107,15 @@ describe('Low-1: 利用者を追加する sends once when pressed twice in the s
     expect(first.preventDefault).toHaveBeenCalledTimes(1);
     expect(second.preventDefault).toHaveBeenCalledTimes(1);
     expect(runtime.dispatched).toHaveLength(1);
+  });
+
+  it('fix 4 (review 4 Low-B): the action is dispatched from inside startTransition, so React raises pending (the button is disabled)', () => {
+    submit(render(null, false));
+    const refusal = { ok: false, message: 'このログイン名はすでに使われています。', code: 'DUPLICATE', settled: true };
+    submit(render(refusal, false));
+    expect(runtime.dispatched).toHaveLength(2);
+    expect(runtime.dispatchedInTransition).toEqual([true, true]);
+    expect(runtime.inTransition).toBe(false);
   });
 
   it('the one answer (a success) is what the form shows: the initial password box is drawn', () => {

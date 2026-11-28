@@ -20,7 +20,11 @@ const runtime = vi.hoisted(() => ({
   index: 0,
   state: null as unknown,
   pending: false,
-  dispatched: [] as unknown[]
+  dispatched: [] as unknown[],
+  // fix 4 (review 4 Low-B): set only while the startTransition stand-in runs its scope;
+  // each dispatch records whether it came from inside a transition.
+  inTransition: false,
+  dispatchedInTransition: [] as boolean[]
 }));
 vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
@@ -31,14 +35,24 @@ vi.mock('react', async (importOriginal) => {
   };
   return {
     ...actual,
-    useActionState: () => [runtime.state, (payload: unknown) => { runtime.dispatched.push(payload); }, runtime.pending],
+    useActionState: () => [runtime.state, (payload: unknown) => {
+      runtime.dispatched.push(payload);
+      runtime.dispatchedInTransition.push(runtime.inTransition);
+    }, runtime.pending],
     useState: (initial: unknown) => {
       const i = slot(() => (typeof initial === 'function' ? (initial as () => unknown)() : initial));
       return [runtime.slots[i], (next: unknown) => { runtime.slots[i] = next; }];
     },
     useRef: (value: unknown) => runtime.slots[slot(() => ({ current: value === undefined ? null : value }))],
     useEffect: () => undefined,
-    startTransition: (scope: () => void) => scope()
+    startTransition: (scope: () => void) => {
+      runtime.inTransition = true;
+      try {
+        scope();
+      } finally {
+        runtime.inTransition = false;
+      }
+    }
   };
 });
 
@@ -87,6 +101,8 @@ const idField = (tree: AnyElement) => find(tree, (element) => element.type === '
 beforeEach(() => {
   runtime.slots = [];
   runtime.dispatched.length = 0;
+  runtime.inTransition = false;
+  runtime.dispatchedInTransition.length = 0;
   form.reset.mockClear();
   vi.stubGlobal('FormData', FakeFormData);
 });
@@ -103,6 +119,14 @@ describe('Low-5: a refused switch keeps the pasted 案件ID', () => {
     expect((runtime.dispatched[0] as FakeFormData).form).toBe(form);
     // before hydration the browser still posts to the server action
     expect(typeof tree.props.action).toBe('function');
+  });
+
+  it('fix 4 (review 4 Low-B): the action is dispatched from inside startTransition, so React raises pending (切り替え中…, aria-disabled)', () => {
+    submit(render(null, false));
+    submit(render({ ok: false, message: '案件が見つかりません。' }, false));
+    expect(runtime.dispatched).toHaveLength(2);
+    expect(runtime.dispatchedInTransition).toEqual([true, true]);
+    expect(runtime.inTransition).toBe(false);
   });
 
   it('a refusal neither resets the form nor remounts the id field (same key as before the submit)', () => {
