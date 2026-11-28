@@ -212,6 +212,42 @@ describe('backup lock files', () => {
     expect(line).toContain('鍵束はこわれていない');
   });
 
+  // fix7 L-2: the restore proof stops its keyring's agent first and leaves it at the end; the backup stops it in cleanup. §11 and §8
+  // tell to give the monthly drill a keyring of its own (or timers that do not overlap), and that the restore proof leaves the agent.
+  it('tells in §11 and §8 to give the drill its own keyring and that the restore proof leaves the agent, as the scripts do (fix7 L-2)', () => {
+    const scripts = path.dirname(script);
+    const runbook = readFileSync(path.join(process.cwd(), 'ops/BACKUP_RESTORE_OPERATIONS.md'), 'utf8');
+    const sectionOf = (heading: string) => runbook.slice(runbook.indexOf(heading), runbook.indexOf('\n## ', runbook.indexOf(heading) + 1));
+    const line = sectionOf('## 11.').split('\n').find(text => text.includes('月例の復元訓練'));
+    expect(line, 'the drill keyring line in §11').toBeDefined();
+    for (const words of ['`run-restore-drill.sh`', '`kanei-restore-drill.timer`', '`kanei-backup.timer`', '`RESTORE_GPG_HOMEDIR`', '`BACKUP_GPG_HOMEDIR`',
+      '別の鍵束にする', '2 つの timer が重ならないようにする', 'はじめにその鍵束の gpg-agent を止める',
+      '終わったあとも鍵束の gpg-agent（`--no-options` で起きた物）を残す', '`backup-kanei.sh` の `cleanup` だけ']) {
+      expect(line, `says ${words}`).toContain(words);
+    }
+    const drillStep = sectionOf('## 8.').split('\n').find(text => text.includes('訓練の `RESTORE_GPG_HOMEDIR`'));
+    expect(drillStep, 'the §8 step points to §11').toContain('バックアップの鍵束と分ける（§11');
+    expect(drillStep).toContain('終わったあとも鍵束の gpg-agent を残す');
+
+    // the code the lines describe
+    const code = (name: string) => readFileSync(path.join(scripts, name), 'utf8').split('\n').filter(text => !/^\s*#/.test(text));
+    const restore = code('restore-verification.sh');
+    const restoreGpgconf = restore.filter(text => /\bgpgconf\s/.test(text));
+    expect(restoreGpgconf, 'the restore proof\'s only gpgconf is the stop at its start').toEqual(['  gpgconf --homedir "$home" --kill gpg-agent >/dev/null 2>&1 || return 1']);
+    expect(restore.filter(text => /stop_keyring_agent "\$/.test(text)), 'it stops RESTORE_GPG_HOMEDIR\'s agent once').toEqual(['if ! stop_keyring_agent "$RESTORE_GPG_HOMEDIR"; then']);
+    expect(restore.find(text => /^cleanup\(\)/.test(text)), 'its cleanup stops no agent').not.toMatch(/gpgconf|gpg-agent/);
+    const backup = code('backup-kanei.sh').join('\n');
+    expect(backup.slice(backup.indexOf('cleanup() {'), backup.indexOf('\n}', backup.indexOf('cleanup() {'))), 'the backup\'s cleanup stops its keyring\'s agent')
+      .toContain('gpgconf --homedir "$BACKUP_GPG_HOMEDIR" --kill gpg-agent');
+    const drill = code('run-restore-drill.sh').join('\n');
+    expect(drill, 'the drill runs restore-verification.sh').toContain('"$script_dir/restore-verification.sh"');
+    expect(drill, 'with RESTORE_GPG_HOMEDIR').toContain('RESTORE_GPG_HOMEDIR="$RESTORE_GPG_HOMEDIR"');
+    expect(drill, 'the drill stops no agent itself').not.toMatch(/gpgconf|gpg-agent/);
+    for (const timer of ['kanei-backup.timer', 'kanei-restore-drill.timer']) {
+      expect(existsSync(path.join(process.cwd(), 'ops/systemd', timer)), `ops/systemd/${timer}`).toBe(true);
+    }
+  });
+
   // fix3 M-1: a gpg without --homedir uses the runner's ~/.gnupg (fails under ProtectHome=true; its gpg.conf changes the output).
   it('names --homedir "$BACKUP_GPG_HOMEDIR" on every gpg call of the backup script (dump, documents, manifest, keyring checks)', () => {
     const calls = readFileSync(script, 'utf8').split('\n').filter(line => /(^|[\s|(])gpg\s/.test(line) && !/^\s*#/.test(line));
