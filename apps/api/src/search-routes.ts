@@ -154,7 +154,11 @@ export function registerSearchRoutes(app: Hono<any>, deps: SearchRouteDeps): voi
     const values = [raw('q'), raw('status'), raw('customerId'), raw('from'), raw('to'), raw('limit'), raw('cursor')];
     if (values.some((value) => value !== null && hasUnsafePostgresText(value))) return invalid();
 
-    const q = raw('q');
+    // p7/polish D18: one Unicode form (NFKC) for the query and the codes, so a full-width
+    // or decomposed spelling finds the same rows. The limit counts the text that is
+    // searched; the web normalizes the same way before it sends.
+    const rawQ = raw('q');
+    const q = rawQ === null ? null : rawQ.normalize('NFKC');
     if (q !== null && (q.length === 0 || q.length > ORDER_SEARCH_MAX_QUERY_LENGTH)) return invalid();
     const status = raw('status');
     if (status !== null && !SEARCH_STATUSES.has(status)) return invalid();
@@ -200,7 +204,11 @@ export function registerSearchRoutes(app: Hono<any>, deps: SearchRouteDeps): voi
     if (!isAdmin) conditions.push(inArray(filmSupplyOrders.projectId, user.assignedProjectIds));
     if (q !== null) {
       const pattern = `%${escapeLikePattern(q)}%`;
-      conditions.push(or(ilike(projects.code, pattern), ilike(filmSupplyOrders.code, pattern))!);
+      // Escaped after normalizing: a full-width ％ ＿ ＼ becomes the ASCII character and stays a character.
+      conditions.push(or(
+        ilike(sql`normalize(${projects.code}, NFKC)`, pattern),
+        ilike(sql`normalize(${filmSupplyOrders.code}, NFKC)`, pattern)
+      )!);
     }
     if (filters.status !== null) conditions.push(sql`${filmSupplyOrders.status}::text = ${filters.status}`);
     if (filters.customerId !== null) conditions.push(eq(projects.endCustomerAccountId, filters.customerId));

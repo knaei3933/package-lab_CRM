@@ -123,6 +123,11 @@ beforeAll(async () => {
   await insertOrder(id.alpha, 'JST-LAST', '2026-10-31T14:59:59Z', 'CANCELLED');
   await insertOrder(id.alpha, 'JST-FIRST', '2026-10-31T15:00:00Z', 'CANCELLED');
   await insertOrder(id.alpha, 'JST-EDGE9999', '9999-12-31T14:59:59Z');
+  // D18: one code stored full-width and one half-width; one NFD and one NFC spelling of the same word
+  await insertOrder(id.alpha, 'NFK-\uFF21\uFF22\uFF23-1', '2026-09-01T00:00:00Z');
+  await insertOrder(id.alpha, 'NFK-ABC-2', '2026-09-01T00:01:00Z');
+  await insertOrder(id.alpha, 'NFK-Cafe\u0301-3', '2026-09-01T00:02:00Z');
+  await insertOrder(id.alpha, 'NFK-Caf\u00e9-4', '2026-09-01T00:03:00Z');
 });
 
 afterAll(async () => {
@@ -269,6 +274,33 @@ describe('p7/search filters', () => {
     expect(await codes('\\')).toEqual(['LIT\\BACK']);
   });
 
+  it('D18: reads q and the codes in one Unicode form (NFKC): full-width and half-width, NFC and NFD match alike', async () => {
+    const codes = async (value: string) => (await search('admin', q({ q: value }))).body.orders.map((row) => row.code).sort();
+    const abc = ['NFK-ABC-2', 'NFK-\uFF21\uFF22\uFF23-1'].sort();
+    expect(await codes('ABC')).toEqual(abc);
+    expect(await codes('\uFF21\uFF22\uFF23')).toEqual(abc);
+    expect(await codes('abc')).toEqual(abc);
+    expect(await codes('\uFF41\uFF42\uFF43')).toEqual(abc);
+    const cafe = ['NFK-Cafe\u0301-3', 'NFK-Caf\u00e9-4'].sort();
+    expect(await codes('Caf\u00e9')).toEqual(cafe);
+    expect(await codes('Cafe\u0301')).toEqual(cafe);
+    expect(await codes('\uFF2E\uFF26\uFF2B-')).toHaveLength(4);
+    // a full-width ％ ＿ ＼ becomes the ASCII character and is still a character, never a wildcard
+    expect(await codes('10\uFF05OFF')).toEqual(['LIT-10%OFF']);
+    expect(await codes('\uFF05')).toEqual(['LIT-10%OFF']);
+    expect((await codes('\uFF3F')).includes('LITXUND')).toBe(false);
+  });
+
+  it('D18: the page cursor of a full-width query continues the same walk as the half-width one', async () => {
+    const first = await search('admin', q({ q: '\uFF2E\uFF26\uFF2B-', limit: '2' }));
+    expect(first.status).toBe(200);
+    const cursor = first.body.pagination.nextCursor!;
+    expect(cursor).toBeTruthy();
+    const next = await search('admin', q({ q: 'NFK-', limit: '2', cursor }));
+    expect(next.status).toBe(200);
+    expect([...first.body.orders, ...next.body.orders].map((row) => row.code).sort()).toHaveLength(4);
+  });
+
   it('filters by status, only the known values', async () => {
     expect((await search('admin', q({ status: 'ON_HOLD' }))).body.orders.map((row) => row.code)).toEqual(['FSO-P7S-B-002']);
     expect((await search('admin', q({ status: 'CANCELLED' }))).body.orders).toHaveLength(2);
@@ -323,6 +355,9 @@ describe('p7/search input limits (through the real route)', () => {
     expect(await refused('q=a%00b')).toBe(422);
     expect(await refused(q({ q: "'; drop table film_supply_orders; --" }))).toBe(200);
     expect((await search('admin', q({ q: '合成' }))).status).toBe(200);
+    // D18: the limit counts the text that is searched (after NFKC); one U+337F becomes four characters
+    expect(await refused(q({ q: '\u337F'.repeat(25) }))).toBe(200);
+    expect(await refused(q({ q: '\u337F'.repeat(26) }))).toBe(422);
   });
 
   it('refuses unknown and repeated parameters', async () => {
@@ -347,7 +382,7 @@ describe('p7/search cursor', () => {
     const { rows, pages } = await allPages('staff', {}, 37);
     const codes = rows.map((row) => row.code);
     expect(new Set(codes).size).toBe(codes.length);
-    expect(rows).toHaveLength(ALPHA_ORDERS + 6 + 2 + 1 - 0 + 0);
+    expect(rows).toHaveLength(ALPHA_ORDERS + 6 + 2 + 1 - 0 + 0 + 4 /* D18 NFKC rows */);
     expect(pages).toBeGreaterThan(3);
     const keys = rows.map((row) => `${row.createdAt}|${row.id}`);
     expect([...keys].sort().reverse()).toEqual(keys);

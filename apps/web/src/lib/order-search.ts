@@ -74,7 +74,8 @@ export function isRealDay(value: string): boolean {
 /** Reads the address bar. `role` decides whether a customer filter is allowed at all. */
 export function parseSearchParams(params: Params, role: string | null | undefined, statuses: readonly string[]): ParsedSearch {
   const filters: SearchFilters = {
-    q: first(params, 'q').trim(),
+    // p7/polish D18: the same NFKC the API applies, so the length check and the address agree.
+    q: first(params, 'q').normalize('NFKC').trim(),
     status: first(params, 'status'),
     customerId: first(params, 'customerId'),
     from: first(params, 'from'),
