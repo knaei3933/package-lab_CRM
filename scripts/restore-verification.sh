@@ -66,6 +66,30 @@ esac
 [[ -z "$(find "$RESTORED_STORAGE_DIR" -mindepth 1 -print -quit)" ]] || { echo 'RESTORED_STORAGE_DIR must be empty' >&2; exit 2; }
 [[ -r "$BACKUP_DATABASE_GPG" && -r "$BACKUP_DOCUMENTS_GPG" ]] || { echo 'backup segments not readable' >&2; exit 2; }
 [[ -d "$RESTORE_GPG_HOMEDIR" ]] || { echo 'RESTORE_GPG_HOMEDIR missing' >&2; exit 2; }
+# fix6 Low-1 (as in backup-kanei.sh): the agent gpg starts would read the keyring's own gpg-agent.conf (log-file + debug-level guru
+# write the secret key's values and the session keys to a file; pinentry-program makes a decryption wait), and an agent already
+# running is used as it is. Stop the agent of THIS keyring only, wait until it no longer answers, and name
+# --agent-program '<gpg-agent>|--no-options' on the three gpg, so the agent they start reads no gpg-agent.conf.
+stop_keyring_agent() {
+  local home=$1 tenth answer
+  gpgconf --homedir "$home" --kill gpg-agent >/dev/null 2>&1 || return 1
+  for (( tenth = 0; tenth < 50; tenth += 1 )); do
+    answer=$(gpg-connect-agent --homedir "$home" --no-autostart 'GETINFO pid' /bye 2>/dev/null) || answer=
+    [[ $'\n'"$answer" == *$'\n''D '* ]] || return 0
+    sleep 0.1
+  done
+  return 1
+}
+keyring_agent_program=$(command -v gpg-agent 2>/dev/null) || keyring_agent_program=
+if [[ "$keyring_agent_program" != /* || "$keyring_agent_program" == *'|'* ]]; then
+  echo 'gpg-agent was not found as an absolute path without "|" (needed to start the keyring agent with --no-options)' >&2
+  exit 2
+fi
+keyring_agent_option="${keyring_agent_program}|--no-options"
+if ! stop_keyring_agent "$RESTORE_GPG_HOMEDIR"; then
+  echo 'the gpg-agent of RESTORE_GPG_HOMEDIR could not be stopped before the restore proof' >&2
+  exit 2
+fi
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
 schema_report=${RESTORE_SCHEMA_REPORT:-$work/schema-preflight.json}
@@ -109,14 +133,14 @@ echo 'restore stage: empty target confirmed'
 # pg_restore accepts a custom-format stream on stdin; tar consumes the other
 # decrypted stream. No plaintext dump or document tar is written.
 echo 'restore stage: database'
-gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --batch --quiet --decrypt "$BACKUP_DATABASE_GPG" \
+gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --batch --quiet --decrypt "$BACKUP_DATABASE_GPG" \
   | "${PG_RESTORE_CMD:-pg_restore}" -w --dbname="$PGDATABASE" --no-owner --exit-on-error
 echo 'restore stage: documents'
-gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --batch --quiet --decrypt "$BACKUP_DOCUMENTS_GPG" \
+gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --batch --quiet --decrypt "$BACKUP_DOCUMENTS_GPG" \
   | tar --extract --directory="$RESTORED_STORAGE_DIR"
 echo 'restore stage: schema preflight'
 expected_manifest="$work/expected-manifest.json"
-gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --batch --quiet --output "$expected_manifest" \
+gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --batch --quiet --output "$expected_manifest" \
   --decrypt "$BACKUP_MANIFEST_GPG"
 
 report=${RESTORE_REPORT:-restore-verification-$(date -u +%Y%m%dT%H%M%SZ).json}

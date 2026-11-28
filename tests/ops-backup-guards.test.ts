@@ -243,6 +243,49 @@ describe('backup lock files', () => {
     }
   });
 
+  // fix6 Low-1: the agent gpg starts read the keyring's gpg-agent.conf (log-file + debug wrote the secret key and the session keys
+  // to a file; pinentry-program made a decryption wait), and an agent already running was used as it was.
+  for (const [name, homeVariable] of [['backup-kanei.sh', 'BACKUP_GPG_HOMEDIR'], ['restore-verification.sh', 'RESTORE_GPG_HOMEDIR']] as const) {
+    it(`${name}: stops the ${homeVariable} agent before its first gpg and names --agent-program '<gpg-agent>|--no-options' on every gpg (fix6 Low-1)`, () => {
+      const lines = readFileSync(path.join(path.dirname(script), name), 'utf8').split('\n');
+      const code = lines.map((text, index) => ({ text, index })).filter(({ text }) => !/^\s*#/.test(text));
+      const calls = code.filter(({ text }) => /(^|[\s|(])gpg\s/.test(text));
+      expect(calls.length).toBeGreaterThanOrEqual(name === 'backup-kanei.sh' ? 6 : 3);
+      expect(calls.filter(({ text }) => !text.includes(`gpg --no-options --homedir "$${homeVariable}" --agent-program "$keyring_agent_option" `)).map(({ text }) => text),
+        'every gpg names the --no-options agent').toEqual([]);
+      const option = code.find(({ text }) => /^\s*keyring_agent_option=/.test(text));
+      expect(option?.text, 'keyring_agent_option is the agent program followed by |--no-options').toMatch(/^\s*keyring_agent_option="\$\{?keyring_agent_program\}?\|--no-options"$/);
+      // the stop: the keyring's own agent only (gpgconf --homedir "$<that keyring>"), then a wait until it no longer answers
+      const stop = code.find(({ text }) => /^\s*stop_keyring_agent "\$/.test(text) || /^\s*if ! stop_keyring_agent "\$/.test(text));
+      expect(stop?.text, 'the stop names the keyring\'s own homedir').toContain(`stop_keyring_agent "$${homeVariable}"`);
+      expect(stop!.index, 'the agent is stopped before the first gpg').toBeLessThan(calls[0]!.index);
+      expect(option!.index, 'the option is set before the first gpg').toBeLessThan(calls[0]!.index);
+      const body = lines.join('\n');
+      expect(body).toMatch(/stop_keyring_agent\(\) \{[^}]*gpgconf --homedir "\$home" --kill gpg-agent/);
+      expect(body).toMatch(/stop_keyring_agent\(\) \{[^}]*gpg-connect-agent --homedir "\$home" --no-autostart 'GETINFO pid' \/bye/);
+      // gpgconf --kill is used on no other homedir
+      expect(code.filter(({ text }) => /gpgconf\s/.test(text) && !text.includes(`gpgconf --homedir "$home" --kill gpg-agent`)
+        && !text.includes('gpgconf --homedir "$BACKUP_GPG_HOMEDIR" --kill gpg-agent')).map(({ text }) => text)).toEqual([]);
+    });
+  }
+
+  it('says in BACKUP_KEY_CUSTODY.md that the keyring\'s gpg-agent.conf is not read either, and why, as the scripts do (fix6 Low-1)', () => {
+    const custody = readFileSync(path.join(process.cwd(), 'ops/BACKUP_KEY_CUSTODY.md'), 'utf8');
+    const line = custody.split('\n').find(text => text.includes('`BACKUP_GPG_HOMEDIR` そのものの `gpg.conf`'));
+    expect(line, 'the custody line about the keyring\'s own configuration').toBeDefined();
+    expect(line, 'no longer says gpg-agent.conf is outside --no-options').not.toContain('`--no-options` の外');
+    for (const words of ['`gpg-agent.conf` も読まない', '`--agent-program \'<gpg-agent>|--no-options\'`', 'まずその鍵束の gpg-agent だけを止め',
+      'ほかの鍵束の agent は止めない', '`log-file`', '`debug-level`', '秘密鍵の値とセッション鍵', '`pinentry-program`', '`scdaemon.conf`',
+      '`dirmngr.conf`', '`--pinentry-mode loopback`']) {
+      expect(line, `says ${words}`).toContain(words);
+    }
+    for (const file of [script, path.join(path.dirname(script), 'restore-verification.sh')]) {
+      const source = readFileSync(file, 'utf8');
+      expect(source, `${file} sets the agent option the line names`).toContain('keyring_agent_option="${keyring_agent_program}|--no-options"');
+      expect(source, `${file} has scdaemon / dirmngr nowhere`).not.toMatch(/^[^#]*\b(scdaemon|dirmngr)\b/m);
+    }
+  });
+
   it('creates a missing lock file as an empty regular file and passes it', async () => {
     const c = await makeCase();
     const result = await runScript(c);

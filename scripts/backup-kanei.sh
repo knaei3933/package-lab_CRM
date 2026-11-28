@@ -405,9 +405,36 @@ done
 [[ -d "$DOCUMENT_STORAGE_DIR" ]] || { failure_reason='DOCUMENT_STORAGE_DIR is not a directory'; { echo "$failure_reason" >&2; exit 2; }; }
 [[ -r "$BACKUP_GPG_PUBLIC_KEY" ]] || { failure_reason='BACKUP_GPG_PUBLIC_KEY is not readable'; { echo "$failure_reason" >&2; exit 2; }; }
 [[ -d "$BACKUP_GPG_HOMEDIR" ]] || { failure_reason='BACKUP_GPG_HOMEDIR is not a directory'; { echo "$failure_reason" >&2; exit 2; }; }
+# fix6 Low-1: --no-options keeps gpg from reading the keyring's gpg.conf, but the gpg-agent that gpg starts read the keyring's own
+# gpg-agent.conf: log-file + debug-level guru there wrote the secret key's values and the session keys to that file, and
+# pinentry-program made a decryption wait for that program. An agent already running is used as it is. So, now that this run holds
+# the lock: stop the agent of THIS keyring only (gpgconf --homedir; a parallel run has a keyring of its own, §11), wait until it no
+# longer answers, and name --agent-program '<gpg-agent>|--no-options' on every gpg, so the agent any of them starts (here or in the
+# restore proof, which does the same) reads no gpg-agent.conf. scdaemon and dirmngr are not started by these gpg calls (no card,
+# no key server), so their scdaemon.conf / dirmngr.conf are not read.
+stop_keyring_agent() {
+  local home=$1 tenth answer
+  gpgconf --homedir "$home" --kill gpg-agent >/dev/null 2>&1 9>&- 8>&- || return 1
+  for (( tenth = 0; tenth < 50; tenth += 1 )); do
+    answer=$(gpg-connect-agent --homedir "$home" --no-autostart 'GETINFO pid' /bye 2>/dev/null 9>&- 8>&-) || answer=
+    [[ $'\n'"$answer" == *$'\n''D '* ]] || return 0
+    sleep 0.1
+  done
+  return 1
+}
+keyring_agent_program=$(command -v gpg-agent 2>/dev/null) || keyring_agent_program=
+if [[ "$keyring_agent_program" != /* || "$keyring_agent_program" == *'|'* ]]; then
+  failure_reason='gpg-agent was not found as an absolute path without "|" (needed to start the keyring agent with --no-options)'
+  { echo "$failure_reason" >&2; exit 2; }
+fi
+keyring_agent_option="${keyring_agent_program}|--no-options"
+if ! stop_keyring_agent "$BACKUP_GPG_HOMEDIR"; then
+  failure_reason='the gpg-agent of BACKUP_GPG_HOMEDIR could not be stopped before the run'
+  { echo "$failure_reason" >&2; exit 2; }
+fi
 # gpg --list-secret-keys ends with rc 0 on a keyring that holds no secret key, so look for a secret-key record ("sec") in the
 # machine-readable listing instead of trusting the exit code (seven-accept1 L-3).
-secret_key_listing=$(gpg --no-options --homedir "$BACKUP_GPG_HOMEDIR" --batch --quiet --with-colons --list-secret-keys 2>/dev/null 9>&- 8>&-) || secret_key_listing=
+secret_key_listing=$(gpg --no-options --homedir "$BACKUP_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --batch --quiet --with-colons --list-secret-keys 2>/dev/null 9>&- 8>&-) || secret_key_listing=
 if ! grep -q '^sec:' <<< "$secret_key_listing"; then
   failure_reason='verification keyring has no secret key'
   { echo "$failure_reason" >&2; exit 2; }
@@ -425,13 +452,13 @@ unset secret_key_listing
 # no password, and show-session-key / override-session-key there change no decryption. The encryptions keep --no-encrypt-to too
 # (fix4 Low-1). Everything gpg needs is named on the command line (--homedir, --batch, --trust-model always, --recipient-file).
 keyring_probe="kanei backup keyring probe ${timestamp} $$"
-if ! keyring_probe_cipher=$(printf '%s\n' "$keyring_probe" | gpg --no-options --homedir "$BACKUP_GPG_HOMEDIR" --batch --quiet --yes \
+if ! keyring_probe_cipher=$(printf '%s\n' "$keyring_probe" | gpg --no-options --homedir "$BACKUP_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --batch --quiet --yes \
     --trust-model always --no-encrypt-to --armor --recipient-file "$BACKUP_GPG_PUBLIC_KEY" --encrypt 2>/dev/null 9>&- 8>&-) \
   || [[ -z "$keyring_probe_cipher" ]]; then
   failure_reason='BACKUP_GPG_PUBLIC_KEY cannot encrypt a test message (no usable encryption key: missing, expired or revoked)'
   { echo "$failure_reason" >&2; exit 2; }
 fi
-if ! keyring_probe_plain=$(printf '%s\n' "$keyring_probe_cipher" | gpg --no-options --homedir "$BACKUP_GPG_HOMEDIR" --batch --quiet \
+if ! keyring_probe_plain=$(printf '%s\n' "$keyring_probe_cipher" | gpg --no-options --homedir "$BACKUP_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --batch --quiet \
     --decrypt 2>/dev/null 9>&- 8>&-) \
   || [[ "$keyring_probe_plain" != "$keyring_probe" ]]; then
   failure_reason='verification keyring cannot decrypt a test message encrypted to BACKUP_GPG_PUBLIC_KEY'
@@ -620,7 +647,7 @@ env PGHOST="$connection_host" PGPORT="$connection_port" \
   PGUSER="$connection_user" PGPASSWORD="$connection_password" \
   PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
   "$pg_dump_cmd" -w --format=custom --snapshot="$snapshot_id" "$connection_database" 9>&- 8>&- \
-  | gpg --no-options --homedir "$BACKUP_GPG_HOMEDIR" --batch --yes --trust-model always --no-encrypt-to --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
+  | gpg --no-options --homedir "$BACKUP_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --batch --yes --trust-model always --no-encrypt-to --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
     --output "$db_gpg" --encrypt 9>&- 8>&- &
 dump_pipeline_pid=$!
 set +m
@@ -635,7 +662,7 @@ close_snapshot
 echo 'backup stage: document archive and encryption'
 set -m
 tar --create --directory="$DOCUMENT_STORAGE_DIR" --numeric-owner . 9>&- 8>&- \
-  | gpg --no-options --homedir "$BACKUP_GPG_HOMEDIR" --batch --yes --trust-model always --no-encrypt-to --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
+  | gpg --no-options --homedir "$BACKUP_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --batch --yes --trust-model always --no-encrypt-to --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
     --output "$docs_gpg" --encrypt 9>&- 8>&- &
 docs_pipeline_pid=$!
 set +m
@@ -661,7 +688,7 @@ cat > "$manifest" <<JSON
 }
 JSON
 chmod 0600 "$manifest"
-if ! gpg --no-options --homedir "$BACKUP_GPG_HOMEDIR" --batch --yes --trust-model always --no-encrypt-to \
+if ! gpg --no-options --homedir "$BACKUP_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --batch --yes --trust-model always --no-encrypt-to \
   --recipient-file "$BACKUP_GPG_PUBLIC_KEY" --output "$work/manifest.json.gpg" --encrypt "$manifest" 9>&- 8>&-; then
   failure_reason='manifest encryption failed'
   { echo "$failure_reason" >&2; exit 2; }

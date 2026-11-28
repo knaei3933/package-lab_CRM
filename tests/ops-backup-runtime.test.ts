@@ -1781,6 +1781,199 @@ describe('backup encryption uses only BACKUP_GPG_HOMEDIR, never the default gpg 
   }, BACKUP_TEST_CEILING_MS);
 });
 
+/**
+ * fix6 Low-1: --no-options keeps gpg from reading the keyring's gpg.conf, but the gpg-agent it starts read the keyring's own
+ * gpg-agent.conf: `log-file` + `debug-level guru` wrote the RSA secret values of the verification key and the session keys of the
+ * decryptions to that file, and `pinentry-program` made a decryption wait for that program. An agent that was already running was
+ * used as it was. Both scripts now stop the agent of THAT keyring first and name --agent-program '<gpg-agent>|--no-options' on every
+ * gpg, so any agent they start ignores gpg-agent.conf. Logs are only counted here: nothing of their content is printed.
+ */
+describe('the keyring\'s own gpg-agent.conf is not read by the backup or the restore proof (fix6 Low-1)', () => {
+  afterEach(async () => { await reapOwnProcesses(); });
+
+  /** How many lines of an agent log have the shape of secret material (RSA values, decrypted packets, session keys). Counted only. */
+  function secretShapedLines(file: string) {
+    if (!existsSync(file)) return 0;
+    return readFileSync(file, 'utf8').split('\n')
+      .filter(line => /rsa_decrypt|PKDECRYPT|plain:|DBG:\s+[dpqu]:|session.?key/i.test(line)).length;
+  }
+  function callsOf(file: string) {
+    return existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).length : 0;
+  }
+
+  /**
+   * A keyring of its own with a gpg-agent.conf that logs everything to `log` and names a pinentry that only leaves a mark in `pin`.
+   * Without a passphrase it holds the secret key of BACKUP_GPG_PUBLIC_KEY; with one, a key of its own whose public key is returned.
+   */
+  async function keyringWithAgentConf(prefix: string, options: { passphrase?: string } = {}) {
+    const keyring = await makeGpgHome(prefix);
+    const files = await mkdtemp(path.join(root, 'agentconf-'));
+    let publicKey = primaryKey;
+    if (options.passphrase) {
+      await execFileAsync('gpg', ['--batch', '--homedir', keyring, '--pinentry-mode', 'loopback', '--passphrase', options.passphrase,
+        '--quick-generate-key', 'pp <pp@test.invalid>', 'rsa3072', 'sign,cert,encr', '0'], { timeout: 30_000 });
+      publicKey = path.join(files, 'pp-public.asc');
+      await writeFile(publicKey, (await execFileAsync('gpg', ['--batch', '--homedir', keyring, '--armor', '--export', 'pp@test.invalid'])).stdout, { mode: 0o600 });
+    } else {
+      const secret = await execFileAsync('gpg', ['--batch', '--homedir', gpgHome, '--pinentry-mode', 'loopback', '--passphrase', '',
+        '--armor', '--export-secret-keys', 'backup@test.invalid'], { timeout: 30_000 });
+      const importer = execFile('gpg', ['--batch', '--homedir', keyring, '--import'], { timeout: 30_000 });
+      importer.stdin?.end(secret.stdout);
+      await new Promise(resolve => importer.once('exit', resolve));
+    }
+    // the agent that made / imported the key read no gpg-agent.conf yet: stop it before the conf is written
+    await execFileAsync('gpgconf', ['--homedir', keyring, '--kill', 'gpg-agent'], { timeout: 10_000 });
+    const log = path.join(files, 'agent.log');
+    const pin = path.join(files, 'pin-calls');
+    const pinentry = path.join(files, 'pinentry.sh');
+    await writeFile(pinentry, ['#!/bin/sh', `echo called >> ${JSON.stringify(pin)}`, 'exit 1', ''].join('\n'), { mode: 0o700 });
+    await writeFile(path.join(keyring, 'gpg-agent.conf'), `log-file ${log}\ndebug-level guru\npinentry-program ${pinentry}\n`, { mode: 0o600 });
+    return { keyring, log, pin, publicKey };
+  }
+  /** Starts the keyring's agent the plain way (it reads gpg-agent.conf), as one left running before the run would be. */
+  async function startAgentWithConf(keyring: string, log: string) {
+    await new Promise(resolve => execFile('gpg-connect-agent', ['--homedir', keyring, '/bye'], { timeout: 30_000 }, resolve));
+    expect((await agentsOf(keyring)).length, 'an agent of the keyring runs before the run').toBe(1);
+    expect(existsSync(log), 'that agent read gpg-agent.conf (its log-file exists)').toBe(true);
+    expect(secretShapedLines(log), 'it has decrypted nothing yet').toBe(0);
+  }
+  /** The detector is not blind: a plain gpg (no --no-options agent) decrypting with the keyring does fill the log. */
+  async function expectPlainAgentWouldLeak(keyring: string, log: string, file: string) {
+    await execFileAsync('gpgconf', ['--homedir', keyring, '--kill', 'gpg-agent'], { timeout: 10_000 });
+    await execFileAsync('gpg', ['--homedir', keyring, '--batch', '--quiet', '--output', '/dev/null', '--decrypt', file], { timeout: 30_000 });
+    expect(secretShapedLines(log), 'a plain agent of this keyring writes secret-shaped lines to its log').toBeGreaterThan(0);
+    await execFileAsync('gpgconf', ['--homedir', keyring, '--kill', 'gpg-agent'], { timeout: 10_000 });
+  }
+
+  it('backup: an agent of the keyring already running with that gpg-agent.conf is stopped and not used; no secret reaches its log; another keyring\'s agent is left alone', async () => {
+    const { keyring, log, pin } = await keyringWithAgentConf('kl-');
+    await startAgentWithConf(keyring, log);
+    const other = await makeGpgHome('kq-');
+    await new Promise(resolve => execFile('gpg-connect-agent', ['--homedir', other, '/bye'], { timeout: 30_000 }, resolve));
+    expect((await agentsOf(other)).length, 'an agent of another keyring runs').toBe(1);
+
+    const { stdout } = await runBackup({ BACKUP_GPG_HOMEDIR: keyring });
+    expect(stdout).toContain('backup complete and restore-verified');
+    const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
+    expect(success.status).toBe('success');
+    successTimestamp = success.timestamp;
+    successArtifacts = { database: success.primary.database, documents: success.primary.documents, manifest: success.primary.manifest };
+    expect(secretShapedLines(log), 'secret-shaped lines in the keyring agent\'s log-file').toBe(0);
+    expect(callsOf(pin), 'pinentry-program calls').toBe(0);
+    expect(await agentsOf(keyring)).toEqual([]);
+    expect((await agentsOf(other)).length, 'the other keyring\'s agent still runs: only BACKUP_GPG_HOMEDIR\'s agent is stopped').toBe(1);
+    await execFileAsync('gpgconf', ['--homedir', other, '--kill', 'gpg-agent'], { timeout: 10_000 });
+    await expectPlainAgentWouldLeak(keyring, log, success.primary.manifest);
+  }, BACKUP_TEST_CEILING_MS);
+
+  it('backup: with no agent running before, the agent the run starts does not read that gpg-agent.conf (no log-file at all)', async () => {
+    const { keyring, log, pin } = await keyringWithAgentConf('kl-');
+    expect(await agentsOf(keyring)).toEqual([]);
+    const { stdout } = await runBackup({ BACKUP_GPG_HOMEDIR: keyring });
+    expect(stdout).toContain('backup complete and restore-verified');
+    const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
+    expect(success.status).toBe('success');
+    successTimestamp = success.timestamp;
+    successArtifacts = { database: success.primary.database, documents: success.primary.documents, manifest: success.primary.manifest };
+    expect(existsSync(log), 'the keyring agent\'s log-file was not written').toBe(false);
+    expect(callsOf(pin), 'pinentry-program calls').toBe(0);
+    await expectPlainAgentWouldLeak(keyring, log, success.primary.manifest);
+  }, BACKUP_TEST_CEILING_MS);
+
+  it('backup: a passphrase key does not make the round trip call the keyring\'s pinentry-program (it fails at once, as before)', async () => {
+    const { keyring, log, pin, publicKey } = await keyringWithAgentConf('kp-', { passphrase: 'fix6-test-passphrase' });
+    await startAgentWithConf(keyring, log);
+    await expect(runBackup({ BACKUP_GPG_HOMEDIR: keyring, BACKUP_GPG_PUBLIC_KEY: publicKey })).rejects.toBeTruthy();
+    expect((await lastAttempt()).reason).toBe('verification keyring cannot decrypt a test message encrypted to BACKUP_GPG_PUBLIC_KEY');
+    expect(callsOf(pin), 'pinentry-program calls').toBe(0);
+    expect(await agentsOf(keyring)).toEqual([]);
+  }, BACKUP_TEST_CEILING_MS);
+
+  /** Runs restore-verification.sh on its own (not from the backup) with `keyring`, into a fresh empty scratch database. */
+  async function runRestoreProof(keyring: string, target: string, artifacts: { database: string; documents: string; manifest: string }, extra: Record<string, string> = {}) {
+    const targetUrl = new URL(databaseUrl);
+    targetUrl.pathname = `/${target}`;
+    const restored = await mkdtemp(path.join(root, 'agentconf-restored-'));
+    await createDatabase(target);
+    try {
+      return await execFileAsync(path.join(repo, 'scripts/restore-verification.sh'), [], {
+        cwd: repo,
+        env: {
+          ...process.env,
+          RESTORE_DATABASE_URL: targetUrl.toString(), RESTORE_TARGET_DB: target, RESTORE_CONFIRM_TOKEN: 'kanei-restore-confirm-20261119',
+          BACKUP_DATABASE_GPG: artifacts.database, BACKUP_DOCUMENTS_GPG: artifacts.documents, BACKUP_MANIFEST_GPG: artifacts.manifest,
+          RESTORE_GPG_HOMEDIR: keyring, RESTORED_STORAGE_DIR: restored, RESTORE_SOURCE_STORAGE_DIR: documents,
+          RESTORE_REPORT: path.join(restored, '..', `${path.basename(restored)}-report.json`),
+          RESTORE_SCHEMA_REPORT: path.join(restored, '..', `${path.basename(restored)}-schema.json`),
+          ...extra
+        },
+        timeout: 120_000
+      }).then(value => ({ code: 0, stdout: value.stdout }), (error: { code?: number; stdout?: string }) => ({ code: error.code ?? -1, stdout: error.stdout ?? '' }));
+    } finally {
+      await dropDatabase(target);
+    }
+  }
+
+  it('restore proof on its own: an agent of the keyring already running with that gpg-agent.conf is not used; no secret reaches its log', async () => {
+    const { keyring, log, pin } = await keyringWithAgentConf('kl-');
+    await startAgentWithConf(keyring, log);
+    const result = await runRestoreProof(keyring, `kanei_backup_verify_${runId}_agentconf`, successArtifacts);
+    expect(result.code, 'the restore proof passes').toBe(0);
+    expect(result.stdout).toContain('restore verification report');
+    expect(secretShapedLines(log), 'secret-shaped lines in the keyring agent\'s log-file').toBe(0);
+    expect(callsOf(pin), 'pinentry-program calls').toBe(0);
+    await expectPlainAgentWouldLeak(keyring, log, successArtifacts.manifest);
+  }, 180_000);
+
+  /** A PATH whose gpgconf only answers 0 and stops nothing: the agent that runs keeps running, so the scripts' wait must refuse. */
+  async function pathWithInertGpgconf() {
+    const bin = await mkdtemp(path.join(root, 'inert-gpgconf-'));
+    await writeFile(path.join(bin, 'gpgconf'), ['#!/bin/sh', 'exit 0', ''].join('\n'), { mode: 0o700 });
+    return `${bin}:${process.env.PATH ?? ''}`;
+  }
+
+  it('backup: refuses to run when the keyring\'s agent still answers after the stop (the wait is not skipped)', async () => {
+    const { keyring, log, pin } = await keyringWithAgentConf('kl-');
+    await startAgentWithConf(keyring, log);
+    try {
+      await expect(runBackup({ BACKUP_GPG_HOMEDIR: keyring, PATH: await pathWithInertGpgconf() })).rejects.toBeTruthy();
+      expect((await lastAttempt()).reason).toBe('the gpg-agent of BACKUP_GPG_HOMEDIR could not be stopped before the run');
+      expect(secretShapedLines(log), 'secret-shaped lines in the keyring agent\'s log-file').toBe(0);
+      expect(callsOf(pin), 'pinentry-program calls').toBe(0);
+    } finally {
+      await execFileAsync('gpgconf', ['--homedir', keyring, '--kill', 'gpg-agent'], { timeout: 10_000 });
+    }
+  }, BACKUP_TEST_CEILING_MS);
+
+  it('restore proof on its own: refuses when the keyring\'s agent still answers after the stop (the wait is not skipped)', async () => {
+    const { keyring, log } = await keyringWithAgentConf('kl-');
+    await startAgentWithConf(keyring, log);
+    try {
+      const result = await runRestoreProof(keyring, `kanei_backup_verify_${runId}_agentwait`, successArtifacts, { PATH: await pathWithInertGpgconf() });
+      expect(result.code, 'the restore proof is refused').toBe(2);
+      expect(secretShapedLines(log), 'secret-shaped lines in the keyring agent\'s log-file').toBe(0);
+    } finally {
+      await execFileAsync('gpgconf', ['--homedir', keyring, '--kill', 'gpg-agent'], { timeout: 10_000 });
+    }
+  }, 180_000);
+
+  it('restore proof on its own: a passphrase key does not make the decryption call the keyring\'s pinentry-program', async () => {
+    const { keyring, log, pin, publicKey } = await keyringWithAgentConf('kp-', { passphrase: 'fix6-test-passphrase' });
+    const emptyHome = await makeGpgHome('ke-');
+    const sealed = path.join(path.dirname(log), 'sealed.gpg');
+    const encrypter = execFile('gpg', ['--homedir', emptyHome, '--batch', '--yes', '--trust-model', 'always', '--recipient-file', publicKey,
+      '--output', sealed, '--encrypt'], { timeout: 30_000 });
+    encrypter.stdin?.end('not a dump\n');
+    await new Promise(resolve => encrypter.once('exit', resolve));
+    expect(existsSync(sealed)).toBe(true);
+    await startAgentWithConf(keyring, log);
+    const result = await runRestoreProof(keyring, `kanei_backup_verify_${runId}_agentpin`, { database: sealed, documents: sealed, manifest: sealed });
+    expect(result.code, 'the restore proof fails (the key needs a passphrase)').not.toBe(0);
+    expect(callsOf(pin), 'pinentry-program calls').toBe(0);
+    await execFileAsync('gpgconf', ['--homedir', keyring, '--kill', 'gpg-agent'], { timeout: 10_000 });
+  }, 180_000);
+});
+
 /** The live gpg-agent processes whose command line names `home` as --homedir (only this file's own keyring is asked about). */
 async function agentsOf(home: string) {
   const alive = (pid: number) => {
