@@ -327,3 +327,53 @@ describe('M-1: the rule in selectProjectAction (also for a form posted without s
     expect(openedIds()).toEqual([PROJECT_A]);
   });
 });
+
+/**
+ * p7-polish-accept7 Low-1: every refusal above came while the select was on （選択なし）, so on the
+ * refused render the select's value was empty, and a picker that posted "the select's value, or the
+ * current project when it is empty" in the hidden field passed. Here the refusal comes while the
+ * select names ANOTHER list item: on project A the operator picks B in the list, B cannot be opened
+ * (404), the select goes back to A; then only the 案件ID is corrected to C. The hidden field must still
+ * name A (the drawn-for project), so the 案件ID wins and C opens.
+ */
+describe('Low-1: a refusal while the select names another list item, then only the 案件ID corrected', () => {
+  const three = [
+    { value: PROJECT_A, label: 'CMP-A（合成A）' },
+    { value: PROJECT_B, label: 'CMP-B（合成B）' },
+    { value: PROJECT_C, label: 'CMP-C（合成C）' }
+  ];
+
+  it('current A; B picked in the list is refused (404); the 案件ID alone corrected to C → C opens, the hidden field names A', async () => {
+    const refusedId = PROJECT_B;
+    callApi.mockImplementation(async (path: string) => (decodeURIComponent(String(path).replace('/api/projects/', '')) === refusedId
+      ? { ok: false, status: 404, data: null, error: NOT_FOUND, code: 'PROJECT_NOT_FOUND' }
+      : apiAnswer(path)));
+    const before = render(null, false, PROJECT_A, three);
+    selectNode.value = PROJECT_B;
+    idNode.value = '';
+    const refusal = await pressSwitch(before);
+    expect(refusal).toMatchObject({ ok: false, message: NOT_FOUND });
+    expect(redirect).not.toHaveBeenCalled();
+    const firstPost = runtime.dispatched[runtime.dispatched.length - 1] as FormData;
+    expect(firstPost.get('projectId')).toBe(PROJECT_B);
+
+    render(null, true, PROJECT_A, three);
+    const refused = render(refusal, false, PROJECT_A, three);
+    // fix 4: the select names the current project again (the effect put it back), the 案件ID is untouched
+    expect(selectNode.value).toBe(PROJECT_A);
+    expect(idNode.value).toBe('');
+    // the hidden field of the refused render still names the drawn-for project, not the refused pick
+    expect(hiddenOf(refused).map((e) => [e.props.name, e.props.value])).toEqual([[PICKER_FIELD, PROJECT_A]]);
+
+    idNode.value = PROJECT_C;
+    await pressSwitch(refused);
+    const posted = runtime.dispatched[runtime.dispatched.length - 1] as FormData;
+    expect(posted.get(PICKER_FIELD)).toBe(PROJECT_A);
+    expect(posted.get('projectId')).toBe(PROJECT_A);
+    expect(posted.get('directProjectId')).toBe(PROJECT_C);
+    expect(openedIds()).toEqual([PROJECT_B, PROJECT_C]);
+    expect(redirect).toHaveBeenCalledTimes(1);
+    expect(redirect).toHaveBeenCalledWith('/p/CMP-C');
+    expect(cookiesSet).toEqual([['kanei_web_project', PROJECT_C], ['kanei_web_last_project', 'CMP-C']]);
+  });
+});
