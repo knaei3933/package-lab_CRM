@@ -9,6 +9,7 @@ import { isSettledRefusal, recordIdOf, refreshesListOn, refusalState } from '../
 import { refuseIfProjectSwitched, writeProjectOf } from '../lib/project-guard';
 import { LAST_PROJECT_COOKIE, LAST_PROJECT_COOKIE_OPTIONS, projectPath } from '../lib/project-route';
 import { idempotencyKeyOf } from '../lib/project-context';
+import { pickedProjectId, PICKER_CURRENT_PROJECT_FIELD } from '../lib/project-picker-intent';
 import { duplicateRefusal } from '../lib/duplicate-check';
 import { webErrorText } from '../lib/error-dictionary';
 import type { DuplicateKind } from '../lib/duplicate-check';
@@ -229,7 +230,13 @@ export async function selectProjectAction(_prev: ActionState | null, formData: F
   // dropdown wins when both are filled, so the recorded choice is never
   // ambiguous. P1 R20: choosing opens the project's own address (/p/{code});
   // the cookie only remembers it as the last project opened.
-  const projectId = field(formData, 'projectId') || field(formData, 'directProjectId');
+  // p7/polish fix 5 (M-1, decision (a-1)): when the list still names the project the
+  // picker was drawn for and the 案件ID is filled, the 案件ID is used (lib/project-picker-intent).
+  const projectId = pickedProjectId(
+    field(formData, 'projectId'),
+    field(formData, 'directProjectId'),
+    field(formData, PICKER_CURRENT_PROJECT_FIELD)
+  );
   if (projectId.length === 0) {
     return { ok: false, message: '案件を選択するか、案件IDを入力してください。' };
   }

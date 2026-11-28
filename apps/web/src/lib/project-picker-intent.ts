@@ -64,3 +64,19 @@ export function createProjectPickerIntent(): ProjectPickerIntent {
 
 /** The layout's <main id="main" tabIndex={-1}> (also the skip link's target). */
 export const MAIN_REGION_ID = 'main';
+
+/**
+ * p7/polish fix 5 (review 5 M-1, owner decision (a-1)): the picker posts the project it was
+ * drawn for in this hidden field. After a refusal the select goes back to that project (fix 4)
+ * while the typed 案件ID stays, so an operator who corrects only the 案件ID would post both.
+ * Rule (server side, so a form posted before hydration follows it too):
+ * - the select still names the drawn-for project and the 案件ID is filled → the 案件ID;
+ * - otherwise as before: the list wins when it names a project, else the 案件ID.
+ * A form without the field (an old dashboard card form) keeps the old rule.
+ */
+export const PICKER_CURRENT_PROJECT_FIELD = 'pickerCurrentProjectId';
+
+export function pickedProjectId(listValue: string, typedId: string, drawnFor: string): string {
+  if (drawnFor.length > 0 && listValue === drawnFor && typedId.length > 0) return typedId;
+  return listValue || typedId;
+}

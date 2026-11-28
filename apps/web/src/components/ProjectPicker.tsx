@@ -3,7 +3,7 @@
 import { startTransition, useActionState, useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, KeyboardEvent, PointerEvent } from 'react';
 import type { FormAction } from './ActionForm';
-import { createProjectPickerIntent, MAIN_REGION_ID } from '../lib/project-picker-intent';
+import { createProjectPickerIntent, MAIN_REGION_ID, PICKER_CURRENT_PROJECT_FIELD } from '../lib/project-picker-intent';
 import { createSubmitInFlight } from '../lib/saved-record';
 import type { Choice } from '../lib/types';
 
@@ -13,9 +13,11 @@ import type { Choice } from '../lib/types';
  * arrow keys only move the choice (WCAG 3.2.2: no change of context on input);
  * Enter or the small 「切り替え」 button switches, and the button also covers a
  * browser where the script did not run. The posted fields
- * are unchanged (projectId, directProjectId → selectProjectAction): the list
- * wins when both are filled, so the id input sits under 「詳細」 for a project
- * the list does not offer. The pointer/keyboard rules and the focus move after
+ * are projectId, directProjectId → selectProjectAction: the list wins when both
+ * are filled, so the id input sits under 「詳細」 for a project the list does not
+ * offer — except when the list still names the current project (fix 5, M-1: the
+ * hidden PICKER_CURRENT_PROJECT_FIELD says which; then the 案件ID is used, so
+ * correcting only the 案件ID after a refusal switches). The pointer/keyboard rules and the focus move after
  * a switch live in lib/project-picker-intent (REVIEW.md B-M3, B-M4).
  */
 export function ProjectPicker({
@@ -90,6 +92,9 @@ export function ProjectPicker({
         startTransition(() => formAction(formData));
       }}
     >
+      {/* p7/polish fix 5 (M-1, decision (a-1)): the project this picker was drawn for, so the
+          server can tell "the list still shows the current project" from "the operator picked it". */}
+      {currentProjectId ? <input type="hidden" name={PICKER_CURRENT_PROJECT_FIELD} value={currentProjectId} /> : null}
       <div className="project-picker-row">
         <label className="project-picker-field">
           <span>案件</span>
