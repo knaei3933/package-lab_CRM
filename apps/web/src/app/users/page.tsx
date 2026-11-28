@@ -27,9 +27,26 @@ interface UserRow {
 }
 
 const roleText = (role: string) => role === 'staff' ? '担当者' : role === 'viewer' ? '閲覧者' : role === 'auditor' ? '監査' : '代表者';
-const dateText = (value: string) => {
+const DATE_PART = new Intl.DateTimeFormat('ja-JP', { dateStyle: 'short', timeZone: 'Asia/Tokyo' });
+const TIME_PART = new Intl.DateTimeFormat('ja-JP', { timeStyle: 'short', timeZone: 'Asia/Tokyo' });
+/**
+ * p7/polish fix 1 (review L-1): 2026/11/28 20:40 is three unbreakable pieces —
+ * 「2026/」「11/28」「20:40」 — so a narrow column breaks between the date and the
+ * time first, then after the year, and never inside a number (「2026/1｜1/28」
+ * read as January). One wrapper keeps it one grid item in the 390px card layout.
+ */
+const dateCell = (value: string) => {
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? '—' : new Intl.DateTimeFormat('ja-JP', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Tokyo' }).format(date);
+  if (Number.isNaN(date.getTime())) return '—';
+  const day = DATE_PART.format(date);
+  const slash = day.indexOf('/');
+  return (
+    <span className="p7-users-date">
+      <span className="p7-users-nowrap">{day.slice(0, slash + 1)}</span><wbr />
+      <span className="p7-users-nowrap">{day.slice(slash + 1)}</span>{' '}
+      <span className="p7-users-nowrap">{TIME_PART.format(date)}</span>
+    </span>
+  );
 };
 
 /** Representative-only directory. A non-admin gets 404: neither menu nor row data. */
@@ -84,14 +101,14 @@ export default async function UsersPage() {
                   <tr key={row.id} data-user-id={row.id}>
                     <th scope="row" data-label="ログイン名">{row.username}</th>
                     <td data-label="表示名">{row.displayName}</td>
-                    <td data-label="役割">{roleText(row.role)}</td>
+                    <td data-label="役割"><span className="p7-users-nowrap">{roleText(row.role)}</span></td>
                     <td data-label="状態">
-                      <span className={row.isActive ? 'p7-users-active' : 'p7-users-inactive'}>
+                      <span className={row.isActive ? 'p7-users-active p7-users-nowrap' : 'p7-users-inactive p7-users-nowrap'}>
                         {row.isActive ? '使用中' : '停止中'}
                       </span>
                     </td>
                     <td data-label="割り当て">{row.assignmentCount}件</td>
-                    <td data-label="追加日">{dateText(row.createdAt)}</td>
+                    <td data-label="追加日">{dateCell(row.createdAt)}</td>
                     <td data-label="操作" className="p7-users-actions">
                       {row.role !== 'admin' ? (
                         <>

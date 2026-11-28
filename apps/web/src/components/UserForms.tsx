@@ -119,7 +119,8 @@ export function UserResetForm({ userId, displayName, action }: {
         disabled={pending}
         aria-label={`${displayName} のパスワードを出しなおす`}
       >
-        パスワード出しなおし <Ko>비밀번호 재발급</Ko>
+        {/* fix 1 (review L-1): the label is one word; the Korean gloss may take the next line. */}
+        <span className="p7-users-nowrap">パスワード出しなおし</span> <Ko>비밀번호 재발급</Ko>
       </button>
       {state && !state.ok ? <p className="p7-users-error" role="alert">{state.message}</p> : null}
       {state?.ok ? <p className="p7-users-ok">{state.message}</p> : null}

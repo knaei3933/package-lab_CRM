@@ -145,6 +145,13 @@
   min-width: 18ch;
 }
 
+/* p7/polish fix 1 (review L-1): 「2026/」「11/28」「20:40」, a role and a state are each
+   one unbreakable piece (overflow-wrap: anywhere above split 2026/1|1/28 at 768px).
+   The date breaks only between those pieces, so the list is no wider than before. */
+.p7-users-nowrap {
+  white-space: nowrap;
+}
+
 .p7-users-table tbody td[data-label="表示名"] {
   max-width: 18rem;
 }
@@ -160,6 +167,15 @@
 .p7-users-ok { color: var(--ok); font-weight: 600; }
 .p7-users-inline-form { display: grid; gap: 0.4rem; margin-block: 0.4rem; }
 .p7-users-inline-field { display: grid; gap: 0.25rem; }
+
+/* p7/polish fix 1 (review L-1): the unbreakable role, state, date pieces and the
+   reset label widen the list's narrowest form; narrower side padding at 1024px and
+   768px keeps it inside its card with room for other fonts. The 390px cards below
+   set their own padding. */
+@media (max-width: 1100px) {
+  .p7-users-table th,
+  .p7-users-table td { padding-inline: 0.375rem; }
+}
 
 @media (max-width: 390px) {
   .p7-users-card { padding: 0.75rem; }
