@@ -1632,6 +1632,64 @@ describe('backup encryption uses only BACKUP_GPG_HOMEDIR, never the default gpg 
       }
     }
   }, BACKUP_TEST_CEILING_MS);
+
+  /**
+   * fix4 Low-1: BACKUP_GPG_HOMEDIR's OWN gpg.conf is read by every gpg of the script (--homedir), so an encrypt-to /
+   * hidden-encrypt-to there used to add a recipient (and the round trip still passed). Every encryption names --no-encrypt-to.
+   * A keyring of its own for these two tests: the secret key of BACKUP_GPG_PUBLIC_KEY, plus what the case puts in it.
+   */
+  async function keyringWithOwnGpgConf(prefix: string, gpgConf: string, extraPublic = '') {
+    const keyring = await makeGpgHome(prefix);
+    const secret = await execFileAsync('gpg', ['--batch', '--homedir', gpgHome, '--pinentry-mode', 'loopback', '--passphrase', '',
+      '--armor', '--export-secret-keys', 'backup@test.invalid'], { timeout: 30_000 });
+    for (const material of [secret.stdout, extraPublic].filter(Boolean)) {
+      const importer = execFile('gpg', ['--batch', '--homedir', keyring, '--import'], { timeout: 30_000 });
+      importer.stdin?.end(material);
+      await new Promise(resolve => importer.once('exit', resolve));
+    }
+    await writeFile(path.join(keyring, 'gpg.conf'), gpgConf, { mode: 0o600 });
+    return keyring;
+  }
+
+  it('encrypts every artifact to BACKUP_GPG_PUBLIC_KEY only, even with encrypt-to / hidden-encrypt-to in the keyring\'s own gpg.conf (Low-1)', async () => {
+    const maker = await makeGpgHome('kx-');
+    for (const who of ['extra-e', 'extra-f']) {
+      await execFileAsync('gpg', ['--batch', '--homedir', maker, '--passphrase', '', '--quick-generate-key', `${who} <${who}@test.invalid>`, 'rsa3072', 'sign,cert,encr', '0'], { timeout: 30_000 });
+    }
+    const extraPublic = (await execFileAsync('gpg', ['--batch', '--homedir', maker, '--armor', '--export'])).stdout;
+    const fingerprintOf = async (who: string) => (await execFileAsync('gpg', ['--batch', '--homedir', maker, '--with-colons', '--list-keys', `${who}@test.invalid`])).stdout
+      .split('\n').find(line => line.startsWith('fpr:'))!.split(':')[9]!;
+    const keyring = await keyringWithOwnGpgConf('ko-',
+      `encrypt-to ${await fingerprintOf('extra-e')}\nhidden-encrypt-to ${await fingerprintOf('extra-f')}\n`, extraPublic);
+    const emptyHome = await makeGpgHome('ke-');
+    const ownKeyIds = (await execFileAsync('gpg', ['--batch', '--homedir', gpgHome, '--with-colons', '--list-keys', 'backup@test.invalid'])).stdout
+      .split('\n').filter(line => /^(pub|sub):/.test(line)).map(line => line.split(':')[4]!);
+
+    await runBackup({ BACKUP_GPG_HOMEDIR: keyring });
+    const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
+    recordPublished(success);
+    let files = 0;
+    for (const kind of ['database', 'documents', 'manifest'] as const) {
+      for (const file of [success.primary[kind], success.secondary[kind]]) {
+        const recipients = await recipientsOf(file, emptyHome);
+        expect(recipients, `${kind} ${file}: only BACKUP_GPG_PUBLIC_KEY, not the keyring's encrypt-to / hidden-encrypt-to`).toHaveLength(1);
+        expect(ownKeyIds, `${kind} is encrypted to BACKUP_GPG_PUBLIC_KEY`).toContain(recipients[0]);
+        files += 1;
+      }
+    }
+    expect(files).toBe(6);
+  }, BACKUP_TEST_CEILING_MS);
+
+  it('is not stopped by an encrypt-to of a key missing from the keyring in its own gpg.conf: the round trip and the 3 encryptions ignore it (Low-1)', async () => {
+    // gpg refuses to encrypt at all ("skipped: No public key") when an encrypt-to key is missing, so each of the 4 encryptions
+    // (the round trip, which leaves no file, among them) shows here whether it names --no-encrypt-to.
+    const keyring = await keyringWithOwnGpgConf('kn-', 'encrypt-to 0000000000000000000000000000000000000000\n');
+    const { stdout } = await runBackup({ BACKUP_GPG_HOMEDIR: keyring });
+    expect(stdout).toContain('backup complete and restore-verified');
+    const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
+    expect(success.status).toBe('success');
+    recordPublished(success);
+  }, BACKUP_TEST_CEILING_MS);
 });
 
 /** The live gpg-agent processes whose command line names `home` as --homedir (only this file's own keyring is asked about). */

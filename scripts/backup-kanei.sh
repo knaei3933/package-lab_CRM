@@ -416,13 +416,15 @@ unset secret_key_listing
 # A secret key alone does not prove this keyring can restore what this run will write (L-E): the encryption subkey's secret may be
 # missing (ssb#), the secret may belong to another key, or BACKUP_GPG_PUBLIC_KEY may have no usable encryption key (sign-only,
 # expired, revoked). So, before the verification database is touched, one short text is encrypted to BACKUP_GPG_PUBLIC_KEY the way
-# the backup is (dump, documents and manifest: the same --homedir, --trust-model and --recipient-file), and decrypted with this
-# keyring the way the restore proof does. Ciphertext and text stay in pipes and variables: nothing of the round trip is written to a
-# file. Every gpg of this script names --homedir "$BACKUP_GPG_HOMEDIR": the runner's ~/.gnupg / GNUPGHOME and their gpg.conf are
-# never used (under ProtectHome=true that home cannot even be created; an encrypt-to there would add a recipient).
+# the backup is (dump, documents and manifest: the same --homedir, --trust-model, --recipient-file and --no-encrypt-to), and decrypted
+# with this keyring the way the restore proof does. Ciphertext and text stay in pipes and variables: nothing of the round trip is
+# written to a file. Every gpg of this script names --homedir "$BACKUP_GPG_HOMEDIR": the runner's ~/.gnupg / GNUPGHOME and their
+# gpg.conf are never used (under ProtectHome=true that home cannot even be created; an encrypt-to there would add a recipient).
+# The keyring's OWN gpg.conf is read, so every encryption also names --no-encrypt-to (fix4 Low-1): an encrypt-to or
+# hidden-encrypt-to there adds no recipient, and an encrypt-to of a key missing from the keyring does not stop the run.
 keyring_probe="kanei backup keyring probe ${timestamp} $$"
 if ! keyring_probe_cipher=$(printf '%s\n' "$keyring_probe" | gpg --homedir "$BACKUP_GPG_HOMEDIR" --batch --quiet --yes \
-    --trust-model always --armor --recipient-file "$BACKUP_GPG_PUBLIC_KEY" --encrypt 2>/dev/null 9>&- 8>&-) \
+    --trust-model always --no-encrypt-to --armor --recipient-file "$BACKUP_GPG_PUBLIC_KEY" --encrypt 2>/dev/null 9>&- 8>&-) \
   || [[ -z "$keyring_probe_cipher" ]]; then
   failure_reason='BACKUP_GPG_PUBLIC_KEY cannot encrypt a test message (no usable encryption key: missing, expired or revoked)'
   { echo "$failure_reason" >&2; exit 2; }
@@ -616,7 +618,7 @@ env PGHOST="$connection_host" PGPORT="$connection_port" \
   PGUSER="$connection_user" PGPASSWORD="$connection_password" \
   PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
   "$pg_dump_cmd" -w --format=custom --snapshot="$snapshot_id" "$connection_database" 9>&- 8>&- \
-  | gpg --homedir "$BACKUP_GPG_HOMEDIR" --batch --yes --trust-model always --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
+  | gpg --homedir "$BACKUP_GPG_HOMEDIR" --batch --yes --trust-model always --no-encrypt-to --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
     --output "$db_gpg" --encrypt 9>&- 8>&- &
 dump_pipeline_pid=$!
 set +m
@@ -631,7 +633,7 @@ close_snapshot
 echo 'backup stage: document archive and encryption'
 set -m
 tar --create --directory="$DOCUMENT_STORAGE_DIR" --numeric-owner . 9>&- 8>&- \
-  | gpg --homedir "$BACKUP_GPG_HOMEDIR" --batch --yes --trust-model always --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
+  | gpg --homedir "$BACKUP_GPG_HOMEDIR" --batch --yes --trust-model always --no-encrypt-to --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
     --output "$docs_gpg" --encrypt 9>&- 8>&- &
 docs_pipeline_pid=$!
 set +m
@@ -657,7 +659,7 @@ cat > "$manifest" <<JSON
 }
 JSON
 chmod 0600 "$manifest"
-if ! gpg --homedir "$BACKUP_GPG_HOMEDIR" --batch --yes --trust-model always \
+if ! gpg --homedir "$BACKUP_GPG_HOMEDIR" --batch --yes --trust-model always --no-encrypt-to \
   --recipient-file "$BACKUP_GPG_PUBLIC_KEY" --output "$work/manifest.json.gpg" --encrypt "$manifest" 9>&- 8>&-; then
   failure_reason='manifest encryption failed'
   { echo "$failure_reason" >&2; exit 2; }
