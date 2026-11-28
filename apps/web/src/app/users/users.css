@@ -170,14 +170,17 @@
 
 /* p7/polish fix 1 (review L-1): the unbreakable role, state, date pieces and the
    reset label widen the list's narrowest form; narrower side padding at 1024px and
-   768px keeps it inside its card with room for other fonts. The 390px cards below
+   768px keeps it inside its card with room for other fonts. The cards below (740px)
    set their own padding. */
 @media (max-width: 1100px) {
   .p7-users-table th,
   .p7-users-table td { padding-inline: 0.375rem; }
 }
 
-@media (max-width: 390px) {
+/* p7/polish fix 2 (review L-A): the table's narrowest form is 645px (the unbreakable
+   pieces above), so from 391px to 733px it ran past its card. Cards up to 740px; from
+   741px the table fits (measured 734px with this machine's fonts, a few px to spare). */
+@media (max-width: 740px) {
   .p7-users-card { padding: 0.75rem; }
   .p7-users-form { max-width: none; }
   .p7-users-table-wrap { overflow: visible; }

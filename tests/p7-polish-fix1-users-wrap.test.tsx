@@ -76,7 +76,7 @@ describe('L-1: the users list breaks a cell only where a reader expects it', () 
     expect(/\.p7-users-table tbody th\[scope="row"\]\s*\{[^}]*min-width:\s*18ch/.test(css)).toBe(true);
     const narrow = /@media \(max-width: 1100px\) \{([\s\S]*?)\}\s*\}/.exec(css)?.[1] ?? '';
     expect(narrow).toMatch(/\.p7-users-table th,\s*\.p7-users-table td\s*\{\s*padding-inline:\s*0\.375rem;/);
-    // the 390px cards come later in the file and set their own padding
-    expect(css.indexOf('@media (max-width: 1100px)')).toBeLessThan(css.indexOf('@media (max-width: 390px)'));
+    // the cards (390px in fix 1, 740px since fix 2 L-A) come later in the file and set their own padding
+    expect(css.indexOf('@media (max-width: 1100px)')).toBeLessThan(css.indexOf('@media (max-width: 740px)'));
   });
 });

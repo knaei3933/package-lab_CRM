@@ -61,8 +61,8 @@ describe('D21: an ordinary login name is not broken in the middle at 1024px / 76
     expect(shared).toMatch(/overflow-wrap:\s*anywhere/);
   });
 
-  it('the phone layout (390px) lets the cell shrink again', () => {
-    const phone = /@media \(max-width: 390px\) \{([\s\S]*)\}\s*$/.exec(css('users/users.css'))?.[1] ?? '';
+  it('the card layout (390px in D21, up to 740px since p7/polish fix 2 L-A) lets the cell shrink again', () => {
+    const phone = /@media \(max-width: 740px\) \{([\s\S]*)\}\s*$/.exec(css('users/users.css'))?.[1] ?? '';
     expect(phone).toMatch(/\.p7-users-table tbody th\[scope="row"\]\s*\{[^}]*min-width:\s*0/);
   });
 });
