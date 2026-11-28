@@ -170,4 +170,46 @@ describe('the two rehearsal files share the checklist limits (fix3, p7-seven-acc
     expect(tmpOver.code, tmpOver.output.slice(-600)).not.toBe(0);
     expect(tmpOver.output).toContain(`at most ${TMPDIR_MAX} characters`);
   });
+
+  /**
+   * p7-seven-accept4 N-1: the label's character set, not only its length. The label goes into SQL
+   * text by name (this file's psql calls, and the main test's database names), and the limits file's
+   * pattern is the only thing that keeps it to the checklist's 「英小文字と数字」 (pinned by the
+   * checklist test above). Every lowercase letter and digit must load, and labels of an allowed length
+   * that hold any other character (upper case, quotes, `;`, blank, `-`, `_`, `.`, a line break, a
+   * full-width digit) or nothing at all must be refused with the same sentence, in both files.
+   */
+  const allowedCharacters = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  const allowedLabels: string[] = [];
+  for (let start = 0; start < allowedCharacters.length; start += LABEL_MAX) {
+    allowedLabels.push(allowedCharacters.slice(start, start + LABEL_MAX).padEnd(LABEL_MIN, 'a'));
+  }
+  const otherCharacterLabels = ['P7RH', 'p7"rh', "p7'rh", 'p7;rh', 'p7 rh', 'p7-rh', 'p7_rh', 'p7.rh', 'p7\nrh', 'p７rh', ''];
+
+  it('the character-set cases are what they claim: every allowed label is within the length limits, every other label (but the empty one) too', () => {
+    expect([...new Set(allowedLabels.join(''))].sort().join('')).toBe([...allowedCharacters].sort().join(''));
+    for (const candidate of allowedLabels) {
+      expect(candidate.length, candidate).toBeGreaterThanOrEqual(LABEL_MIN);
+      expect(candidate.length, candidate).toBeLessThanOrEqual(LABEL_MAX);
+    }
+    for (const candidate of otherCharacterLabels.filter((value) => value !== '')) {
+      expect(candidate.length, JSON.stringify(candidate)).toBeGreaterThanOrEqual(LABEL_MIN);
+      expect(candidate.length, JSON.stringify(candidate)).toBeLessThanOrEqual(LABEL_MAX);
+    }
+  });
+
+  it.each(files)('%s loads with labels that hold every lowercase letter and digit', async (file) => {
+    for (const candidate of allowedLabels) {
+      const loaded = await listFile(file, { label: candidate, tmpdir: shortTmp });
+      expect(loaded.code, `${candidate}: ${loaded.output.slice(-600)}`).toBe(0);
+    }
+  }, 240_000);
+
+  it.each(files)('%s refuses a label of an allowed length with any character outside [a-z0-9], and an empty label', async (file) => {
+    for (const candidate of otherCharacterLabels) {
+      const refused = await listFile(file, { label: candidate, tmpdir: shortTmp });
+      expect(refused.code, `${JSON.stringify(candidate)}: ${refused.output.slice(-600)}`).not.toBe(0);
+      expect(refused.output, JSON.stringify(candidate)).toContain(`REHEARSAL_DB_LABEL must be ${LABEL_MIN}–${LABEL_MAX} of [a-z0-9]`);
+    }
+  }, 480_000);
 });
