@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
 import { link, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
@@ -64,10 +64,10 @@ async function makeCase(options: { documents?: boolean } = {}) {
 type Case = Awaited<ReturnType<typeof makeCase>>;
 
 /** `pathPrefix` puts more stand-ins in front of the shared ones; `timeoutMs` bounds a run that could block (it is then SIGKILLed). */
-function runScript(c: Case, extra: Record<string, string> = {}, options: { pathPrefix?: string; timeoutMs?: number } = {}) {
+function runScript(c: Case, extra: Record<string, string> = {}, options: { pathPrefix?: string; timeoutMs?: number; cwd?: string } = {}) {
   return new Promise<{ code: number; stdout: string; stderr: string; killed: boolean }>(resolve => {
     execFile('bash', [script], {
-      cwd: process.cwd(),
+      cwd: options.cwd ?? process.cwd(),
       timeout: options.timeoutMs ?? 60_000,
       killSignal: 'SIGKILL',
       env: childEnv({
@@ -918,6 +918,90 @@ function readTrace(lines: string[], marker: string) {
   }
   const marked = [...bytesByFile].filter(([, bytes]) => bytes.includes(marker)).map(([file]) => file);
   return { fileWrites, marked, copies };
+}
+
+/**
+ * fix7 L-3: both scripts refuse a gpg-agent found as a path with "|" in it (the --agent-program value '<gpg-agent>|--no-options' would
+ * be cut there, and the agent would not start with --no-options) or as a relative path (one PATH entry that is not absolute). The
+ * refusal had no test. Here the PATH starts with a folder of that shape holding a stand-in gpg-agent that only records its call;
+ * the scripts must refuse with the reason, before any gpg, and never run that stand-in.
+ */
+describe('a gpg-agent path with "|" or a relative one is refused (fix7 L-3)', () => {
+  const restoreScript = process.env.RESTORE_SCRIPT ?? path.join(process.cwd(), 'scripts/restore-verification.sh');
+  const REASON = 'gpg-agent was not found as an absolute path without "|" (needed to start the keyring agent with --no-options)';
+  /** A folder named `folder` under the case root holding a gpg-agent stand-in; returns the PATH entry naming it. */
+  async function agentFolder(c: Case, shape: 'pipe' | 'relative') {
+    const folder = shape === 'pipe' ? 'agent|bin' : 'relagentbin';
+    await mkdir(path.join(c.root, folder), { mode: 0o700 });
+    const agentCalls = path.join(c.root, 'agent-calls.txt');
+    await writeFile(path.join(c.root, folder, 'gpg-agent'), ['#!/bin/sh', `echo called >> ${JSON.stringify(agentCalls)}`, 'exit 1', ''].join('\n'), { mode: 0o700 });
+    // the relative entry is resolved against the run's cwd, which is the case root
+    return { entry: shape === 'pipe' ? path.join(c.root, folder) : folder, agentCalls };
+  }
+
+  for (const shape of ['pipe', 'relative'] as const) {
+    it(`backup-kanei.sh refuses a gpg-agent ${shape === 'pipe' ? 'whose path holds "|"' : 'found through a relative PATH entry'} with the reason, before any gpg`, async () => {
+      const c = await makeCase({ documents: true });
+      gpgHomes.push(c.home);
+      const { entry, agentCalls } = await agentFolder(c, shape);
+      const result = await runScript(c, {}, { pathPrefix: entry, cwd: c.root });
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain(REASON);
+      expect(JSON.parse(readFileSync(path.join(c.state, 'last-attempt.json'), 'utf8')).reason).toBe(REASON);
+      expect(result.stdout, 'no backup stage was reached').not.toContain('backup stage');
+      expect(existsSync(agentCalls), 'the stand-in gpg-agent was never run').toBe(false);
+      expect(existsSync(c.calls) ? readFileSync(c.calls, 'utf8') : '', 'no database tool was called').toBe('');
+      expect(readdirSyncSafe(c.home).filter(name => name.startsWith('S.gpg-agent')), 'no agent socket in the keyring').toEqual([]);
+    });
+
+    it(`restore-verification.sh refuses a gpg-agent ${shape === 'pipe' ? 'whose path holds "|"' : 'found through a relative PATH entry'} with the reason, before any gpg`, async () => {
+      const c = await makeCase({ documents: true });
+      gpgHomes.push(c.home);
+      const { entry, agentCalls } = await agentFolder(c, shape);
+      const fakeBin = path.join(c.root, 'restore-bin');
+      await mkdir(fakeBin, { mode: 0o700 });
+      for (const tool of ['psql', 'gpg', 'pg_restore']) {
+        await writeFile(path.join(fakeBin, tool), ['#!/bin/sh', 'printf "%s %s\\n" "$(basename "$0")" "$*" >> "$GUARD_CALLS"', 'exit 1'].join('\n'), { mode: 0o700 });
+      }
+      const restored = path.join(c.root, 'restored');
+      await mkdir(restored, { mode: 0o700 });
+      for (const segment of ['db.gpg', 'docs.gpg', 'manifest.gpg']) await writeFile(path.join(c.root, segment), 'segment\n', { mode: 0o600 });
+      const result = await new Promise<{ code: number; stdout: string; stderr: string }>(resolve => {
+        execFile('bash', [restoreScript], {
+          cwd: c.root,
+          timeout: 60_000,
+          env: childEnv({
+            PATH: `${entry}:${fakeBin}:${process.env.PATH ?? ''}`,
+            HOME: c.root,
+            GUARD_CALLS: c.calls,
+            RESTORE_DATABASE_URL: 'postgresql://kanei_guard@127.0.0.1:1/kanei_restore_drill_guard',
+            RESTORE_TARGET_DB: 'kanei_restore_drill_guard',
+            RESTORE_CONFIRM_TOKEN: 'kanei-restore-confirm-20261119',
+            BACKUP_DATABASE_GPG: path.join(c.root, 'db.gpg'),
+            BACKUP_DOCUMENTS_GPG: path.join(c.root, 'docs.gpg'),
+            BACKUP_MANIFEST_GPG: path.join(c.root, 'manifest.gpg'),
+            RESTORE_GPG_HOMEDIR: c.home,
+            RESTORED_STORAGE_DIR: restored,
+            RESTORE_SOURCE_STORAGE_DIR: c.documents,
+            RESTORE_REPORT: path.join(c.root, 'report.json'),
+            TMPDIR: c.tmp
+          })
+        }, (error, stdout, stderr) => {
+          const code = error ? (typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : -1) : 0;
+          resolve({ code, stdout: String(stdout), stderr: String(stderr) });
+        });
+      });
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain(REASON);
+      expect(result.stdout, 'no restore stage was reached').not.toContain('restore stage');
+      expect(existsSync(agentCalls), 'the stand-in gpg-agent was never run').toBe(false);
+      expect(existsSync(c.calls) ? readFileSync(c.calls, 'utf8') : '', 'no gpg / psql / pg_restore was called').toBe('');
+    });
+  }
+});
+/** The names in `folder`, or none when it cannot be read. */
+function readdirSyncSafe(folder: string) {
+  try { return readdirSync(folder); } catch { return []; }
 }
 
 describe('no write of the password to any file, seen by the kernel (strace)', () => {
