@@ -27,14 +27,15 @@ import { mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { DATE_PATTERN, LABEL_MAX, LABEL_MIN, LABEL_PATTERN, TMPDIR_MAX } from './p7-rehearsal-limits.js';
 
 const execFileAsync = promisify(execFile);
 const repo = process.cwd();
 
 const DB_LABEL = process.env.REHEARSAL_DB_LABEL ?? 'p7rh';
 const DB_DATE = process.env.REHEARSAL_DB_DATE ?? '20261128';
-if (!/^[a-z0-9]{2,16}$/.test(DB_LABEL) || !/^[0-9]{8}$/.test(DB_DATE)) {
-  throw new Error('REHEARSAL_DB_LABEL must be 2–16 of [a-z0-9] and REHEARSAL_DB_DATE 8 digits');
+if (!LABEL_PATTERN.test(DB_LABEL) || !DATE_PATTERN.test(DB_DATE)) {
+  throw new Error(`REHEARSAL_DB_LABEL must be ${LABEL_MIN}–${LABEL_MAX} of [a-z0-9] and REHEARSAL_DB_DATE 8 digits`);
 }
 const MAIN_DB = `kanei_crm_${DB_LABEL}_${DB_DATE}`;
 const RESTORE_DB = `kanei_crm_${DB_LABEL}_restore_${DB_DATE}`;
@@ -47,8 +48,8 @@ if (typeof adminUrlRaw !== 'string' || !/^postgresql:\/\/kanei:[^/@]+@127\.0\.0\
 }
 const adminUrl: string = adminUrlRaw;
 const tmpRoot = process.env.REHEARSAL_TMPDIR;
-if (typeof tmpRoot !== 'string' || !path.isAbsolute(tmpRoot) || tmpRoot.length > 40) {
-  throw new Error('the rehearsal requires REHEARSAL_TMPDIR: an absolute private directory, at most 40 characters (gpg and tsx sockets)');
+if (typeof tmpRoot !== 'string' || !path.isAbsolute(tmpRoot) || tmpRoot.length > TMPDIR_MAX) {
+  throw new Error(`the rehearsal requires REHEARSAL_TMPDIR: an absolute private directory, at most ${TMPDIR_MAX} characters (gpg and tsx sockets)`);
 }
 const password = decodeURIComponent(new URL(adminUrl).password);
 

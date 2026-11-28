@@ -14,23 +14,29 @@
  * [a-z0-9], REHEARSAL_TMPDIR at most 40 characters — the same as tests/p7-rehearsal.check.ts, so any
  * setting the checklist allows runs both files. The sentinel label is the label + "x"; a 16-character
  * label has its last character replaced instead ("x", or "y" when it already ends in "x").
+ *
+ * fix3 (p7-seven-accept3 L-3): both files read the limits from tests/p7-rehearsal-limits.ts, and this file
+ * proves on every run, whatever the label: the checklist states those numbers, and each of the two files
+ * loads (`vitest list`: module top level only, no hooks, no database) with a label and a REHEARSAL_TMPDIR
+ * exactly at the limits and refuses one character past them. So a file that stops reading the shared
+ * limits is caught without a hand-made boundary run.
  */
 import { execFile } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { DATE_PATTERN, LABEL_MAX, LABEL_MIN, LABEL_PATTERN, TMPDIR_MAX } from './p7-rehearsal-limits.js';
 
 const execFileAsync = promisify(execFile);
-const LABEL_LIMIT = 16;
-const TMPDIR_LIMIT = 40;
 const rehearsalLabel = process.env.REHEARSAL_DB_LABEL ?? 'p7rh';
 const date = process.env.REHEARSAL_DB_DATE ?? '20261128';
-if (!new RegExp(`^[a-z0-9]{2,${LABEL_LIMIT}}$`).test(rehearsalLabel) || !/^[0-9]{8}$/.test(date)) {
-  throw new Error(`REHEARSAL_DB_LABEL must be 2–${LABEL_LIMIT} of [a-z0-9] and REHEARSAL_DB_DATE 8 digits`);
+if (!LABEL_PATTERN.test(rehearsalLabel) || !DATE_PATTERN.test(date)) {
+  throw new Error(`REHEARSAL_DB_LABEL must be ${LABEL_MIN}–${LABEL_MAX} of [a-z0-9] and REHEARSAL_DB_DATE 8 digits`);
 }
 function sentinelLabelOf(label: string): string {
-  if (label.length < LABEL_LIMIT) return `${label}x`;
-  return `${label.slice(0, LABEL_LIMIT - 1)}${label.endsWith('x') ? 'y' : 'x'}`;
+  if (label.length < LABEL_MAX) return `${label}x`;
+  return `${label.slice(0, LABEL_MAX - 1)}${label.endsWith('x') ? 'y' : 'x'}`;
 }
 const label = sentinelLabelOf(rehearsalLabel);
 const NAMES = {
@@ -40,8 +46,8 @@ const NAMES = {
 } as const;
 const ALL = Object.values(NAMES);
 const tmpRoot = process.env.REHEARSAL_TMPDIR;
-if (typeof tmpRoot !== 'string' || !path.isAbsolute(tmpRoot) || tmpRoot.length > TMPDIR_LIMIT) {
-  throw new Error(`REHEARSAL_TMPDIR: an absolute private directory, at most ${TMPDIR_LIMIT} characters`);
+if (typeof tmpRoot !== 'string' || !path.isAbsolute(tmpRoot) || tmpRoot.length > TMPDIR_MAX) {
+  throw new Error(`REHEARSAL_TMPDIR: an absolute private directory, at most ${TMPDIR_MAX} characters`);
 }
 
 async function psql(database: string, sql: string) {
@@ -84,8 +90,8 @@ async function runRehearsal(): Promise<{ code: number; output: string }> {
 describe('the rehearsal refuses an existing database name and leaves it alone', () => {
   it('the sentinel label differs from the rehearsal label, stays within the label limit and keeps its first characters', () => {
     expect(label).not.toBe(rehearsalLabel);
-    expect(label.length).toBeLessThanOrEqual(LABEL_LIMIT);
-    expect(label.startsWith(rehearsalLabel.slice(0, LABEL_LIMIT - 1))).toBe(true);
+    expect(label.length).toBeLessThanOrEqual(LABEL_MAX);
+    expect(label.startsWith(rehearsalLabel.slice(0, LABEL_MAX - 1))).toBe(true);
     expect(sentinelLabelOf('p7sevenfix2')).toBe('p7sevenfix2x');
     expect(sentinelLabelOf('p7sevenfix2edge1')).toBe('p7sevenfix2edgex');
     expect(sentinelLabelOf('p7sevenfix2edgex')).toBe('p7sevenfix2edgey');
@@ -101,5 +107,67 @@ describe('the rehearsal refuses an existing database name and leaves it alone', 
     expect(await exists(name), name).toBe(true);
     expect(await psql(name, 'select note from sentinel'), name).toBe("someone else's database");
     for (const other of ALL.filter((candidate) => candidate !== name)) expect(await exists(other), other).toBe(false);
+  });
+});
+
+/**
+ * One rehearsal file loaded in a child `vitest list`: only its module top level runs (the label and
+ * REHEARSAL_TMPDIR checks), no hook, so no database is touched and no directory is made.
+ */
+async function listFile(file: string, overrides: { label: string; tmpdir: string }): Promise<{ code: number; output: string }> {
+  const env: NodeJS.ProcessEnv = { ...process.env, REHEARSAL_DB_LABEL: overrides.label, REHEARSAL_DB_DATE: date, REHEARSAL_TMPDIR: overrides.tmpdir };
+  try {
+    const answer = await execFileAsync('npx', ['vitest', 'list', '-c', 'vitest.rehearsal.config.ts', file], { cwd: process.cwd(), env, encoding: 'utf8', timeout: 90_000 });
+    return { code: 0, output: `${answer.stdout}\n${answer.stderr}` };
+  } catch (error) {
+    const failure = error as { code?: number; stdout?: string; stderr?: string };
+    return { code: typeof failure.code === 'number' ? failure.code : -1, output: `${failure.stdout ?? ''}\n${failure.stderr ?? ''}` };
+  }
+}
+
+describe('the two rehearsal files share the checklist limits (fix3, p7-seven-accept3 L-3)', () => {
+  // Boundary values made from the rehearsal label; used only by `vitest list` (never a database name).
+  const labelAtMax = rehearsalLabel.padEnd(LABEL_MAX, 'l').slice(0, LABEL_MAX);
+  const labelAtMin = rehearsalLabel.slice(0, LABEL_MIN);
+  // Absolute paths that are never created (`vitest list` runs no hook).
+  const tmpAtMax = `/${'r'.repeat(TMPDIR_MAX - 1)}`;
+  const shortTmp = '/rh';
+
+  it('the checklist states the limits of tests/p7-rehearsal-limits.ts', async () => {
+    const checklist = await readFile(path.resolve('docs/operations/GO_LIVE_REHEARSAL_CHECKLIST.md'), 'utf8');
+    const labelRange = /英小文字と数字 (\d+)〜(\d+)/.exec(checklist);
+    const both = /名札 (\d+)〜(\d+) 字・`REHEARSAL_TMPDIR` (\d+) 字以内は、2 つの試験で同じ上限/.exec(checklist);
+    const command = /REHEARSAL_TMPDIR=<(\d+) 文字以内/.exec(checklist);
+    expect(labelRange?.slice(1).map(Number)).toEqual([LABEL_MIN, LABEL_MAX]);
+    expect(both?.slice(1).map(Number)).toEqual([LABEL_MIN, LABEL_MAX, TMPDIR_MAX]);
+    expect(command?.slice(1).map(Number)).toEqual([TMPDIR_MAX]);
+  });
+
+  it('the boundary values have the lengths they claim', () => {
+    expect(labelAtMax).toHaveLength(LABEL_MAX);
+    expect(labelAtMin).toHaveLength(LABEL_MIN);
+    expect(tmpAtMax).toHaveLength(TMPDIR_MAX);
+    expect(LABEL_PATTERN.test(labelAtMax) && LABEL_PATTERN.test(labelAtMin)).toBe(true);
+  });
+
+  const files = ['tests/p7-rehearsal.check.ts', 'tests/p7-rehearsal-guard.check.ts'] as const;
+
+  it.each(files)('%s loads with a label of the maximum and of the minimum length and a REHEARSAL_TMPDIR of the maximum length', async (file) => {
+    const atMax = await listFile(file, { label: labelAtMax, tmpdir: tmpAtMax });
+    expect(atMax.code, atMax.output.slice(-600)).toBe(0);
+    const atMin = await listFile(file, { label: labelAtMin, tmpdir: shortTmp });
+    expect(atMin.code, atMin.output.slice(-600)).toBe(0);
+  });
+
+  it.each(files)('%s refuses a label one character too long or too short, and a REHEARSAL_TMPDIR one character too long', async (file) => {
+    const labelOver = await listFile(file, { label: `${labelAtMax}l`, tmpdir: shortTmp });
+    expect(labelOver.code, labelOver.output.slice(-600)).not.toBe(0);
+    expect(labelOver.output).toContain(`REHEARSAL_DB_LABEL must be ${LABEL_MIN}–${LABEL_MAX} of [a-z0-9]`);
+    const labelUnder = await listFile(file, { label: labelAtMin.slice(0, LABEL_MIN - 1), tmpdir: shortTmp });
+    expect(labelUnder.code, labelUnder.output.slice(-600)).not.toBe(0);
+    expect(labelUnder.output).toContain(`REHEARSAL_DB_LABEL must be ${LABEL_MIN}–${LABEL_MAX} of [a-z0-9]`);
+    const tmpOver = await listFile(file, { label: rehearsalLabel, tmpdir: `${tmpAtMax}r` });
+    expect(tmpOver.code, tmpOver.output.slice(-600)).not.toBe(0);
+    expect(tmpOver.output).toContain(`at most ${TMPDIR_MAX} characters`);
   });
 });
