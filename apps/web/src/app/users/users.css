@@ -132,6 +132,10 @@
    dragging the representative-only directory past its card edge. */
 .p7-users-table tbody th[scope="row"] {
   max-width: 21rem;
+  /* p7/polish D21: room for an ordinary login name (admin_composite, 15–17
+     characters) on one line at 1024px and 768px; a longer one still breaks
+     anywhere (overflow-wrap above), so the list does not overflow. */
+  min-width: 18ch;
 }
 
 .p7-users-table tbody td[data-label="表示名"] {
@@ -163,6 +167,7 @@
   .p7-users-table th::before,
   .p7-users-table td::before { content: attr(data-label); color: var(--ink-sub); font-weight: 500; padding-right: 0.4em; }
   .p7-users-table tbody th { grid-template-columns: 1fr; }
+  .p7-users-table tbody th[scope="row"] { min-width: 0; }
   .p7-users-table tbody th::before { content: none; }
   .p7-users-actions { grid-template-columns: 1fr; }
 }

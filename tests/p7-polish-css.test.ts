@@ -52,3 +52,17 @@ describe('D22: the Korean line inside a filled button keeps the button text colo
     }
   });
 });
+
+describe('D21: an ordinary login name is not broken in the middle at 1024px / 768px', () => {
+  it('the login-name cell keeps room for an ordinary name (18ch) and still breaks a long one anywhere', () => {
+    const cell = declarations('users/users.css', '.p7-users-table tbody th[scope="row"]');
+    expect(cell).toMatch(/min-width:\s*18ch/);
+    const shared = declarations('users/users.css', '.p7-users-table tbody th');
+    expect(shared).toMatch(/overflow-wrap:\s*anywhere/);
+  });
+
+  it('the phone layout (390px) lets the cell shrink again', () => {
+    const phone = /@media \(max-width: 390px\) \{([\s\S]*)\}\s*$/.exec(css('users/users.css'))?.[1] ?? '';
+    expect(phone).toMatch(/\.p7-users-table tbody th\[scope="row"\]\s*\{[^}]*min-width:\s*0/);
+  });
+});
