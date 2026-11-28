@@ -1,9 +1,10 @@
 'use client';
 
-import { useActionState, useEffect, useState } from 'react';
+import { startTransition, useActionState, useEffect, useState } from 'react';
 import type { ChangeEvent, KeyboardEvent, PointerEvent } from 'react';
 import type { FormAction } from './ActionForm';
 import { createProjectPickerIntent, MAIN_REGION_ID } from '../lib/project-picker-intent';
+import { createSubmitInFlight } from '../lib/saved-record';
 import type { Choice } from '../lib/types';
 
 /**
@@ -28,6 +29,8 @@ export function ProjectPicker({
 }) {
   const [state, formAction, pending] = useActionState(action, null);
   const [intent] = useState(createProjectPickerIntent);
+  const [inFlight] = useState(createSubmitInFlight);
+  inFlight.observe(state, pending === true);
   // UI batch E (F-12): a remembered project the list does not offer (deleted or
   // unassigned) would show as （選択なし） with no reason — say so.
   const listChoices = Array.isArray(choices) ? choices : [];
@@ -63,13 +66,19 @@ export function ProjectPicker({
       action={formAction}
       className="project-picker"
       onSubmit={(event) => {
+        // p7/polish fix 3 (review Low-5): never React's form-action path, which resets
+        // the form after every result — a refused switch emptied the pasted 案件ID.
+        // The picker dispatches the action itself (before hydration the browser still
+        // posts to the server action). A switch that goes through redirects; the layout
+        // then draws the new project and the keyed fields below start again.
+        event.preventDefault();
         // UI batch C (review M3): the button is aria-disabled, not disabled, while
-        // a switch runs, so it keeps focus; a second submit is dropped here.
-        if (pending) {
-          event.preventDefault();
-          return;
-        }
+        // a switch runs, so it keeps focus; a second submit is dropped here, and the
+        // ref-held lock drops one in the same tick (React's pending comes a render later).
+        if (pending || !inFlight.acquire(state)) return;
         intent.submitted();
+        const formData = new FormData(event.currentTarget);
+        startTransition(() => formAction(formData));
       }}
     >
       <div className="project-picker-row">
@@ -110,7 +119,9 @@ export function ProjectPicker({
         <div className="tech-details-body">
           <label className="project-picker-field">
             <span>案件ID</span>
-            <input name="directProjectId" placeholder="UUIDを貼り付け…" autoComplete="off" spellCheck={false} />
+            {/* p7/polish fix 3 (Low-5): kept after a refusal; keyed by the project like the select (B1),
+                so a switch that went through starts it empty. */}
+            <input key={currentProjectId ?? ''} name="directProjectId" placeholder="UUIDを貼り付け…" autoComplete="off" spellCheck={false} />
           </label>
           <p>一覧にない案件は、「案件」を（選択なし）にしてから案件IDを入力し、「切り替え」を押します。</p>
           {currentProjectId ? <p>現在の案件ID: {currentProjectId}</p> : null}
