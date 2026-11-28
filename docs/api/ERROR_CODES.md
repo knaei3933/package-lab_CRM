@@ -10,7 +10,7 @@ Web はこの `code` で辞書を引いてください。表にないコード�
 - HTTP 列は API ソースで見つかった応答ステータス（複数あり得る）。
 - 拒否以外: 遷移応答 `warnings[]`、一覧 `attention[]` にも同じ形式の `{ code, message }` が入ります。
 - 新しい要求ヘッダー: `Idempotency-Key`（8〜128 文字 `[A-Za-z0-9_.:-]`、ログイン中の書き込みだけ有効、**ユーザーと役割ごと 24 時間・データベース保存**（P4 N8: 役割が変わった後の同じキーは再生せず新しい実行になる）（P2: API の再起動・別プロセス・再ログイン後も同じ応答を再生）。再生応答にはヘッダー `Idempotent-Replayed: true`。同じキーの最初の送信がまだ処理中なら待ち、待っても終わらないときは 409 `IDEMPOTENCY_IN_PROGRESS`（同じキーで後で再送）、最初の送信の結果が分からないときは 409 `IDEMPOTENCY_OUTCOME_UNKNOWN`（再読み込みして確認）。どちらも書き込みはしない。
-- Web 側だけで作るコード（API は返さない）: `API_UNREACHABLE`（Web→API 接続不可）, `SESSION_EXPIRED`（Web の表示用。API は `AUTH_REQUIRED`）。`PROJECT_CONTEXT_MISMATCH` は Web の R03 に加えて P1 から API も返す（`expectedProjectId` 不一致）。
+- Web 側だけで作るコード（API は返さない）: `API_UNREACHABLE`（Web→API 接続不可）, `SESSION_EXPIRED`（Web の表示用。API は `AUTH_REQUIRED`）, `OWN_PASSWORD_CONFIRM_UNANSWERED`（p7/seven: `/settings/password` の 2 段めの答えが届かない。切りかわったかは新しいパスワードでログインして確かめる）。`PROJECT_CONTEXT_MISMATCH` は Web の R03 に加えて P1 から API も返す（`expectedProjectId` 不一致）。
 
 ## authentication / authorization / generic
 
