@@ -174,6 +174,13 @@ describe('backup lock files', () => {
     });
   }
 
+  // fix3 M-1: a gpg without --homedir uses the runner's ~/.gnupg (fails under ProtectHome=true; its gpg.conf changes the output).
+  it('names --homedir "$BACKUP_GPG_HOMEDIR" on every gpg call of the backup script (dump, documents, manifest, keyring checks)', () => {
+    const calls = readFileSync(script, 'utf8').split('\n').filter(line => /(^|[\s|(])gpg\s/.test(line) && !/^\s*#/.test(line));
+    expect(calls.length).toBeGreaterThanOrEqual(6);
+    expect(calls.filter(line => !line.includes('gpg --homedir "$BACKUP_GPG_HOMEDIR" '))).toEqual([]);
+  });
+
   it('creates a missing lock file as an empty regular file and passes it', async () => {
     const c = await makeCase();
     const result = await runScript(c);

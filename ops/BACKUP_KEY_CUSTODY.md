@@ -43,5 +43,5 @@
 ## 後片づけ
 
 - 試験用鍵は一時 directory で作り、試験終了後に directory ごと消す。
-- `gpg --homedir` を使うため、operator の既定 `~/.gnupg` を backup 用に汚さない。
+- `scripts/backup-kanei.sh` の gpg は、ダンプ・文書・マニフェストの暗号化、鍵 ring の確かめと往復、復元の確かめのどれも `gpg --homedir "$BACKUP_GPG_HOMEDIR"` を使う。operator の既定 `~/.gnupg`・`GNUPGHOME` とその `gpg.conf`（`encrypt-to` など）は読まず、backup 用に汚さない（service の `ProtectHome=true` で HOME が書けなくても動く）。gpg はこの keyring の中に書くことがある（gpg-agent のソケット・ロックのファイルなど）ので、`BACKUP_GPG_HOMEDIR` は service user が書ける場所（`ReadWritePaths` の中）に置く。
 - 鍵指紋・鍵管理者名・本番保管場所そのものをこのリポジトリに書かない。実保管記録は承認された秘密管理台帳で持つ。

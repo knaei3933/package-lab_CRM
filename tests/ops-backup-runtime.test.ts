@@ -1567,3 +1567,69 @@ describe('backup and restore runtime operations', () => {
     }, BACKUP_TEST_CEILING_MS);
   });
 });
+
+/**
+ * fix3 M-1: the dump and the document archive were encrypted by a gpg with no --homedir, so they used the runner's default home
+ * (~/.gnupg or GNUPGHOME). Under the service (ProtectHome=true) that home cannot be created and every run failed there; and a
+ * gpg.conf in it (encrypt-to, ...) changed what the backup is encrypted to. Every gpg of the script must use BACKUP_GPG_HOMEDIR.
+ */
+describe('backup encryption uses only BACKUP_GPG_HOMEDIR, never the default gpg home (M-1)', () => {
+  afterEach(async () => { await reapOwnProcesses(); });
+
+  /** The recipients (public-key encrypted session key packets) of an encrypted file, read with an empty keyring (no decryption). */
+  async function recipientsOf(file: string, emptyHome: string) {
+    const listing = await execFileAsync('gpg', ['--homedir', emptyHome, '--batch', '--list-only', '--list-packets', file], { timeout: 30_000 })
+      .then(value => value.stdout, (error: { stdout?: string }) => error.stdout ?? '');
+    return listing.split('\n').filter(line => line.startsWith(':pubkey enc packet:')).map(line => line.replace(/.*keyid /, '').trim());
+  }
+
+  function recordPublished(success: { timestamp: string; primary: { database: string; documents: string; manifest: string } }) {
+    successTimestamp = success.timestamp;
+    successArtifacts = { database: success.primary.database, documents: success.primary.documents, manifest: success.primary.manifest };
+  }
+
+  it('succeeds when HOME cannot be written and has no .gnupg (the service form: ProtectHome=true)', async () => {
+    const lockedHome = path.join(root, 'unwritable-home');
+    await mkdir(lockedHome, { mode: 0o500 });
+    expect(process.env.GNUPGHOME, 'the default gpg home is HOME/.gnupg here').toBeUndefined();
+    expect(existsSync(path.join(lockedHome, '.gnupg'))).toBe(false);
+    const { stdout } = await runBackup({ HOME: lockedHome });
+    expect(stdout).toContain('backup complete and restore-verified');
+    const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
+    expect(success.status).toBe('success');
+    recordPublished(success);
+    expect(existsSync(path.join(lockedHome, '.gnupg'))).toBe(false);
+    expect(await readdir(lockedHome)).toEqual([]);
+  }, BACKUP_TEST_CEILING_MS);
+
+  it('encrypts every artifact to BACKUP_GPG_PUBLIC_KEY only, even with an encrypt-to gpg.conf in the default home', async () => {
+    // key B lives only in the default home, which also says "encrypt-to B" in its gpg.conf
+    const maker = await makeGpgHome('kb-');
+    await execFileAsync('gpg', ['--batch', '--homedir', maker, '--passphrase', '', '--quick-generate-key', 'Other <other@test.invalid>', 'rsa3072', 'sign,cert,encr', '0'], { timeout: 30_000 });
+    const otherPublic = (await execFileAsync('gpg', ['--batch', '--homedir', maker, '--armor', '--export', 'other@test.invalid'])).stdout;
+    const otherFingerprint = (await execFileAsync('gpg', ['--batch', '--homedir', maker, '--with-colons', '--list-keys', 'other@test.invalid'])).stdout
+      .split('\n').find(line => line.startsWith('fpr:'))!.split(':')[9]!;
+    const defaultHome = path.join(root, 'operator-home');
+    const defaultGnupg = path.join(defaultHome, '.gnupg');
+    await mkdir(defaultGnupg, { recursive: true, mode: 0o700 });
+    gpgHomes.push(defaultGnupg);
+    const importer = execFile('gpg', ['--batch', '--homedir', defaultGnupg, '--import'], { timeout: 30_000 });
+    importer.stdin?.end(otherPublic);
+    await new Promise(resolve => importer.once('exit', resolve));
+    await writeFile(path.join(defaultGnupg, 'gpg.conf'), `encrypt-to ${otherFingerprint}\ntrust-model always\n`, { mode: 0o600 });
+    const emptyHome = await makeGpgHome('ke-');
+    const ownKeyIds = (await execFileAsync('gpg', ['--batch', '--homedir', gpgHome, '--with-colons', '--list-keys', 'backup@test.invalid'])).stdout
+      .split('\n').filter(line => /^(pub|sub):/.test(line)).map(line => line.split(':')[4]!);
+
+    await runBackup({ HOME: defaultHome });
+    const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
+    recordPublished(success);
+    for (const kind of ['database', 'documents', 'manifest'] as const) {
+      for (const file of [success.primary[kind], success.secondary[kind]]) {
+        const recipients = await recipientsOf(file, emptyHome);
+        expect(recipients, `${kind} ${file}`).toHaveLength(1);
+        expect(ownKeyIds, `${kind} is encrypted to BACKUP_GPG_PUBLIC_KEY`).toContain(recipients[0]);
+      }
+    }
+  }, BACKUP_TEST_CEILING_MS);
+});

@@ -408,8 +408,10 @@ unset secret_key_listing
 # A secret key alone does not prove this keyring can restore what this run will write (L-E): the encryption subkey's secret may be
 # missing (ssb#), the secret may belong to another key, or BACKUP_GPG_PUBLIC_KEY may have no usable encryption key (sign-only,
 # expired, revoked). So, before the verification database is touched, one short text is encrypted to BACKUP_GPG_PUBLIC_KEY the way
-# the backup is, and decrypted with this keyring the way the restore proof does. Ciphertext and text stay in pipes and variables:
-# nothing of the round trip is written to a file.
+# the backup is (dump, documents and manifest: the same --homedir, --trust-model and --recipient-file), and decrypted with this
+# keyring the way the restore proof does. Ciphertext and text stay in pipes and variables: nothing of the round trip is written to a
+# file. Every gpg of this script names --homedir "$BACKUP_GPG_HOMEDIR": the runner's ~/.gnupg / GNUPGHOME and their gpg.conf are
+# never used (under ProtectHome=true that home cannot even be created; an encrypt-to there would add a recipient).
 keyring_probe="kanei backup keyring probe ${timestamp} $$"
 if ! keyring_probe_cipher=$(printf '%s\n' "$keyring_probe" | gpg --homedir "$BACKUP_GPG_HOMEDIR" --batch --quiet --yes \
     --trust-model always --armor --recipient-file "$BACKUP_GPG_PUBLIC_KEY" --encrypt 2>/dev/null 9>&- 8>&-) \
@@ -606,7 +608,7 @@ env PGHOST="$connection_host" PGPORT="$connection_port" \
   PGUSER="$connection_user" PGPASSWORD="$connection_password" \
   PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
   "$pg_dump_cmd" -w --format=custom --snapshot="$snapshot_id" "$connection_database" 9>&- 8>&- \
-  | gpg --batch --yes --trust-model always --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
+  | gpg --homedir "$BACKUP_GPG_HOMEDIR" --batch --yes --trust-model always --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
     --output "$db_gpg" --encrypt 9>&- 8>&- &
 dump_pipeline_pid=$!
 set +m
@@ -621,7 +623,7 @@ close_snapshot
 echo 'backup stage: document archive and encryption'
 set -m
 tar --create --directory="$DOCUMENT_STORAGE_DIR" --numeric-owner . 9>&- 8>&- \
-  | gpg --batch --yes --trust-model always --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
+  | gpg --homedir "$BACKUP_GPG_HOMEDIR" --batch --yes --trust-model always --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
     --output "$docs_gpg" --encrypt 9>&- 8>&- &
 docs_pipeline_pid=$!
 set +m
