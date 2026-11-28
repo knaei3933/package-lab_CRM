@@ -453,9 +453,53 @@ describe('restore-verification early TMPDIR length check (D4)', () => {
 /**
  * D5 / M-3 (i)(ii): "the password is never written to a file" was checked only by scanning the run folder every 25 ms, which cannot
  * see a file written outside that folder, or one written and removed between two scans. Here the scripts run under strace and every
- * write(2)-family call to a path (not a pipe, socket or /dev/*) is checked for a marker password, wherever the file is and however
- * briefly it exists. strace -y prints the path behind each descriptor. The URLs name port 1; psql/gpg/... are stand-ins.
+ * write(2)-family call to a path (not a pipe, socket or /dev/* other than /dev/shm and /dev/mqueue) is checked for a marker password,
+ * wherever the file is and however briefly it exists; the bytes written to each file are joined first, so a password written in
+ * pieces is found too, and any sendfile/splice/copy_file_range into a file fails the test (L-D). strace -y prints the path behind
+ * each descriptor. The URLs name port 1; psql/gpg/... are stand-ins.
  */
+
+/** write(2)-family calls whose bytes are printed, plus the calls that move bytes between descriptors without a user buffer. */
+const TRACED_CALLS = 'write,writev,pwrite64,pwritev,pwritev2,sendfile,splice,copy_file_range';
+/**
+ * A path behind a descriptor (strace -y) that counts as a file: any absolute path but /dev/*, except /dev/shm and /dev/mqueue, which
+ * are real (tmpfs) files (L-D). Pipes and sockets print as `pipe:[n]` / `socket:[n]` and never match.
+ */
+const WATCHED_PATH = /^\/(?!dev\/(?!shm\/|mqueue\/))/;
+const WRITE_CALL = /^(?:\[pid\s+)?\d*\]?\s*(write|writev|pwrite64|pwritev2?)\((\d+)<([^>]*)>, (.*)$/;
+const COPY_CALL = /^(?:\[pid\s+)?\d*\]?\s*(sendfile|splice|copy_file_range)\((.*)$/;
+/** Descriptor -> path notes in argument order, e.g. `5</home/x/out>` -> '/home/x/out'. */
+const descriptorPaths = (args: string) => [...args.matchAll(/\b\d+<([^>]*)>/g)].map(match => match[1]);
+/** Every quoted (C-escaped) string of the call, joined: a write's buffer, or a writev's iov_base pieces in order. */
+const quotedBytes = (args: string) => [...args.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map(match => match[1]).join('');
+
+/**
+ * Reads an strace log: the watched file writes, the bytes written to each file joined in call order (a marker written in two or
+ * more calls to one file is still found), the files whose joined bytes hold the marker, and every sendfile/splice/copy_file_range
+ * whose DESTINATION is a watched file (their bytes are not printed, so any such copy is listed and the tests refuse it).
+ */
+function readTrace(lines: string[], marker: string) {
+  const fileWrites: string[] = [];
+  const bytesByFile = new Map<string, string>();
+  const copies: { call: string; destination: string; line: string }[] = [];
+  for (const line of lines) {
+    const write = WRITE_CALL.exec(line);
+    if (write && WATCHED_PATH.test(write[3])) {
+      fileWrites.push(line);
+      bytesByFile.set(write[3], (bytesByFile.get(write[3]) ?? '') + quotedBytes(write[4]));
+      continue;
+    }
+    const copy = COPY_CALL.exec(line);
+    if (copy) {
+      // sendfile(out, in, ...) names the destination first; splice(in, off, out, ...) and copy_file_range(in, off, out, ...) third
+      const destination = descriptorPaths(copy[2])[copy[1] === 'sendfile' ? 0 : 1];
+      if (destination !== undefined && WATCHED_PATH.test(destination)) copies.push({ call: copy[1], destination, line });
+    }
+  }
+  const marked = [...bytesByFile].filter(([, bytes]) => bytes.includes(marker)).map(([file]) => file);
+  return { fileWrites, marked, copies };
+}
+
 describe('no write of the password to any file, seen by the kernel (strace)', () => {
   const MARKER = 'guardmarker7f3a9c';
   /** A port-1 URL for `database` whose password is the marker (set through URL, so no credential URL is written out here). */
@@ -465,22 +509,59 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
     return url.toString();
   };
   const restoreScript = process.env.RESTORE_SCRIPT ?? path.join(process.cwd(), 'scripts/restore-verification.sh');
+
   function traced(c: Case, target: string, env: Record<string, string>) {
     const log = path.join(c.root, 'strace.log');
-    return new Promise<{ code: number; stderr: string; fileWrites: string[]; marked: string[] }>((resolve, reject) => {
-      execFile('strace', ['-f', '-qq', '-y', '-s', '65536', '-e', 'trace=write,writev,pwrite64,pwritev,pwritev2', '-o', log, 'bash', target],
+    return new Promise<{ code: number; stderr: string } & ReturnType<typeof readTrace>>((resolve, reject) => {
+      execFile('strace', ['-f', '-qq', '-y', '-s', '65536', '-e', `trace=${TRACED_CALLS}`, '-o', log, 'bash', target],
         { cwd: process.cwd(), env: childEnv(env), timeout: 120_000 }, (error, _stdout, stderr) => {
           if (error && /ENOENT|not found/.test(String((error as { message?: string }).message)) && !existsSync(log)) {
             reject(new Error('strace is required for this test (install it, e.g. apt-get install strace)'));
             return;
           }
           const code = error ? (typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : -1) : 0;
-          const lines = readFileSync(log, 'utf8').split('\n');
-          const fileWrites = lines.filter(line => /\bp?writev?\d*\(\d+<\/(?!dev\/)[^>]*>/.test(line));
-          resolve({ code, stderr: String(stderr), fileWrites, marked: fileWrites.filter(line => line.includes(MARKER)) });
+          resolve({ code, stderr: String(stderr), ...readTrace(readFileSync(log, 'utf8').split('\n'), MARKER) });
         });
     });
   }
+
+  // L-D: the reader is checked on synthetic strace lines (no file is written under /dev/shm or anywhere else for this).
+  describe('strace log reader (L-D)', () => {
+    const line = (pid: number, call: string) => `${pid} ${call}`;
+    it('counts writes to /dev/shm and /dev/mqueue as file writes, and still leaves other /dev/* out', () => {
+      const trace = readTrace([
+        line(10, `write(3</dev/shm/kanei-x>, "${MARKER}", 17) = 17`),
+        line(10, `write(4</dev/mqueue/q>, "${MARKER}", 17) = 17`),
+        line(10, `write(5</dev/null>, "${MARKER}", 17) = 17`),
+        line(10, `write(2</dev/pts/0>, "${MARKER}", 17) = 17`),
+        line(10, `write(6<pipe:[123]>, "${MARKER}", 17) = 17`)
+      ], MARKER);
+      expect(trace.marked).toEqual(['/dev/shm/kanei-x', '/dev/mqueue/q']);
+    });
+    it('finds the marker written to one file in pieces (write, then pwrite64/writev), but not pieces spread over two files', () => {
+      const trace = readTrace([
+        line(10, 'write(3</home/x/split>, "guardm", 6) = 6'),
+        line(11, 'writev(3</home/x/split>, [{iov_base="ark", iov_len=3}, {iov_base="er7f3a9c", iov_len=8}], 2) = 11'),
+        line(10, 'write(4</home/x/a>, "guardmar", 8) = 8'),
+        line(10, 'pwrite64(5</home/x/b>, "ker7f3a9c", 9, 0) = 9')
+      ], MARKER);
+      expect(trace.marked).toEqual(['/home/x/split']);
+    });
+    it('reads the arguments of an interrupted call from its "<unfinished ...>" line', () => {
+      const trace = readTrace([line(12, `write(7</home/x/u>, "${MARKER}", 17 <unfinished ...>`), line(12, '<... write resumed>) = 17')], MARKER);
+      expect(trace.marked).toEqual(['/home/x/u']);
+    });
+    it('lists sendfile, splice and copy_file_range calls whose destination is a file, and not those into a pipe or socket', () => {
+      const trace = readTrace([
+        line(10, 'sendfile(5</home/x/out>, 3</home/x/in>, NULL, 4096) = 10'),
+        line(10, 'sendfile(6<socket:[9]>, 3</home/x/in>, NULL, 4096) = 10'),
+        line(10, 'splice(3<pipe:[1]>, NULL, 5</dev/shm/s>, NULL, 4096, 0) = 10'),
+        line(10, 'splice(3</home/x/in>, NULL, 4<pipe:[2]>, NULL, 4096, 0) = 10'),
+        line(10, 'copy_file_range(3</home/x/in>, NULL, 4</home/x/copy>, NULL, 4096, 0) = 10')
+      ], MARKER);
+      expect(trace.copies.map(copy => copy.destination)).toEqual(['/home/x/out', '/dev/shm/s', '/home/x/copy']);
+    });
+  });
 
   async function restoreEnv(c: Case, form: 'PGPASSWORD' | 'URL') {
     const fakeBin = path.join(c.root, 'trace-bin');
@@ -519,6 +600,7 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
       // it got as far as the database stage: it wrote its own connection file, so file writes are seen at all
       expect(result.fileWrites.some(line => line.includes('/connection.tsv>'))).toBe(true);
       expect(result.marked).toEqual([]);
+      expect(result.copies).toEqual([]);
     });
   }
 
@@ -541,5 +623,6 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
     expect(result.stderr).toContain('could not create isolated restore verification database');
     expect(result.fileWrites.some(line => line.includes('/last-attempt.json>') || line.includes('.last-attempt.'))).toBe(true);
     expect(result.marked).toEqual([]);
+    expect(result.copies).toEqual([]);
   });
 });
