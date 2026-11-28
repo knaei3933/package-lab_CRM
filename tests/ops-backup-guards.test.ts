@@ -712,18 +712,30 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
   };
   const restoreScript = process.env.RESTORE_SCRIPT ?? path.join(process.cwd(), 'scripts/restore-verification.sh');
 
+  /**
+   * L-3: the strace log is never a file. strace pipes it to `cat >&3` (its -o '|command' form, an untraced child of strace), and fd 3
+   * is a socket this process reads; the log holds the marker (pipe writes) and the keyring round-trip text, so a log file would be left
+   * behind by a SIGKILLed vitest. The traced bash first closes its own copy of fd 3, so only strace's cat holds it, and it ends when
+   * strace does. The run is SIGKILLed after 120 s.
+   */
   function traced(c: Case, target: string, env: Record<string, string>) {
-    const log = path.join(c.root, 'strace.log');
-    return new Promise<{ code: number; stderr: string } & ReturnType<typeof readTrace>>((resolve, reject) => {
-      execFile('strace', ['-f', '-qq', '-y', '-s', '65536', '-e', `trace=${TRACED_CALLS}`, '-o', log, 'bash', target],
-        { cwd: process.cwd(), env: childEnv(env), timeout: 120_000 }, (error, _stdout, stderr) => {
-          if (error && /ENOENT|not found/.test(String((error as { message?: string }).message)) && !existsSync(log)) {
-            reject(new Error('strace is required for this test (install it, e.g. apt-get install strace)'));
-            return;
-          }
-          const code = error ? (typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : -1) : 0;
-          resolve({ code, stderr: String(stderr), ...readTrace(readFileSync(log, 'utf8').split('\n'), MARKER) });
-        });
+    return new Promise<{ code: number; stderr: string; traceText: string } & ReturnType<typeof readTrace>>((resolve, reject) => {
+      const child = spawn('strace', ['-f', '-qq', '-y', '-s', '65536', '-e', `trace=${TRACED_CALLS}`, '-o', '|cat >&3',
+        'bash', '-c', 'exec 3>&-; exec bash "$0"', target], { cwd: process.cwd(), env: childEnv(env), stdio: ['ignore', 'ignore', 'pipe', 'pipe'] });
+      const stderr: Buffer[] = [];
+      const trace: Buffer[] = [];
+      child.stdio[2]?.on('data', (chunk: Buffer) => stderr.push(chunk));
+      child.stdio[3]?.on('data', (chunk: Buffer) => trace.push(chunk));
+      const timer = setTimeout(() => child.kill('SIGKILL'), 120_000);
+      child.once('error', error => {
+        clearTimeout(timer);
+        reject(/ENOENT/.test(String(error.message)) ? new Error('strace is required for this test (install it, e.g. apt-get install strace)') : error);
+      });
+      child.once('close', (exitCode, signal) => {
+        clearTimeout(timer);
+        const traceText = Buffer.concat(trace).toString('utf8');
+        resolve({ code: signal ? -1 : exitCode ?? -1, stderr: Buffer.concat(stderr).toString('utf8'), traceText, ...readTrace(traceText.split('\n'), MARKER) });
+      });
     });
   }
 
@@ -794,6 +806,23 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
     };
   }
 
+  /**
+   * fix3 L-3: the strace log itself held the marker (the pipe writes) and the keyring round-trip text, in a file in the case folder,
+   * which a SIGKILLed vitest left behind. No file under the case folder may hold either after a traced run.
+   */
+  const ROUND_TRIP_TEXT = 'kanei backup keyring probe';
+  async function filesHolding(folder: string, needles: string[]) {
+    const hits: string[] = [];
+    for (const entry of await readdir(folder, { withFileTypes: true, recursive: true })) {
+      if (!entry.isFile()) continue;
+      const file = path.join(entry.parentPath, entry.name);
+      let bytes: Buffer;
+      try { bytes = readFileSync(file); } catch { continue; }
+      if (needles.some(needle => bytes.includes(needle))) hits.push(path.relative(folder, file));
+    }
+    return hits;
+  }
+
   for (const form of ['PGPASSWORD', 'URL'] as const) {
     it(`restore-verification.sh writes the password (given by ${form}) to no file`, async () => {
       const c = await makeCase({ documents: true });
@@ -803,6 +832,7 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
       expect(result.fileWrites.some(line => line.includes('/connection.tsv>'))).toBe(true);
       expect(result.marked).toEqual([]);
       expect(result.copies).toEqual([]);
+      expect(await filesHolding(c.root, [MARKER]), 'no file (the strace log neither) holds the marker (L-3)').toEqual([]);
     });
   }
 
@@ -826,5 +856,9 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
     expect(result.fileWrites.some(line => line.includes('/last-attempt.json>') || line.includes('.last-attempt.'))).toBe(true);
     expect(result.marked).toEqual([]);
     expect(result.copies).toEqual([]);
+    // the trace did see the round trip (it is in the pipe writes), and no file of the case folder holds it or the marker (L-3)
+    expect(result.traceText).toContain(ROUND_TRIP_TEXT);
+    expect(result.traceText).toContain(MARKER);
+    expect(await filesHolding(c.root, [MARKER, ROUND_TRIP_TEXT])).toEqual([]);
   });
 });
