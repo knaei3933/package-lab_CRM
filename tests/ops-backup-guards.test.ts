@@ -15,6 +15,8 @@ const FAKE_URL = 'postgresql://kanei_guard@127.0.0.1:1/kanei_backup_guard_source
 const FAKE_VERIFY_URL = 'postgresql://kanei_guard@127.0.0.1:1/kanei_backup_verify_guard';
 let dir = '';
 let bin = '';
+/** A child environment that holds only what is listed (nothing of this process leaks in), typed for execFile. */
+const childEnv = (values: Record<string, string>): NodeJS.ProcessEnv => ({ NODE_ENV: 'test', ...values });
 
 beforeAll(async () => {
   dir = await mkdtemp(path.join(tmpdir(), 'kbg-'));
@@ -65,7 +67,7 @@ function runScript(c: Case, extra: Record<string, string> = {}) {
     execFile('bash', [script], {
       cwd: process.cwd(),
       timeout: 60_000,
-      env: {
+      env: childEnv({
         PATH: `${bin}:${process.env.PATH ?? ''}`,
         HOME: c.root,
         GUARD_CALLS: c.calls,
@@ -81,7 +83,7 @@ function runScript(c: Case, extra: Record<string, string> = {}) {
         TMPDIR: c.tmp,
         KANEI_PREFLIGHT_TMPDIR: c.tmp,
         ...extra
-      }
+      })
     }, (error, stdout, stderr) => {
       const code = error ? (typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : -1) : 0;
       resolve({ code, stdout: String(stdout), stderr: String(stderr) });
@@ -290,7 +292,7 @@ describe('restore-verification early TMPDIR length check (D4)', () => {
       ...(which === 'KANEI_PREFLIGHT_TMPDIR' ? { KANEI_PREFLIGHT_TMPDIR: sized } : {})
     };
     const result = await new Promise<{ code: number; stdout: string; stderr: string }>(resolve => {
-      execFile('bash', [restoreScript], { cwd: process.cwd(), env, timeout: 60_000 }, (error, stdout, stderr) => {
+      execFile('bash', [restoreScript], { cwd: process.cwd(), env: childEnv(env), timeout: 60_000 }, (error, stdout, stderr) => {
         const code = error ? (typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : -1) : 0;
         resolve({ code, stdout: String(stdout), stderr: String(stderr) });
       });
@@ -333,7 +335,7 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
     const log = path.join(c.root, 'strace.log');
     return new Promise<{ code: number; stderr: string; fileWrites: string[]; marked: string[] }>((resolve, reject) => {
       execFile('strace', ['-f', '-qq', '-y', '-s', '65536', '-e', 'trace=write,writev,pwrite64,pwritev,pwritev2', '-o', log, 'bash', target],
-        { cwd: process.cwd(), env, timeout: 120_000 }, (error, _stdout, stderr) => {
+        { cwd: process.cwd(), env: childEnv(env), timeout: 120_000 }, (error, _stdout, stderr) => {
           if (error && /ENOENT|not found/.test(String((error as { message?: string }).message)) && !existsSync(log)) {
             reject(new Error('strace is required for this test (install it, e.g. apt-get install strace)'));
             return;
