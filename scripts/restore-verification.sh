@@ -109,14 +109,14 @@ echo 'restore stage: empty target confirmed'
 # pg_restore accepts a custom-format stream on stdin; tar consumes the other
 # decrypted stream. No plaintext dump or document tar is written.
 echo 'restore stage: database'
-gpg --homedir "$RESTORE_GPG_HOMEDIR" --batch --quiet --decrypt "$BACKUP_DATABASE_GPG" \
+gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --batch --quiet --decrypt "$BACKUP_DATABASE_GPG" \
   | "${PG_RESTORE_CMD:-pg_restore}" -w --dbname="$PGDATABASE" --no-owner --exit-on-error
 echo 'restore stage: documents'
-gpg --homedir "$RESTORE_GPG_HOMEDIR" --batch --quiet --decrypt "$BACKUP_DOCUMENTS_GPG" \
+gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --batch --quiet --decrypt "$BACKUP_DOCUMENTS_GPG" \
   | tar --extract --directory="$RESTORED_STORAGE_DIR"
 echo 'restore stage: schema preflight'
 expected_manifest="$work/expected-manifest.json"
-gpg --homedir "$RESTORE_GPG_HOMEDIR" --batch --quiet --output "$expected_manifest" \
+gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --batch --quiet --output "$expected_manifest" \
   --decrypt "$BACKUP_MANIFEST_GPG"
 
 report=${RESTORE_REPORT:-restore-verification-$(date -u +%Y%m%dT%H%M%SZ).json}

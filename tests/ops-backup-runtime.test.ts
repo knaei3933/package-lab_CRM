@@ -1690,6 +1690,95 @@ describe('backup encryption uses only BACKUP_GPG_HOMEDIR, never the default gpg 
     expect(success.status).toBe('success');
     recordPublished(success);
   }, BACKUP_TEST_CEILING_MS);
+
+  /**
+   * fix5 Low-A: --no-encrypt-to only stops encrypt-to / hidden-encrypt-to. The keyring's own gpg.conf could still add a recipient
+   * (recipient, hidden-recipient, recipient-file, hidden-recipient-file) or a password (symmetric + passphrase). Every gpg of the
+   * backup and of the restore proof now names --no-options, so that gpg.conf is not read at all.
+   */
+  async function packetsOf(file: string, emptyHome: string) {
+    const listing = await execFileAsync('gpg', ['--homedir', emptyHome, '--batch', '--list-only', '--list-packets', file], { timeout: 30_000 })
+      .then(value => value.stdout, (error: { stdout?: string }) => error.stdout ?? '');
+    const lines = listing.split('\n');
+    return {
+      recipients: lines.filter(line => line.startsWith(':pubkey enc packet:')).map(line => line.replace(/.*keyid /, '').trim()),
+      passwordWraps: lines.filter(line => line.startsWith(':symkey enc packet:')).length
+    };
+  }
+
+  const LOW_A_SHAPES: Array<{ name: string; conf: (other: { fingerprint: string; publicFile: string }) => string }> = [
+    { name: '(i) recipient <other key>', conf: other => `recipient ${other.fingerprint}\n` },
+    { name: '(ii) hidden-recipient <other key>', conf: other => `hidden-recipient ${other.fingerprint}\n` },
+    { name: '(iii) recipient-file <other key file>', conf: other => `recipient-file ${other.publicFile}\n` },
+    { name: '(iv) hidden-recipient-file <other key file>', conf: other => `hidden-recipient-file ${other.publicFile}\n` },
+    { name: '(v) symmetric + passphrase <test marker>', conf: () => 'symmetric\npassphrase fix5lowamarker\n' }
+  ];
+  for (const shape of LOW_A_SHAPES) {
+    it(`encrypts every artifact to BACKUP_GPG_PUBLIC_KEY only, with no password wrap, even with ${shape.name} in the keyring's own gpg.conf (Low-A)`, async () => {
+      const maker = await makeGpgHome('kr-');
+      await execFileAsync('gpg', ['--batch', '--homedir', maker, '--passphrase', '', '--quick-generate-key', 'extra-r <extra-r@test.invalid>', 'rsa3072', 'sign,cert,encr', '0'], { timeout: 30_000 });
+      const otherPublic = (await execFileAsync('gpg', ['--batch', '--homedir', maker, '--armor', '--export', 'extra-r@test.invalid'])).stdout;
+      const fingerprint = (await execFileAsync('gpg', ['--batch', '--homedir', maker, '--with-colons', '--list-keys', 'extra-r@test.invalid'])).stdout
+        .split('\n').find(line => line.startsWith('fpr:'))!.split(':')[9]!;
+      const publicFile = path.join(maker, 'other-public.asc');
+      await writeFile(publicFile, otherPublic, { mode: 0o600 });
+      // the other key's public key is in the keyring too, so (i) and (ii) find it by fingerprint
+      const keyring = await keyringWithOwnGpgConf('ka-', shape.conf({ fingerprint, publicFile }), otherPublic);
+      const emptyHome = await makeGpgHome('ke-');
+      const ownKeyIds = (await execFileAsync('gpg', ['--batch', '--homedir', gpgHome, '--with-colons', '--list-keys', 'backup@test.invalid'])).stdout
+        .split('\n').filter(line => /^(pub|sub):/.test(line)).map(line => line.split(':')[4]!);
+
+      const { stdout } = await runBackup({ BACKUP_GPG_HOMEDIR: keyring });
+      expect(stdout).toContain('backup complete and restore-verified');
+      const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
+      expect(success.status).toBe('success');
+      recordPublished(success);
+      let files = 0;
+      for (const kind of ['database', 'documents', 'manifest'] as const) {
+        for (const file of [success.primary[kind], success.secondary[kind]]) {
+          const packets = await packetsOf(file, emptyHome);
+          expect(packets.recipients, `${kind} ${file}: only BACKUP_GPG_PUBLIC_KEY, not the keyring's ${shape.name}`).toHaveLength(1);
+          expect(ownKeyIds, `${kind} is encrypted to BACKUP_GPG_PUBLIC_KEY`).toContain(packets.recipients[0]);
+          expect(packets.passwordWraps, `${kind} ${file}: no password (SKESK) wrap`).toBe(0);
+          files += 1;
+        }
+      }
+      expect(files).toBe(6);
+    }, BACKUP_TEST_CEILING_MS);
+  }
+
+  it('is not stopped by a recipient of a key missing from the keyring in its own gpg.conf: the round trip and the 3 encryptions ignore it (Low-A)', async () => {
+    // A recipient gpg cannot find makes it refuse to encrypt at all, so each of the 4 encryptions (the round trip, which leaves
+    // no file, among them) shows here whether it names --no-options.
+    const keyring = await keyringWithOwnGpgConf('km-', 'recipient 0000000000000000000000000000000000000000\n');
+    const { stdout } = await runBackup({ BACKUP_GPG_HOMEDIR: keyring });
+    expect(stdout).toContain('backup complete and restore-verified');
+    const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
+    expect(success.status).toBe('success');
+    recordPublished(success);
+  }, BACKUP_TEST_CEILING_MS);
+
+  it('does not let the keyring\'s own gpg.conf change the decryptions: override-session-key there breaks neither the round trip nor the restore proof (Low-A)', async () => {
+    // A wrong override-session-key makes every decryption that reads it fail: the round trip's (stderr thrown away) and the
+    // restore proof's three.
+    const keyring = await keyringWithOwnGpgConf('kv-', `override-session-key 9:${'0'.repeat(64)}\n`);
+    const { stdout } = await runBackup({ BACKUP_GPG_HOMEDIR: keyring });
+    expect(stdout).toContain('backup complete and restore-verified');
+    const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
+    expect(success.status).toBe('success');
+    recordPublished(success);
+  }, BACKUP_TEST_CEILING_MS);
+
+  it('does not print the session key of any artifact when the keyring\'s own gpg.conf says show-session-key (Low-A)', async () => {
+    // show-session-key makes each decryption write the key that opens that file to stderr, which ends up in the service log.
+    const keyring = await keyringWithOwnGpgConf('ks-', 'show-session-key\n');
+    const { stdout, stderr } = await runBackup({ BACKUP_GPG_HOMEDIR: keyring });
+    expect(stdout).toContain('backup complete and restore-verified');
+    expect(`${stdout}\n${stderr}`).not.toMatch(/session key/i);
+    const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
+    expect(success.status).toBe('success');
+    recordPublished(success);
+  }, BACKUP_TEST_CEILING_MS);
 });
 
 /** The live gpg-agent processes whose command line names `home` as --homedir (only this file's own keyring is asked about). */

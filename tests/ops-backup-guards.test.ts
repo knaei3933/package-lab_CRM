@@ -215,7 +215,32 @@ describe('backup lock files', () => {
   it('names --homedir "$BACKUP_GPG_HOMEDIR" on every gpg call of the backup script (dump, documents, manifest, keyring checks)', () => {
     const calls = readFileSync(script, 'utf8').split('\n').filter(line => /(^|[\s|(])gpg\s/.test(line) && !/^\s*#/.test(line));
     expect(calls.length).toBeGreaterThanOrEqual(6);
-    expect(calls.filter(line => !line.includes('gpg --homedir "$BACKUP_GPG_HOMEDIR" '))).toEqual([]);
+    // fix5 Low-A: and --no-options, so the keyring's own gpg.conf (recipient, symmetric, show-session-key, ...) is not read either
+    expect(calls.filter(line => !line.includes('gpg --no-options --homedir "$BACKUP_GPG_HOMEDIR" '))).toEqual([]);
+  });
+
+  it('names --no-options --homedir "$RESTORE_GPG_HOMEDIR" on every gpg call of the restore proof (fix5 Low-A)', () => {
+    const restoreSource = readFileSync(path.join(path.dirname(script), 'restore-verification.sh'), 'utf8');
+    const calls = restoreSource.split('\n').filter(line => /(^|[\s|(])gpg\s/.test(line) && !/^\s*#/.test(line));
+    expect(calls).toHaveLength(3);
+    expect(calls.filter(line => !line.includes('gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" '))).toEqual([]);
+  });
+
+  it('says in BACKUP_KEY_CUSTODY.md that the keyring\'s own gpg.conf is not read, as the scripts do (fix5 Low-A)', () => {
+    const custody = readFileSync(path.join(process.cwd(), 'ops/BACKUP_KEY_CUSTODY.md'), 'utf8');
+    const line = custody.split('\n').find(text => text.includes('`BACKUP_GPG_HOMEDIR` そのものの `gpg.conf`'));
+    expect(line, 'the custody line about the keyring\'s own gpg.conf').toBeDefined();
+    expect(line).toContain('読まない');
+    expect(line).toContain('`--no-options`');
+    expect(line, 'no longer says the gpg.conf is read').not.toContain('gpg に読まれる');
+    for (const option of ['recipient', 'hidden-recipient', 'recipient-file', 'hidden-recipient-file', 'symmetric', 'passphrase']) {
+      expect(line, `names ${option}`).toContain(`\`${option}\``);
+    }
+    for (const file of [script, path.join(path.dirname(script), 'restore-verification.sh')]) {
+      const calls = readFileSync(file, 'utf8').split('\n').filter(text => /(^|[\s|(])gpg\s/.test(text) && !/^\s*#/.test(text));
+      expect(calls.length, file).toBeGreaterThan(0);
+      expect(calls.filter(text => !text.includes('gpg --no-options ')), `${file}: every gpg names --no-options`).toEqual([]);
+    }
   });
 
   it('creates a missing lock file as an empty regular file and passes it', async () => {

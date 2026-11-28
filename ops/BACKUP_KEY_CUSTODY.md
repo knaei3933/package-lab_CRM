@@ -44,5 +44,5 @@
 
 - 試験用鍵は一時 directory で作り、試験終了後に directory ごと消す。
 - `scripts/backup-kanei.sh` の gpg は、ダンプ・文書・マニフェストの暗号化、鍵 ring の確かめと往復、復元の確かめのどれも `gpg --homedir "$BACKUP_GPG_HOMEDIR"` を使う。operator の既定 `~/.gnupg`・`GNUPGHOME` とその `gpg.conf`（`encrypt-to` など）は読まず、backup 用に汚さない（service の `ProtectHome=true` で HOME が書けなくても動く）。gpg はこの keyring の中に書くことがある（gpg-agent のソケット・ロックのファイルなど）ので、`BACKUP_GPG_HOMEDIR` は service user が書ける場所（`ReadWritePaths` の中）に置く。
-- `BACKUP_GPG_HOMEDIR` そのものの `gpg.conf` は gpg に読まれるが、その `encrypt-to`・`hidden-encrypt-to` は効かない: 暗号化の 4 か所（鍵 ring の往復・ダンプ・文書・マニフェスト）はどれも `--no-encrypt-to` を付けるので、受け手は `BACKUP_GPG_PUBLIC_KEY` の鍵だけになる（keyring に無い鍵の `encrypt-to` があっても、そのために止まらない）。
+- `BACKUP_GPG_HOMEDIR` そのものの `gpg.conf` も、バックアップと復元の確かめの gpg では読まない: `scripts/backup-kanei.sh` の gpg（秘密鍵の確かめ・鍵 ring の往復の暗号化と復号・ダンプ・文書・マニフェスト）と `scripts/restore-verification.sh` の gpg（3 つの復号）はどれも `--no-options` を付ける。そのため、そこに `recipient`・`hidden-recipient`・`recipient-file`・`hidden-recipient-file`・`encrypt-to`・`symmetric`・`passphrase` などがあっても、受け手は `BACKUP_GPG_PUBLIC_KEY` の鍵だけで、パスワードで開ける包みも足されない（keyring に無い鍵の `recipient`・`encrypt-to` があっても、そのために止まらない）。暗号化は `--no-encrypt-to` も付ける。gpg に要る設定（`--homedir`・`--batch`・`--trust-model always`・`--recipient-file`）は、どれもコマンドの引数で渡す。gpg-agent の設定（`gpg-agent.conf`）は `--no-options` の外。
 - 鍵指紋・鍵管理者名・本番保管場所そのものをこのリポジトリに書かない。実保管記録は承認された秘密管理台帳で持つ。
