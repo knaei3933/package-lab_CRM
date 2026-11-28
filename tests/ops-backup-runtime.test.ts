@@ -1774,7 +1774,10 @@ describe('backup encryption uses only BACKUP_GPG_HOMEDIR, never the default gpg 
     const keyring = await keyringWithOwnGpgConf('ks-', 'show-session-key\n');
     const { stdout, stderr } = await runBackup({ BACKUP_GPG_HOMEDIR: keyring });
     expect(stdout).toContain('backup complete and restore-verified');
-    expect(`${stdout}\n${stderr}`).not.toMatch(/session key/i);
+    // fix6 Low-4: compared as a boolean and a count, so a failure prints no part of the output (which would hold the key)
+    const output = `${stdout}\n${stderr}`;
+    expect(/session key/i.test(output), 'a "session key" line in the output (the output itself is not printed)').toBe(false);
+    expect(output.match(/\b\d{1,3}:[0-9a-f]{32,}\b/gi)?.length ?? 0, 'session-key-shaped values in the output').toBe(0);
     const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
     expect(success.status).toBe('success');
     recordPublished(success);
