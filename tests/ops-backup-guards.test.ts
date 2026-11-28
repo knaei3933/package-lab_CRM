@@ -270,6 +270,40 @@ describe('backup lock files', () => {
     });
   }
 
+  // fix7 L-1: run from a terminal with a passphrase key, the --no-options agent drew its default pinentry there and waited. Every
+  // decrypting gpg names --pinentry-mode error. (The encryptions and the secret-key listing ask for no passphrase.)
+  for (const [name, decryptions] of [['backup-kanei.sh', 1], ['restore-verification.sh', 3]] as const) {
+    it(`${name}: every decrypting gpg names --pinentry-mode error (fix7 L-1)`, () => {
+      const lines = readFileSync(path.join(path.dirname(script), name), 'utf8').split('\n');
+      const calls: string[] = [];
+      lines.forEach((text, index) => {
+        if (/^\s*#/.test(text) || !/(^|[\s|(])gpg\s/.test(text)) return;
+        let call = text;
+        for (let next = index; lines[next]!.trimEnd().endsWith('\\'); next += 1) call += `\n${lines[next + 1]}`;
+        calls.push(call);
+      });
+      const decrypting = calls.filter(call => /\s--decrypt\b/.test(call));
+      expect(decrypting, 'the decrypting gpg calls').toHaveLength(decryptions);
+      expect(decrypting.filter(call => !/^[^#\n]*gpg --no-options [^\n]*--pinentry-mode error /.test(call)), 'decryptions without --pinentry-mode error').toEqual([]);
+    });
+  }
+
+  it('says in BACKUP_KEY_CUSTODY.md what a passphrase key does now, as the scripts do (fix7 L-1)', () => {
+    const custody = readFileSync(path.join(process.cwd(), 'ops/BACKUP_KEY_CUSTODY.md'), 'utf8');
+    const line = custody.split('\n').find(text => text.includes('`BACKUP_GPG_HOMEDIR` そのものの `gpg.conf`'));
+    expect(line, 'the custody line about the keyring\'s own configuration').toBeDefined();
+    expect(line, 'no longer says only "it stops at the round trip"').not.toContain('パスフレーズつきの鍵は往復で止まる');
+    for (const words of ['`--pinentry-mode error`', '端末から走らせても pinentry を出さず、すぐに断る', '暗号化と秘密鍵の一覧には付けない']) {
+      expect(line, `says ${words}`).toContain(words);
+    }
+    const backup = readFileSync(script, 'utf8');
+    const reason = 'verification keyring cannot decrypt a test message encrypted to BACKUP_GPG_PUBLIC_KEY';
+    expect(backup, 'the backup writes the reason the line names').toContain(`failure_reason='${reason}'`);
+    expect(line, 'names the backup\'s reason as written').toContain(`\`${reason}\``);
+    expect(line, 'names what gpg says in the restore proof').toContain('`decryption failed`');
+    expect(readFileSync(path.join(path.dirname(script), 'restore-verification.sh'), 'utf8')).toContain('--pinentry-mode error');
+  });
+
   it('says in BACKUP_KEY_CUSTODY.md that the keyring\'s gpg-agent.conf is not read either, and why, as the scripts do (fix6 Low-1)', () => {
     const custody = readFileSync(path.join(process.cwd(), 'ops/BACKUP_KEY_CUSTODY.md'), 'utf8');
     const line = custody.split('\n').find(text => text.includes('`BACKUP_GPG_HOMEDIR` そのものの `gpg.conf`'));

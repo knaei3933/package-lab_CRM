@@ -1893,7 +1893,8 @@ describe('the keyring\'s own gpg-agent.conf is not read by the backup or the res
   }, BACKUP_TEST_CEILING_MS);
 
   /** Runs restore-verification.sh on its own (not from the backup) with `keyring`, into a fresh empty scratch database. */
-  async function runRestoreProof(keyring: string, target: string, artifacts: { database: string; documents: string; manifest: string }, extra: Record<string, string> = {}) {
+  async function runRestoreProof(keyring: string, target: string, artifacts: { database: string; documents: string; manifest: string }, extra: Record<string, string> = {},
+    options: { timeoutMs?: number } = {}) {
     const targetUrl = new URL(databaseUrl);
     targetUrl.pathname = `/${target}`;
     const restored = await mkdtemp(path.join(root, 'agentconf-restored-'));
@@ -1910,8 +1911,9 @@ describe('the keyring\'s own gpg-agent.conf is not read by the backup or the res
           RESTORE_SCHEMA_REPORT: path.join(restored, '..', `${path.basename(restored)}-schema.json`),
           ...extra
         },
-        timeout: 120_000
-      }).then(value => ({ code: 0, stdout: value.stdout }), (error: { code?: number; stdout?: string }) => ({ code: error.code ?? -1, stdout: error.stdout ?? '' }));
+        timeout: options.timeoutMs ?? 120_000
+      }).then(value => ({ code: 0, stdout: value.stdout, stderr: value.stderr }),
+        (error: { code?: number; stdout?: string; stderr?: string }) => ({ code: error.code ?? -1, stdout: error.stdout ?? '', stderr: error.stderr ?? '' }));
     } finally {
       await dropDatabase(target);
     }
@@ -1974,6 +1976,114 @@ describe('the keyring\'s own gpg-agent.conf is not read by the backup or the res
     expect(result.code, 'the restore proof fails (the key needs a passphrase)').not.toBe(0);
     expect(callsOf(pin), 'pinentry-program calls').toBe(0);
     await execFileAsync('gpgconf', ['--homedir', keyring, '--kill', 'gpg-agent'], { timeout: 10_000 });
+  }, 180_000);
+
+  /**
+   * fix7 L-1: the --no-options agent reads no pinentry-program, but it still runs the default pinentry (pinentry-curses here) when
+   * the gpg that asks has a terminal (GPG_TTY or a ttyname): run from a terminal with a passphrase key, a decryption waited for
+   * someone to type. The decrypting gpg now names --pinentry-mode error, so the agent refuses at once instead.
+   * The terminal here is a pty of this test's own (python's pty.openpty(), held by `ptyhold`): only its name goes into GPG_TTY,
+   * and the bytes anything draws on it are counted. No other terminal (/dev/tty, another /dev/pts/<n>) is opened.
+   */
+  async function ownPty() {
+    const files = await mkdtemp(path.join(root, 'pty-'));
+    const holder = path.join(files, 'ptyhold.py');
+    const count = path.join(files, 'drawn');
+    await writeFile(holder, [
+      'import os, pty, select, signal, sys, time',
+      'count_file, deadline = sys.argv[1], time.time() + float(sys.argv[2])',
+      'master, slave = pty.openpty()',
+      'sys.stdout.write(os.ttyname(slave) + "\\n"); sys.stdout.flush()',
+      'total, stopping = 0, [False]',
+      'open(count_file, "w").write("0\\n")',
+      'signal.signal(signal.SIGTERM, lambda *_: stopping.__setitem__(0, True))',
+      'while not stopping[0] and time.time() < deadline:',
+      '    ready, _, _ = select.select([master], [], [], 0.2)',
+      '    if not ready: continue',
+      '    try: data = os.read(master, 4096)',
+      '    except OSError: break',
+      '    total += len(data)',
+      '    open(count_file, "w").write(f"{total}\\n")',
+      ''
+    ].join('\n'), { mode: 0o600 });
+    const child = spawn('python3', ['-I', holder, count, '170'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const name = await new Promise<string>((resolve, reject) => {
+      let text = '';
+      child.stdout.on('data', chunk => { text += String(chunk); if (text.includes('\n')) resolve(text.split('\n')[0]!); });
+      child.once('exit', () => reject(new Error('the pty holder ended before naming its pty')));
+    });
+    expect(name, 'a pty of this test\'s own').toMatch(/^\/dev\/pts\/\d+$/);
+    return {
+      name,
+      drawn: () => Number(readFileSync(count, 'utf8').trim() || '0'),
+      close: async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          const ended = new Promise(resolve => child.once('exit', resolve));
+          child.kill('SIGTERM');
+          await ended;
+        }
+      }
+    };
+  }
+  /** What a terminal run looks like to gpg: GPG_TTY names the pty, TERM is set, no DISPLAY. */
+  const terminalEnv = (tty: string) => ({ GPG_TTY: tty, TERM: 'xterm', DISPLAY: '' });
+  /** Nothing of a passphrase, a secret key or a session key in what the run printed (counted / tested only, never shown). */
+  function expectNoSecretShapes(output: string, passphrase: string) {
+    expect(output.includes(passphrase), 'the passphrase in the output').toBe(false);
+    expect(/PRIVATE KEY/.test(output), 'a private key block in the output').toBe(false);
+    expect(output.match(/\b\d{1,3}:[0-9a-f]{32,}\b/gi)?.length ?? 0, 'session-key shapes in the output').toBe(0);
+  }
+  const PASSPHRASE = 'fix7-test-passphrase';
+  const TERMINAL_LIMIT_MS = 20_000;
+
+  it('backup from a terminal (GPG_TTY on a pty): a passphrase key makes the round trip refuse at once, no pinentry is drawn (fix7 L-1)', async () => {
+    const { keyring, pin, publicKey } = await keyringWithAgentConf('kt-', { passphrase: PASSPHRASE });
+    const tty = await ownPty();
+    try {
+      const began = Date.now();
+      const failure = await runBackup({ BACKUP_GPG_HOMEDIR: keyring, BACKUP_GPG_PUBLIC_KEY: publicKey, ...terminalEnv(tty.name) },
+        { limitMs: TERMINAL_LIMIT_MS }).then(() => undefined, (error: { stdout?: string; stderr?: string; signal?: string | null }) => error);
+      const took = Date.now() - began;
+      expect(failure, 'the backup fails').toBeDefined();
+      expect(failure!.signal ?? null, 'the backup ended by itself, not by the watchdog').toBeNull();
+      expect(took, 'it did not wait for a pinentry').toBeLessThan(TERMINAL_LIMIT_MS - 5_000);
+      expect(tty.drawn(), 'bytes a pinentry drew on the pty').toBe(0);
+      expect(callsOf(pin), 'pinentry-program calls').toBe(0);
+      expect((await lastAttempt()).reason).toBe('verification keyring cannot decrypt a test message encrypted to BACKUP_GPG_PUBLIC_KEY');
+      expectNoSecretShapes(`${failure!.stdout ?? ''}\n${failure!.stderr ?? ''}\n${await readFile(path.join(state, 'last-attempt.json'), 'utf8')}`, PASSPHRASE);
+    } finally {
+      await tty.close();
+      await execFileAsync('gpgconf', ['--homedir', keyring, '--kill', 'gpg-agent'], { timeout: 10_000 });
+    }
+  }, BACKUP_TEST_CEILING_MS);
+
+  it('restore proof on its own from a terminal (GPG_TTY on a pty): a passphrase key makes the decryption refuse at once, no pinentry is drawn (fix7 L-1)', async () => {
+    const { keyring, log, pin, publicKey } = await keyringWithAgentConf('kt-', { passphrase: PASSPHRASE });
+    const emptyHome = await makeGpgHome('ke-');
+    const sealed = path.join(path.dirname(log), 'sealed.gpg');
+    const encrypter = execFile('gpg', ['--homedir', emptyHome, '--batch', '--yes', '--trust-model', 'always', '--recipient-file', publicKey,
+      '--output', sealed, '--encrypt'], { timeout: 30_000 });
+    encrypter.stdin?.end('not a dump\n');
+    await new Promise(resolve => encrypter.once('exit', resolve));
+    expect(existsSync(sealed)).toBe(true);
+    const tty = await ownPty();
+    try {
+      const began = Date.now();
+      const result = await runRestoreProof(keyring, `kanei_backup_verify_${runId}_agenttty`, { database: sealed, documents: sealed, manifest: sealed },
+        terminalEnv(tty.name), { timeoutMs: TERMINAL_LIMIT_MS });
+      const took = Date.now() - began;
+      expect(result.code, 'the restore proof fails with an exit code of its own (not the timeout\'s signal)').toBeGreaterThan(0);
+      expect(took, 'it did not wait for a pinentry').toBeLessThan(TERMINAL_LIMIT_MS - 5_000);
+      expect(tty.drawn(), 'bytes a pinentry drew on the pty').toBe(0);
+      expect(callsOf(pin), 'pinentry-program calls').toBe(0);
+      expect(result.stdout).toContain('restore stage: database');
+      expect(result.stdout).not.toContain('restore stage: documents');
+      expect(result.stderr, 'gpg says why').toContain('decryption failed');
+      expectNoSecretShapes(`${result.stdout}\n${result.stderr}`, PASSPHRASE);
+    } finally {
+      await tty.close();
+      await execFileAsync('gpgconf', ['--homedir', keyring, '--kill', 'gpg-agent'], { timeout: 10_000 });
+    }
   }, 180_000);
 });
 

@@ -132,15 +132,17 @@ echo 'restore stage: empty target confirmed'
 
 # pg_restore accepts a custom-format stream on stdin; tar consumes the other
 # decrypted stream. No plaintext dump or document tar is written.
+# fix7 L-1: each decryption names --pinentry-mode error: run from a terminal (GPG_TTY or a ttyname) with a passphrase key, the
+# agent would otherwise draw its default pinentry there and wait; now it refuses at once and gpg says "decryption failed".
 echo 'restore stage: database'
-gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --batch --quiet --decrypt "$BACKUP_DATABASE_GPG" \
+gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --pinentry-mode error --batch --quiet --decrypt "$BACKUP_DATABASE_GPG" \
   | "${PG_RESTORE_CMD:-pg_restore}" -w --dbname="$PGDATABASE" --no-owner --exit-on-error
 echo 'restore stage: documents'
-gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --batch --quiet --decrypt "$BACKUP_DOCUMENTS_GPG" \
+gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --pinentry-mode error --batch --quiet --decrypt "$BACKUP_DOCUMENTS_GPG" \
   | tar --extract --directory="$RESTORED_STORAGE_DIR"
 echo 'restore stage: schema preflight'
 expected_manifest="$work/expected-manifest.json"
-gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --batch --quiet --output "$expected_manifest" \
+gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --pinentry-mode error --batch --quiet --output "$expected_manifest" \
   --decrypt "$BACKUP_MANIFEST_GPG"
 
 report=${RESTORE_REPORT:-restore-verification-$(date -u +%Y%m%dT%H%M%SZ).json}

@@ -458,7 +458,11 @@ if ! keyring_probe_cipher=$(printf '%s\n' "$keyring_probe" | gpg --no-options --
   failure_reason='BACKUP_GPG_PUBLIC_KEY cannot encrypt a test message (no usable encryption key: missing, expired or revoked)'
   { echo "$failure_reason" >&2; exit 2; }
 fi
-if ! keyring_probe_plain=$(printf '%s\n' "$keyring_probe_cipher" | gpg --no-options --homedir "$BACKUP_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --batch --quiet \
+# fix7 L-1: the --no-options agent reads no pinentry-program, but it still runs the default pinentry (pinentry-curses) when this gpg
+# has a terminal (GPG_TTY or a ttyname): run from a terminal with a passphrase key, the round trip waited for someone to type.
+# --pinentry-mode error makes the agent refuse at once instead, so the run ends with the reason below. Only the decryption needs
+# it: the secret-key listing and the encryptions never ask the agent for a passphrase (public-key encryption uses no secret key).
+if ! keyring_probe_plain=$(printf '%s\n' "$keyring_probe_cipher" | gpg --no-options --homedir "$BACKUP_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --pinentry-mode error --batch --quiet \
     --decrypt 2>/dev/null 9>&- 8>&-) \
   || [[ "$keyring_probe_plain" != "$keyring_probe" ]]; then
   failure_reason='verification keyring cannot decrypt a test message encrypted to BACKUP_GPG_PUBLIC_KEY'
