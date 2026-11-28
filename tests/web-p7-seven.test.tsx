@@ -115,6 +115,34 @@ describe('/partners: セブン化学 registration', () => {
     expect(revalidatePath).toHaveBeenCalledWith('/partners');
   });
 
+  it('fix2 N-1: a 409 for a soft-deleted セブン化学 name says so on the screen (ja and ko), not "already registered / check the list"', async () => {
+    const { describeApiFailure } = await import('../apps/web/src/lib/error-dictionary.js');
+    const { FormResult } = await import('../apps/web/src/components/form-feedback.js');
+    // What lib/api answers for the API's 409: the dictionary text of the code (not the API's own sentence).
+    const dict = describeApiFailure({ status: 409, code: 'PARTNER_ACCOUNT_DUPLICATE', apiMessage: '同じ名前のセブン化学が過去に登録され、削除されています。別の名前で登録してください' });
+    const answer = (field: string) => ({
+      ok: false, status: 409, data: { code: 'PARTNER_ACCOUNT_DUPLICATE', field, error: 'api text' },
+      error: dict.message, errorKo: dict.messageKo, code: 'PARTNER_ACCOUNT_DUPLICATE', failure: null
+    });
+    callApi.mockResolvedValue(answer('name'));
+    const refused = await partnerActions.createSevenAccountAction(null, form({ name: '合成セブン' }));
+    expect(refused).toMatchObject({ ok: false, code: 'PARTNER_ACCOUNT_DUPLICATE', settled: true });
+    expect(refused.message).toContain('削除されています');
+    expect(refused.message).not.toContain('顧客');
+    expect(refused.message).not.toContain('一覧で確認');
+    expect(refused.messageKo).toContain('삭제되었습니다');
+    const drawn = (showKorean: boolean) => renderToStaticMarkup(
+      <RenderedContextProvider value={{ projectId: '', showKorean }}><FormResult state={refused} /></RenderedContextProvider>
+    );
+    expect(drawn(false)).toContain('削除されています');
+    expect(drawn(true)).toContain('삭제되었습니다');
+    // The other 409 of the same code (a used 取引先コード) keeps the dictionary text.
+    callApi.mockResolvedValue(answer('externalCode'));
+    const code = await partnerActions.createSevenAccountAction(null, form({ name: '合成セブン', externalCode: 'C-1' }));
+    expect(code.message).toBe(dict.message);
+    expect(code.messageKo).toBe(dict.messageKo);
+  });
+
   it('the history names the registration', () => {
     expect(partnerLib.PARTNER_HISTORY_LABELS.SEVEN_ACCOUNT_CREATED).toBe('セブン化学を登録');
   });

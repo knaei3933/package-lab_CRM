@@ -117,7 +117,25 @@ export async function createSevenAccountAction(_prev: ActionState | null, formDa
     return { ok: true, message: `セブン化学「${name}」を登録しました。案件の登録で選べます。連絡先メールは下の一覧で登録できます。`, changedId: recordIdOf(result.data) };
   }
   if (result.code === 'SEVEN_ACCOUNT_EXISTS' || refreshesListOn(result.code)) revalidatePath('/partners');
+  if (isDeletedSevenName(result)) return { ...refusalState(result), ...SEVEN_NAME_DELETED_TEXT };
   return refusalState(result);
+}
+
+/**
+ * fix2 (N-1): on POST /api/partner-accounts/seven, 409 PARTNER_ACCOUNT_DUPLICATE with `field: "name"` is only
+ * answered for a soft-deleted セブン化学 of the same name (a live one is 409 SEVEN_ACCOUNT_EXISTS, checked first
+ * under the lock). The dictionary text of the code (「同じ名前の顧客…一覧で確認」) is not true there, so this form
+ * says what happened, in both languages. `field: "externalCode"` keeps the dictionary text.
+ */
+const SEVEN_NAME_DELETED_TEXT = {
+  message: '同じ名前のセブン化学が過去に登録され、削除されています。削除した名前は使えないので、別の名前で登録してください。',
+  messageKo: '같은 이름의 세븐화학이 이전에 등록되었다가 삭제되었습니다. 삭제된 이름은 쓸 수 없으니 다른 이름으로 등록하세요.'
+} as const;
+
+function isDeletedSevenName(result: { code?: string | null | undefined; status: number; data?: unknown }): boolean {
+  if (result.status !== 409 || result.code !== 'PARTNER_ACCOUNT_DUPLICATE') return false;
+  const data = result.data;
+  return typeof data === 'object' && data !== null && (data as { field?: unknown }).field === 'name';
 }
 
 export async function updatePartnerProfileAction(_prev: ActionState | null, formData: FormData): Promise<ActionState> {
