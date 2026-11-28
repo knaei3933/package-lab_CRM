@@ -129,4 +129,4 @@ REHEARSAL_TMPDIR=<40 文字以内の自分のフォルダ> \
 npx vitest run -c vitest.rehearsal.config.ts
 ```
 
-使う DB 名は `kanei_crm_<名札>_<日付>`・`kanei_crm_<名札>_restore_<日付>`・`kanei_backup_verify_<名札>_<日付>`。名札は `REHEARSAL_DB_LABEL`（既定 `p7rh`、英小文字と数字 2〜16）、日付は `REHEARSAL_DB_DATE`（既定 `20261128`、8 桁）で決まる。始める前にどれかがあると断り、そのときは何も消さない（同じ名前のほかの人の DB はそのまま残る）。走り終えたら、その走りで作った名前（本体と復元の DB、それに始める前に無いと確かめた検証 DB の名前）だけを消す。この約束は `tests/p7-rehearsal-guard.check.ts` が、名札＋`x` の名前に番兵の DB を置いて確かめる（同じ設定で一緒に走る）。`vitest run`（全件）には入らない。
+使う DB 名は `kanei_crm_<名札>_<日付>`・`kanei_crm_<名札>_restore_<日付>`・`kanei_backup_verify_<名札>_<日付>`。名札は `REHEARSAL_DB_LABEL`（既定 `p7rh`、英小文字と数字 2〜16）、日付は `REHEARSAL_DB_DATE`（既定 `20261128`、8 桁）で決まる。始める前にどれかがあると断り、そのときは何も消さない（同じ名前のほかの人の DB はそのまま残る）。走り終えたら、その走りで作った名前（本体と復元の DB、それに始める前に無いと確かめた検証 DB の名前）だけを消す。この約束は `tests/p7-rehearsal-guard.check.ts` が確かめる（同じ設定で一緒に走る）: 番兵の名札（名札＋`x`）の 3 つの名前（本体・復元・検証）に 1 つずつ番兵の DB を置いて 3 回走らせ、どれもその名前を挙げて断り、番兵と行が残り、ほかの 2 つの名前が作られないことを見る。`vitest run`（全件）には入らない。
