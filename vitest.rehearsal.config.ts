@@ -7,7 +7,7 @@ export default defineConfig({
   esbuild: { jsx: 'automatic' },
   test: {
     environment: 'node',
-    include: ['tests/p7-rehearsal.check.ts'],
+    include: ['tests/p7-rehearsal.check.ts', 'tests/p7-rehearsal-guard.check.ts'],
     testTimeout: 120_000,
     hookTimeout: 120_000,
     pool: 'forks',

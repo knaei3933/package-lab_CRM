@@ -16,8 +16,11 @@
  *   REHEARSAL_TMPDIR=<short private dir> npx vitest run -c vitest.rehearsal.config.ts
  * The three database names are fixed by REHEARSAL_DB_LABEL (default p7rh) and REHEARSAL_DB_DATE
  * (default 20261128): kanei_crm_<label>_<date>, kanei_crm_<label>_restore_<date> and
- * kanei_backup_verify_<label>_<date>. The run refuses to start if any of them exists, and drops
- * exactly those names at the end.
+ * kanei_backup_verify_<label>_<date>. The run refuses to start if any of them exists — and then
+ * drops nothing (fix1, p7-seven-accept1 H-1: vitest runs afterAll even when beforeAll throws). At the
+ * end it drops only what this run made: the main and restore databases it created, and the verify
+ * name, which the backup makes and drops itself and which was confirmed absent at the start.
+ * tests/p7-rehearsal-guard.check.ts proves the refusal with a sentinel database.
  */
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
@@ -146,6 +149,7 @@ async function bootstrap(login: string) {
 type App = { request: (url: string, init?: RequestInit) => Response | Promise<Response> };
 let app: App;
 let closePool: () => Promise<void> = async () => {};
+let closeRestoredPool: () => Promise<void> = async () => {};
 let documentsDir = '';
 const cookies: Record<string, string> = {};
 let sequence = 0;
@@ -179,17 +183,27 @@ async function sql<T = Record<string, unknown>>(database: (typeof OWN_DATABASES)
 // ---------------------------------------------------------------- shared facts between stages
 const facts: Record<string, any> = {};
 
+/** The names this run may drop: only set after all three were confirmed absent; a name joins when this run creates it. */
+const createdByThisRun = new Set<string>();
+let claimed = false;
+
 beforeAll(async () => {
   for (const name of OWN_DATABASES) {
     if (await exists(name)) throw new Error(`refusing to start: ${name} already exists (drop it by name first)`);
   }
+  claimed = true;
   await mkdir(tmpRoot, { recursive: true, mode: 0o700 });
   await psql('postgres', `create database "${MAIN_DB}" template template0 encoding 'UTF8'`);
+  createdByThisRun.add(MAIN_DB);
 });
 
 afterAll(async () => {
   await closePool();
-  for (const name of OWN_DATABASES) {
+  await closeRestoredPool();
+  // Refused at the start: someone else's database of the same name stays exactly as it was.
+  if (!claimed) return;
+  // The verify database is made and dropped by backup-kanei.sh; it was absent at the start, so any left is this run's.
+  for (const name of [...createdByThisRun, VERIFY_DB]) {
     await psql('postgres', `drop database if exists "${name}" with (force)`);
   }
 });
@@ -242,9 +256,20 @@ describe('go-live rehearsal on scratch databases (one pass, each stage gated by 
       const otherSession = await call('other-tab', 'POST', '/api/auth/login', { username: 'rh-ceo', password: facts.adminPassword }, false);
       expect(otherSession.status).toBe(201);
       const firstPassword: string = facts.adminPassword;
-      const changed = await call('admin', 'POST', '/api/me/password', { currentPassword: firstPassword }, false);
+      facts.firstPassword = firstPassword;
+      // Step 1 shows a new password that is not in effect yet (p7/seven fix1): the first one still logs in.
+      const prepared = await call('admin', 'POST', '/api/me/password', { currentPassword: firstPassword }, false);
+      expect(prepared.status, prepared.text).toBe(200);
+      expect(prepared.body.pendingPassword).toMatch(/^[A-Za-z0-9_-]{24}$/);
+      expect((await call('other-tab', 'GET', '/api/me')).status).toBe(200);
+      expect((await call(null, 'POST', '/api/auth/login', { username: 'rh-ceo', password: firstPassword }, false)).status).toBe(201);
+      // Step 2: the representative types the shown password back; only now it switches.
+      const mistyped = await call('admin', 'POST', '/api/me/password/confirm', { confirmToken: prepared.body.confirmToken, newPassword: 'not-the-shown-one' }, false);
+      expect(mistyped.status).toBe(422);
+      expect(mistyped.body.code).toBe('NEW_PASSWORD_MISMATCH');
+      const changed = await call('admin', 'POST', '/api/me/password/confirm', { confirmToken: prepared.body.confirmToken, newPassword: prepared.body.pendingPassword }, false);
       expect(changed.status, changed.text).toBe(200);
-      expect(changed.body.oneTimePassword).toMatch(/^[A-Za-z0-9_-]{24}$/);
+      changed.body.oneTimePassword = prepared.body.pendingPassword;
       expect((await call('other-tab', 'GET', '/api/me')).status).toBe(401);
       expect((await call('admin', 'GET', '/api/me')).status).toBe(200);
       expect((await call(null, 'POST', '/api/auth/login', { username: 'rh-ceo', password: facts.adminPassword }, false)).status).toBe(401);
@@ -429,6 +454,7 @@ describe('go-live rehearsal on scratch databases (one pass, each stage gated by 
         RESTORE_REPORT: path.join(restored, '..', `${path.basename(restored)}-report.json`), PGPASSWORD: password
       });
       await psql('postgres', `create database "${RESTORE_DB}" template template0 encoding 'UTF8'`);
+      createdByThisRun.add(RESTORE_DB);
       const missing = facts.backupFiles.map((file: string) => file.replace(/\d{14}/, '20991231000000'));
       const noBackup = await run('bash', ['scripts/restore-verification.sh'], restoreEnv(RESTORE_DB, missing));
       expect(noBackup.code).toBe(2);
@@ -444,6 +470,28 @@ describe('go-live rehearsal on scratch databases (one pass, each stage gated by 
       expect(report).toMatchObject({ target: RESTORE_DB, passed: true, row_count_mismatches: [], documents: { missing_or_mismatch: 0 } });
       expect(await psql(RESTORE_DB, "select code || ':' || status from film_supply_orders")).toBe('FSO-RH-0001:FILM_RECEIPT_ASSUMED_NO_ISSUE');
       expect(await psql(RESTORE_DB, 'select count(*) from drizzle.__drizzle_migrations')).toBe('35');
+      // fix1 (L-1): the schema check of the report, and the representative on the restored database.
+      expect(report.schema_preflight?.ok).toBe(true);
+      const { createDatabase } = await import('@kanei/db');
+      const { createApp } = await import('../apps/api/src/app.js');
+      const restoredDb = createDatabase(urlOf(RESTORE_DB));
+      closeRestoredPool = async () => { await restoredDb.pool.end(); closeRestoredPool = async () => {}; };
+      const restoredApp = createApp({ db: restoredDb.db }) as unknown as App;
+      const onRestored = async (cookie: string | null, method: string, url: string, body?: unknown) => {
+        const response = await restoredApp.request(url, { method, headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+        return { status: response.status, cookie: response.headers.get('set-cookie')?.split(';')[0] ?? null };
+      };
+      expect((await onRestored(null, 'POST', '/api/auth/login', { username: 'rh-ceo', password: facts.firstPassword })).status).toBe(401);
+      const restoredLogin = await onRestored(null, 'POST', '/api/auth/login', { username: 'rh-ceo', password: facts.adminPassword });
+      expect(restoredLogin.status).toBe(201);
+      expect((await onRestored(restoredLogin.cookie, 'GET', '/api/me')).status).toBe(200);
+      // F8 (checklist 7, last step): a session of the backed-up database is alive on the restored one until
+      // everyone's sessions are cut — the step the checklist adds.
+      expect((await onRestored(cookies.admin!, 'GET', '/api/me')).status).toBe(200);
+      expect(Number(await psql(RESTORE_DB, 'with cut as (update sessions set revoked_at = now() where revoked_at is null returning 1) select count(*) from cut'))).toBeGreaterThan(0);
+      expect((await onRestored(cookies.admin!, 'GET', '/api/me')).status).toBe(401);
+      expect((await onRestored(restoredLogin.cookie, 'GET', '/api/me')).status).toBe(401);
+      await closeRestoredPool();
     });
   });
 
