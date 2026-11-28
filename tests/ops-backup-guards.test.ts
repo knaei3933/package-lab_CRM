@@ -319,3 +319,91 @@ describe('restore-verification early TMPDIR length check (D4)', () => {
     });
   }
 });
+
+/**
+ * D5 / M-3 (i)(ii): "the password is never written to a file" was checked only by scanning the run folder every 25 ms, which cannot
+ * see a file written outside that folder, or one written and removed between two scans. Here the scripts run under strace and every
+ * write(2)-family call to a path (not a pipe, socket or /dev/*) is checked for a marker password, wherever the file is and however
+ * briefly it exists. strace -y prints the path behind each descriptor. The URLs name port 1; psql/gpg/... are stand-ins.
+ */
+describe('no write of the password to any file, seen by the kernel (strace)', () => {
+  const MARKER = 'guardmarker7f3a9c';
+  const restoreScript = process.env.RESTORE_SCRIPT ?? path.join(process.cwd(), 'scripts/restore-verification.sh');
+  function traced(c: Case, target: string, env: Record<string, string>) {
+    const log = path.join(c.root, 'strace.log');
+    return new Promise<{ code: number; stderr: string; fileWrites: string[]; marked: string[] }>((resolve, reject) => {
+      execFile('strace', ['-f', '-qq', '-y', '-s', '65536', '-e', 'trace=write,writev,pwrite64,pwritev,pwritev2', '-o', log, 'bash', target],
+        { cwd: process.cwd(), env, timeout: 120_000 }, (error, _stdout, stderr) => {
+          if (error && /ENOENT|not found/.test(String((error as { message?: string }).message)) && !existsSync(log)) {
+            reject(new Error('strace is required for this test (install it, e.g. apt-get install strace)'));
+            return;
+          }
+          const code = error ? (typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : -1) : 0;
+          const lines = readFileSync(log, 'utf8').split('\n');
+          const fileWrites = lines.filter(line => /\bp?writev?\d*\(\d+<\/(?!dev\/)[^>]*>/.test(line));
+          resolve({ code, stderr: String(stderr), fileWrites, marked: fileWrites.filter(line => line.includes(MARKER)) });
+        });
+    });
+  }
+
+  async function restoreEnv(c: Case, form: 'PGPASSWORD' | 'URL') {
+    const fakeBin = path.join(c.root, 'trace-bin');
+    await mkdir(fakeBin, { mode: 0o700 });
+    // psql says the target is empty, so the run goes on to the database stage, where the gpg stand-in fails
+    await writeFile(path.join(fakeBin, 'psql'), ['#!/bin/sh', 'echo 0'].join('\n'), { mode: 0o700 });
+    for (const tool of ['gpg', 'pg_restore']) await writeFile(path.join(fakeBin, tool), ['#!/bin/sh', 'exit 1'].join('\n'), { mode: 0o700 });
+    const restored = path.join(c.root, 'restored');
+    await mkdir(restored, { mode: 0o700 });
+    for (const segment of ['db.gpg', 'docs.gpg', 'manifest.gpg']) await writeFile(path.join(c.root, segment), 'segment\n', { mode: 0o600 });
+    return {
+      PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
+      HOME: c.root,
+      TMPDIR: c.tmp,
+      RESTORE_DATABASE_URL: form === 'URL'
+        ? `postgresql://kanei_guard:${MARKER}@127.0.0.1:1/kanei_restore_drill_guard`
+        : 'postgresql://kanei_guard@127.0.0.1:1/kanei_restore_drill_guard',
+      ...(form === 'PGPASSWORD' ? { PGPASSWORD: MARKER } : {}),
+      RESTORE_TARGET_DB: 'kanei_restore_drill_guard',
+      RESTORE_CONFIRM_TOKEN: 'kanei-restore-confirm-20261119',
+      BACKUP_DATABASE_GPG: path.join(c.root, 'db.gpg'),
+      BACKUP_DOCUMENTS_GPG: path.join(c.root, 'docs.gpg'),
+      BACKUP_MANIFEST_GPG: path.join(c.root, 'manifest.gpg'),
+      RESTORE_GPG_HOMEDIR: c.home,
+      RESTORED_STORAGE_DIR: restored,
+      RESTORE_SOURCE_STORAGE_DIR: c.documents,
+      RESTORE_REPORT: path.join(c.root, 'report.json')
+    };
+  }
+
+  for (const form of ['PGPASSWORD', 'URL'] as const) {
+    it(`restore-verification.sh writes the password (given by ${form}) to no file`, async () => {
+      const c = await makeCase({ documents: true });
+      const result = await traced(c, restoreScript, await restoreEnv(c, form));
+      expect(result.stderr).not.toContain('too long');
+      // it got as far as the database stage: it wrote its own connection file, so file writes are seen at all
+      expect(result.fileWrites.some(line => line.includes('/connection.tsv>'))).toBe(true);
+      expect(result.marked).toEqual([]);
+    });
+  }
+
+  it('backup-kanei.sh writes the URL password to no file up to the verification database', async () => {
+    const c = await makeCase({ documents: true });
+    gpgHomes.push(c.home);
+    const maker = path.join(c.root, 'gm');
+    await mkdir(maker, { mode: 0o700 });
+    gpgHomes.push(maker);
+    await gpg(maker, ['--passphrase', '', '--quick-generate-key', 'Kanei Guard Test <guard@test.invalid>', 'default', 'default', '0']);
+    await gpg(c.home, ['--import'], await gpg(maker, ['--armor', '--export-secret-keys', 'guard@test.invalid']));
+    await writeFile(c.key, await gpg(maker, ['--armor', '--export', 'guard@test.invalid']), { mode: 0o600 });
+    const result = await traced(c, script, {
+      PATH: `${bin}:${process.env.PATH ?? ''}`, HOME: c.root, GUARD_CALLS: c.calls,
+      DATABASE_URL: `postgresql://kanei_guard:${MARKER}@127.0.0.1:1/kanei_backup_guard_source`,
+      BACKUP_VERIFY_DATABASE_URL: `postgresql://kanei_guard:${MARKER}@127.0.0.1:1/kanei_backup_verify_guard`,
+      DOCUMENT_STORAGE_DIR: c.documents, BACKUP_ROOT: c.primary, BACKUP_SECONDARY_ROOT: c.secondary, BACKUP_STATE_DIR: c.state,
+      BACKUP_GPG_PUBLIC_KEY: c.key, BACKUP_GPG_HOMEDIR: c.home, BACKUP_MIN_FREE_MB: '1', TMPDIR: c.tmp, KANEI_PREFLIGHT_TMPDIR: c.tmp
+    });
+    expect(result.stderr).toContain('could not create isolated restore verification database');
+    expect(result.fileWrites.some(line => line.includes('/last-attempt.json>') || line.includes('.last-attempt.'))).toBe(true);
+    expect(result.marked).toEqual([]);
+  });
+});
