@@ -3,7 +3,7 @@ import { redirect } from 'next/navigation';
 import '../../users/users.css';
 import { OwnPasswordForm } from '../../../components/OwnPasswordForm';
 import { loadSession } from '../../../lib/api';
-import { changeOwnPasswordAction } from '../../password-actions';
+import { confirmOwnPasswordAction, prepareOwnPasswordAction } from '../../password-actions';
 
 export const dynamic = 'force-dynamic';
 
@@ -21,10 +21,10 @@ export default async function OwnPasswordPage() {
     <section className="p1-new p7-users" aria-labelledby="own-password-title">
       <h1 id="own-password-title" className="p1-title">パスワードの変更 <span className="p1-ko" lang="ko">비밀번호 변경</span></h1>
       <p className="p1-lead">
-        いまのパスワードを入れると、新しいパスワードを作って一度だけ表示します。変えると、ほかの端末のログインはすべて切れます。この画面はそのまま使えます。
+        いまのパスワードを入れると、新しいパスワードを作って一度だけ表示します。まだ切りかわっていません。控えた新しいパスワードを打ちこむと切りかわり、ほかの端末のログインはすべて切れます。この画面はそのまま使えます。
         いまのパスワードを続けてまちがえると、ログインと同じく、しばらく試せなくなります。
       </p>
-      <OwnPasswordForm action={changeOwnPasswordAction} />
+      <OwnPasswordForm prepare={prepareOwnPasswordAction} confirm={confirmOwnPasswordAction} />
     </section>
   );
 }

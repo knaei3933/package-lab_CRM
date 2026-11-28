@@ -131,8 +131,9 @@ describe('/projects/new without セブン化学', () => {
   });
 });
 
-describe('/settings/password', () => {
+describe('/settings/password (two steps)', () => {
   const SET_COOKIE = 'kanei_mvp_session=NEWtokenNEWtokenNEWtokenNEWtokenNEWtoken123; Path=/; HttpOnly; Expires=Sat, 28 Nov 2026 12:00:00 GMT; SameSite=Lax';
+  const TICKET = 'v1.user.1.nonce.tag.signature';
   function stubFetch(status: number, body: unknown, setCookie: string[] = []) {
     const fetchSpy = vi.fn(async () => {
       const headers = new Headers({ 'content-type': 'application/json' });
@@ -142,6 +143,7 @@ describe('/settings/password', () => {
     vi.stubGlobal('fetch', fetchSpy);
     return fetchSpy;
   }
+  const step2 = (entries: Record<string, string> = {}) => form({ confirmToken: TICKET, newPassword: 'Abcdefghijklmnopqrstuvwx', ...entries }, null);
 
   it('reads the API session cookie: value, Secure, Expires; nothing for a missing or malformed one', () => {
     expect(ownPasswordSessionCookie([SET_COOKIE])).toEqual({ value: 'NEWtokenNEWtokenNEWtokenNEWtokenNEWtoken123', secure: false, expires: new Date('2026-11-28T12:00:00Z') });
@@ -151,15 +153,37 @@ describe('/settings/password', () => {
     expect(ownPasswordSessionCookie([])).toBeNull();
   });
 
-  it('sends only the current password with the session (no Idempotency-Key), keeps the new session and returns the password once', async () => {
-    const fetchSpy = stubFetch(200, { oneTimePassword: 'Abcdefghijklmnopqrstuvwx', revokedSessionCount: 3 }, [SET_COOKIE]);
-    const result = await passwordActions.changeOwnPasswordAction(null, form({ currentPassword: 'current-pass' }));
-    expect(result).toMatchObject({ ok: true, oneTimePassword: 'Abcdefghijklmnopqrstuvwx', settled: true });
+  it('step 1 sends only the current password (no key) and shows the new password with its ticket, saying it is not in effect yet', async () => {
+    callApi.mockResolvedValue(ok({ pendingPassword: 'Abcdefghijklmnopqrstuvwx', confirmToken: TICKET, inEffect: false }, 200));
+    const result = await passwordActions.prepareOwnPasswordAction(null, form({ currentPassword: 'current-pass' }, null));
+    expect(callApi).toHaveBeenCalledWith('/api/me/password', { method: 'POST', body: { currentPassword: 'current-pass' } });
+    expect(result).toMatchObject({ ok: true, oneTimePassword: 'Abcdefghijklmnopqrstuvwx', confirmToken: TICKET, settled: true });
+    expect(result.message).toContain('まだ切りかわっていません');
+    expect(cookieSet).not.toHaveBeenCalled();
+  });
+
+  it('step 1 answer lost (timeout): says plainly that nothing changed; a wrong current password is shown as such', async () => {
+    callApi.mockResolvedValue({ ok: false, status: 0, data: null, error: 'x', errorKo: null, code: 'API_TIMEOUT', failure: 'timeout' });
+    const lost = await passwordActions.prepareOwnPasswordAction(null, form({ currentPassword: 'current-pass' }, null));
+    expect(lost.ok).toBe(false);
+    expect(lost.message).toContain('パスワードは変わっていません');
+    callApi.mockResolvedValue(fail(422, 'CURRENT_PASSWORD_INCORRECT'));
+    expect(await passwordActions.prepareOwnPasswordAction(null, form({ currentPassword: 'wrong' }, null))).toMatchObject({ ok: false, code: 'CURRENT_PASSWORD_INCORRECT' });
+    callApi.mockResolvedValue(ok({ pendingPassword: 'x' }, 200));
+    expect((await passwordActions.prepareOwnPasswordAction(null, form({ currentPassword: 'x' }, null))).ok).toBe(false);
+    expect((await passwordActions.prepareOwnPasswordAction(null, form({ currentPassword: '' }, null))).ok).toBe(false);
+  });
+
+  it('step 2 sends the ticket and the typed password with the session (no Idempotency-Key), keeps the new session and never echoes the password', async () => {
+    const fetchSpy = stubFetch(200, { changed: true, revokedSessionCount: 3 }, [SET_COOKIE]);
+    const result = await passwordActions.confirmOwnPasswordAction(null, step2({ newPassword: ' Abcdefghijklmnopqrstuvwx ' }));
+    expect(result).toMatchObject({ ok: true, settled: true });
+    expect(result.oneTimePassword).toBeUndefined();
     expect(result.message).toContain('ほかの端末のログイン 2 件を切りました');
     const [url, init] = fetchSpy.mock.calls[0] as unknown as [string, RequestInit & { headers: Record<string, string> }];
-    expect(url).toBe('http://api.test/api/me/password');
+    expect(url).toBe('http://api.test/api/me/password/confirm');
     expect(init.method).toBe('POST');
-    expect(JSON.parse(String(init.body))).toEqual({ currentPassword: 'current-pass' });
+    expect(JSON.parse(String(init.body))).toEqual({ confirmToken: TICKET, newPassword: 'Abcdefghijklmnopqrstuvwx' });
     expect(init.headers.cookie).toBe('kanei_mvp_session=old-session-token');
     expect(Object.keys(init.headers).map((name) => name.toLowerCase())).not.toContain('idempotency-key');
     expect(cookieSet).toHaveBeenCalledWith('kanei_mvp_session', 'NEWtokenNEWtokenNEWtokenNEWtokenNEWtoken123', {
@@ -167,34 +191,46 @@ describe('/settings/password', () => {
     });
   });
 
-  it('a wrong current password is shown, and the session cookie is not touched', async () => {
-    stubFetch(422, { code: 'CURRENT_PASSWORD_INCORRECT', error: 'x' });
-    const result = await passwordActions.changeOwnPasswordAction(null, form({ currentPassword: 'wrong' }));
-    expect(result).toMatchObject({ ok: false, code: 'CURRENT_PASSWORD_INCORRECT' });
-    expect(result.message).toContain('いまのパスワードが正しくありません');
-    expect(cookieSet).not.toHaveBeenCalled();
-  });
-
-  it('the lock answer (429) keeps its code; a 200 without a session cookie is not reported as success', async () => {
+  it('step 2 refusals keep their code (mismatch, changed meanwhile, lock) and never touch the cookie; a 200 without a cookie is not success', async () => {
+    stubFetch(422, { code: 'NEW_PASSWORD_MISMATCH', error: 'x' });
+    const mismatch = await passwordActions.confirmOwnPasswordAction(null, step2());
+    expect(mismatch).toMatchObject({ ok: false, code: 'NEW_PASSWORD_MISMATCH' });
+    expect(mismatch.message).toContain('まだ変わっていません');
+    stubFetch(409, { code: 'PASSWORD_CHANGE_TICKET_INVALID', error: 'x' });
+    const stale = await passwordActions.confirmOwnPasswordAction(null, step2());
+    expect(stale).toMatchObject({ ok: false, code: 'PASSWORD_CHANGE_TICKET_INVALID' });
+    expect(stale.message).toContain('別の操作');
+    expect(stale.message).not.toContain('いまのパスワードが正しくありません');
     stubFetch(429, { code: 'LOGIN_TEMPORARILY_LOCKED', retryAfterSeconds: 60 });
-    expect(await passwordActions.changeOwnPasswordAction(null, form({ currentPassword: 'x' }))).toMatchObject({ ok: false, code: 'LOGIN_TEMPORARILY_LOCKED' });
-    stubFetch(200, { oneTimePassword: 'Abcdefghijklmnopqrstuvwx' });
-    expect((await passwordActions.changeOwnPasswordAction(null, form({ currentPassword: 'x' }))).ok).toBe(false);
+    expect(await passwordActions.confirmOwnPasswordAction(null, step2())).toMatchObject({ ok: false, code: 'LOGIN_TEMPORARILY_LOCKED' });
+    stubFetch(200, { changed: true });
+    expect((await passwordActions.confirmOwnPasswordAction(null, step2())).ok).toBe(false);
     expect(cookieSet).not.toHaveBeenCalled();
   });
 
-  it('an empty field or no session never reaches the API', async () => {
+  it('step 2 answer lost: says to check with the password just typed (either password is known to the person)', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw Object.assign(new Error('timeout'), { name: 'TimeoutError' }); }));
+    const lost = await passwordActions.confirmOwnPasswordAction(null, step2());
+    expect(lost).toMatchObject({ ok: false, code: 'OWN_PASSWORD_CONFIRM_UNANSWERED' });
+    expect(lost.message).toContain('いま打ちこんだ新しいパスワードでログインして確かめて');
+    expect(cookieSet).not.toHaveBeenCalled();
+  });
+
+  it('step 2 without the typed password, without the ticket or without a session never reaches the API', async () => {
     const fetchSpy = stubFetch(200, {});
-    expect((await passwordActions.changeOwnPasswordAction(null, form({ currentPassword: '' }))).ok).toBe(false);
+    expect((await passwordActions.confirmOwnPasswordAction(null, step2({ newPassword: '  ' }))).ok).toBe(false);
+    expect((await passwordActions.confirmOwnPasswordAction(null, step2({ confirmToken: '' }))).ok).toBe(false);
     sessionToken.value = null;
-    expect(await passwordActions.changeOwnPasswordAction(null, form({ currentPassword: 'x' }))).toMatchObject({ ok: false, code: 'SESSION_EXPIRED' });
+    expect(await passwordActions.confirmOwnPasswordAction(null, step2())).toMatchObject({ ok: false, code: 'SESSION_EXPIRED' });
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it('the screen asks for the current password (masked, current-password) and shows no password before the answer', async () => {
-    const out = render(<OwnPasswordForm action={passwordActions.changeOwnPasswordAction} />);
+  it('the screen asks for the current password (masked) and shows neither a new password nor step 2 before step 1 answers; every role gets the page', async () => {
+    const out = render(<OwnPasswordForm prepare={passwordActions.prepareOwnPasswordAction} confirm={passwordActions.confirmOwnPasswordAction} />);
     expect(out).toMatch(/<input[^>]*name="currentPassword"[^>]*type="password"[^>]*autoComplete="current-password"|<input[^>]*type="password"[^>]*name="currentPassword"/i);
+    expect(out).toContain('data-own-password-step="1"');
     expect(out).not.toContain('data-own-password-new');
+    expect(out).not.toContain('data-own-password-step="2"');
     for (const role of ['admin', 'staff', 'viewer', 'auditor']) {
       session.user = { id: `u-${role}`, role };
       const page = render(await passwordPage.default());

@@ -16,6 +16,8 @@ export interface ActionState {
   changedId?: string | null | undefined;
   /** P7 users: a generated password, shown once next to the submit that created it. */
   oneTimePassword?: string | null | undefined;
+  /** p7/seven fix1: the own-password change's step-2 ticket (step 1 shows a password not yet in effect). */
+  confirmToken?: string | null | undefined;
   /**
    * P0 review H1: the API answered this refusal itself (a 4xx it decided), so
    * the submit is over and the next one is a new request with a new
