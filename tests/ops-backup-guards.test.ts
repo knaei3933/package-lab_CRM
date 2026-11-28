@@ -330,6 +330,12 @@ describe('restore-verification early TMPDIR length check (D4)', () => {
  */
 describe('no write of the password to any file, seen by the kernel (strace)', () => {
   const MARKER = 'guardmarker7f3a9c';
+  /** A port-1 URL for `database` whose password is the marker (set through URL, so no credential URL is written out here). */
+  const markedUrl = (database: string) => {
+    const url = new URL(`postgresql://kanei_guard@127.0.0.1:1/${database}`);
+    url.password = MARKER;
+    return url.toString();
+  };
   const restoreScript = process.env.RESTORE_SCRIPT ?? path.join(process.cwd(), 'scripts/restore-verification.sh');
   function traced(c: Case, target: string, env: Record<string, string>) {
     const log = path.join(c.root, 'strace.log');
@@ -362,7 +368,7 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
       HOME: c.root,
       TMPDIR: c.tmp,
       RESTORE_DATABASE_URL: form === 'URL'
-        ? `postgresql://kanei_guard:${MARKER}@127.0.0.1:1/kanei_restore_drill_guard`
+        ? markedUrl('kanei_restore_drill_guard')
         : 'postgresql://kanei_guard@127.0.0.1:1/kanei_restore_drill_guard',
       ...(form === 'PGPASSWORD' ? { PGPASSWORD: MARKER } : {}),
       RESTORE_TARGET_DB: 'kanei_restore_drill_guard',
@@ -399,8 +405,8 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
     await writeFile(c.key, await gpg(maker, ['--armor', '--export', 'guard@test.invalid']), { mode: 0o600 });
     const result = await traced(c, script, {
       PATH: `${bin}:${process.env.PATH ?? ''}`, HOME: c.root, GUARD_CALLS: c.calls,
-      DATABASE_URL: `postgresql://kanei_guard:${MARKER}@127.0.0.1:1/kanei_backup_guard_source`,
-      BACKUP_VERIFY_DATABASE_URL: `postgresql://kanei_guard:${MARKER}@127.0.0.1:1/kanei_backup_verify_guard`,
+      DATABASE_URL: markedUrl('kanei_backup_guard_source'),
+      BACKUP_VERIFY_DATABASE_URL: markedUrl('kanei_backup_verify_guard'),
       DOCUMENT_STORAGE_DIR: c.documents, BACKUP_ROOT: c.primary, BACKUP_SECONDARY_ROOT: c.secondary, BACKUP_STATE_DIR: c.state,
       BACKUP_GPG_PUBLIC_KEY: c.key, BACKUP_GPG_HOMEDIR: c.home, BACKUP_MIN_FREE_MB: '1', TMPDIR: c.tmp, KANEI_PREFLIGHT_TMPDIR: c.tmp
     });
