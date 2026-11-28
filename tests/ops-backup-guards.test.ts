@@ -904,21 +904,30 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
 
   /**
    * fix4 Low-3 (iii): filesHolding sees the case folder only, so a copy of the strace log written next to it (directly in this
-   * process's TMPDIR, or in /dev/shm) was not seen. The files directly in those folders are listed before a traced run; after it,
-   * a NEW file there that holds a needle is a hit. Other test files may make files there at the same time, so a new file without
+   * process's TMPDIR, or in /dev/shm) was not seen. The files directly in those folders are listed (inode, size, mtime) before a
+   * traced run; after it, a file there that is new or was written again (one copy name reused by every traced test) and holds a
+   * needle is a hit. Other test files may make files there at the same time, so a new file without
    * a needle is not one (the marker and the round-trip text are in no other test's files). Unreadable files (another user's) are skipped.
    */
   const OUTSIDE_FOLDERS = [...new Set([tmpdir(), '/dev/shm'])];
+  /** What a file directly in the folder is (inode, size, mtime): a file written again under the same name counts as new. */
+  const identity = (file: string) => {
+    try { const s = statSync(file); return `${s.ino}:${s.size}:${s.mtimeMs}`; } catch { return ''; }
+  };
   async function outsideNames() {
-    const names = new Map<string, Set<string>>();
-    for (const folder of OUTSIDE_FOLDERS) names.set(folder, new Set(await readdir(folder).catch(() => [] as string[])));
+    const names = new Map<string, Map<string, string>>();
+    for (const folder of OUTSIDE_FOLDERS) {
+      const seen = new Map<string, string>();
+      for (const name of await readdir(folder).catch(() => [] as string[])) seen.set(name, identity(path.join(folder, name)));
+      names.set(folder, seen);
+    }
     return names;
   }
-  async function newOutsideFilesHolding(before: Map<string, Set<string>>, needles: string[]) {
+  async function newOutsideFilesHolding(before: Map<string, Map<string, string>>, needles: string[]) {
     const hits: string[] = [];
     for (const folder of OUTSIDE_FOLDERS) {
       for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
-        if (!entry.isFile() || before.get(folder)?.has(entry.name)) continue;
+        if (!entry.isFile() || before.get(folder)?.get(entry.name) === identity(path.join(folder, entry.name))) continue;
         let bytes: Buffer;
         try { bytes = readFileSync(path.join(folder, entry.name)); } catch { continue; }
         if (needles.some(needle => bytes.includes(needle))) hits.push(path.join(folder, entry.name));
@@ -933,6 +942,12 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
     await writeFile(probe, `x ${MARKER} x\n`, { mode: 0o600 });
     try {
       expect(await newOutsideFilesHolding(before, [MARKER])).toEqual([probe]);
+      // the same name written again after a new listing is seen too (a later traced test reusing one copy name)
+      const again = await outsideNames();
+      expect(await newOutsideFilesHolding(again, [MARKER])).toEqual([]);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      await writeFile(probe, `y ${MARKER} y y\n`, { mode: 0o600 });
+      expect(await newOutsideFilesHolding(again, [MARKER])).toEqual([probe]);
     } finally {
       await rm(probe, { force: true });
     }
