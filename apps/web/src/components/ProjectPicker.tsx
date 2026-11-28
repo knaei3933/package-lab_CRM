@@ -1,6 +1,6 @@
 'use client';
 
-import { startTransition, useActionState, useEffect, useState } from 'react';
+import { startTransition, useActionState, useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, KeyboardEvent, PointerEvent } from 'react';
 import type { FormAction } from './ActionForm';
 import { createProjectPickerIntent, MAIN_REGION_ID } from '../lib/project-picker-intent';
@@ -45,6 +45,15 @@ export function ProjectPicker({
     if (intent.settled(state)) document.getElementById(MAIN_REGION_ID)?.focus({ preventScroll: true });
   }, [intent, state]);
 
+  // p7/polish fix 4 (review 4 Low-A, decision (a)): the picker no longer goes through
+  // React's form-action reset (fix 3), so after a refusal put only the header's select
+  // back on the current project — it says which project the screen shows. The typed
+  // 案件ID stays. The node's value is set (no remount), so focus stays where it was.
+  const selectRef = useRef<HTMLSelectElement>(null);
+  useEffect(() => {
+    if (state && !state.ok && selectRef.current) selectRef.current.value = currentProjectId ?? '';
+  }, [state, currentProjectId]);
+
   function submitIfChosen(select: HTMLSelectElement): void {
     if (select.value.length > 0) select.form?.requestSubmit();
   }
@@ -88,6 +97,7 @@ export function ProjectPicker({
               select with the new default (the form resets to the old one after the action). */}
           <select
             key={currentProjectId ?? ''}
+            ref={selectRef}
             name="projectId"
             defaultValue={currentProjectId ?? ''}
             onChange={onChange}
