@@ -1,11 +1,12 @@
 'use client';
 
-import { useActionState, useId, useRef, useState } from 'react';
+import { startTransition, useActionState, useEffect, useId, useRef, useState } from 'react';
 import { ConfirmDialog } from './ConfirmDialog';
 import { ActionForm, type FormAction } from './ActionForm';
 import type { ConfirmOptions } from './form-feedback';
 import type { ActionState } from '../lib/types';
 import { DISPLAY_NAME_MAX } from '@kanei/core/user-input';
+import { shouldResetAfterResult } from '../lib/form-validation';
 
 const ROLES = [
   { value: 'staff', label: '担当者', ko: '담당자' },
@@ -55,13 +56,37 @@ export function PasswordOnce({ password }: { password: string }) {
   );
 }
 
-/** Initial password is part of this form's one server-action answer, not page data. */
+/**
+ * Initial password is part of this form's one server-action answer, not page data.
+ * p7/polish fix 2: React's form-action path resets the form after every result, so a
+ * refusal (「表示名は64文字までです」, a taken login name) emptied what was typed. Like
+ * the shared form shell (review H1), the form dispatches the action itself and resets
+ * only after a success. Before hydration it still posts to the server action.
+ */
 export function UserCreateForm({ action }: { action: FormAction }) {
   const [state, formAction, pending] = useActionState(action, null);
   const password = state?.ok && typeof state.oneTimePassword === 'string' ? state.oneTimePassword : null;
   const displayNameHintId = useId();
+  const formRef = useRef<HTMLFormElement>(null);
+  const resetFor = useRef<typeof state>(null);
+  useEffect(() => {
+    if (!formRef.current || !shouldResetAfterResult(state, resetFor.current)) return;
+    resetFor.current = state;
+    formRef.current.reset();
+  }, [state]);
   return (
-    <form action={formAction} className="p7-users-form" aria-busy={pending}>
+    <form
+      ref={formRef}
+      action={formAction}
+      className="p7-users-form"
+      aria-busy={pending}
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (pending) return;
+        const formData = new FormData(event.currentTarget);
+        startTransition(() => formAction(formData));
+      }}
+    >
       <label className="p7-users-field">
         ログイン名 <Ko>로그인 이름</Ko>
         <input name="username" type="text" required minLength={3} maxLength={64} autoComplete="off" inputMode="email" />
