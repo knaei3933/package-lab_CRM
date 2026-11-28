@@ -141,12 +141,12 @@ function attachRefs(tree: AnyElement): void {
   }
 }
 
-function render(state: unknown, pending: boolean, currentProjectId: string | null = PROJECT_A): AnyElement {
+function render(state: unknown, pending: boolean, currentProjectId: string | null = PROJECT_A, list: typeof choices = choices): AnyElement {
   runtime.index = 0;
   runtime.state = state;
   runtime.pending = pending;
   runtime.effects.length = 0;
-  const tree = ProjectPicker({ action: selectProjectAction, choices, currentProjectId }) as AnyElement;
+  const tree = ProjectPicker({ action: selectProjectAction, choices: list, currentProjectId }) as AnyElement;
   lastTree = tree;
   attachRefs(tree);
   for (const effect of runtime.effects.splice(0)) effect();
@@ -237,6 +237,53 @@ describe('M-1: after a refusal, correcting only the 案件ID and pressing 「切
     idNode.value = PROJECT_C;
     await pressSwitch(render(null, false, null));
     expect(openedIds()).toEqual([PROJECT_A]);
+  });
+});
+
+/**
+ * p7/polish fix 6 (review 6 Low-1): above, the current project is always the first list item,
+ * so a picker that posted the first list item (or anything but the drawn-for project) in the
+ * hidden field passed. Here the current project is the second or the third of three.
+ */
+describe('M-1 when the current project is not the first list item', () => {
+  const three = [
+    { value: PROJECT_A, label: 'CMP-A（合成A）' },
+    { value: PROJECT_B, label: 'CMP-B（合成B）' },
+    { value: PROJECT_C, label: 'CMP-C（合成C）' }
+  ];
+  const positions = [
+    { position: 'second', current: PROJECT_B, typed: PROJECT_C, code: 'CMP-C' },
+    { position: 'third', current: PROJECT_C, typed: PROJECT_A, code: 'CMP-A' }
+  ];
+
+  it.each(positions)('the hidden field names the current project when it is the $position list item', ({ current }) => {
+    const tree = render(null, false, current, three);
+    expect(hiddenOf(tree).map((e) => [e.props.name, e.props.value])).toEqual([[PICKER_FIELD, current]]);
+  });
+
+  it.each(positions)('current project = the $position list item: refusal, then only the 案件ID corrected → the typed project opens', async ({ current, typed, code }) => {
+    selectNode.value = current;
+    const before = render(null, false, current, three);
+    selectNode.value = '';
+    idNode.value = UNKNOWN;
+    const refusal = await pressSwitch(before);
+    expect(refusal).toMatchObject({ ok: false, message: NOT_FOUND });
+    render(null, true, current, three);
+    const refused = render(refusal, false, current, three);
+    // the select is back on the current project (not the first list item), the typed id stays
+    expect(selectNode.value).toBe(current);
+    expect(idNode.value).toBe(UNKNOWN);
+
+    idNode.value = typed;
+    await pressSwitch(refused);
+    const posted = runtime.dispatched[runtime.dispatched.length - 1] as FormData;
+    expect(posted.get(PICKER_FIELD)).toBe(current);
+    expect(posted.get('projectId')).toBe(current);
+    expect(posted.get('directProjectId')).toBe(typed);
+    expect(openedIds()).toEqual([UNKNOWN, typed]);
+    expect(redirect).toHaveBeenCalledTimes(1);
+    expect(redirect).toHaveBeenCalledWith(`/p/${code}`);
+    expect(cookiesSet).toEqual([['kanei_web_project', typed], ['kanei_web_last_project', code]]);
   });
 });
 
