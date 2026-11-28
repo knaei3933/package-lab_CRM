@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { link, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -850,7 +851,8 @@ function readTrace(lines: string[], marker: string) {
 }
 
 describe('no write of the password to any file, seen by the kernel (strace)', () => {
-  const MARKER = 'guardmarker7f3a9c';
+  // fix6 Low-2: this run's own marker (pid and a random nonce), so another run sharing TMPDIR never writes the same one
+  const MARKER = `guardmarker7f3a9c-${process.pid}-${randomBytes(8).toString('hex')}`;
   /** A port-1 URL for `database` whose password is the marker (set through URL, so no credential URL is written out here). */
   const markedUrl = (database: string) => {
     const url = new URL(`postgresql://kanei_guard@127.0.0.1:1/${database}`);
@@ -1073,6 +1075,28 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
       await rm(inCwd, { force: true });
     }
     expect(await newOutsideFilesHolding(before, [MARKER])).toEqual([]);
+  });
+
+  /**
+   * fix6 Low-2: the marker was one constant, so another run of this file sharing TMPDIR (whose visibility test writes the marker
+   * into TMPDIR) made this run's look outside see a "copy". The marker is now this run's own (pid and a random nonce); a file
+   * holding another run's marker (the constant of before, or one of another pid and nonce) is not a hit.
+   */
+  it('does not count a file holding another run\'s marker in TMPDIR as a copy: the marker is this run\'s own (fix6 Low-2)', async () => {
+    const legacy = 'guardmarker7f3a9c';
+    expect(MARKER, 'the marker names this process and a nonce').toMatch(new RegExp(`^${legacy}-${process.pid}-[0-9a-f]{16}$`));
+    const before = await outsideNames();
+    const sub = path.join(tmpdir(), `kbg-low2-${process.pid}-${Date.now()}`);
+    const neighbour = path.join(sub, 'inner', 'copy.log');
+    const own = path.join(sub, 'own.log');
+    try {
+      await mkdir(path.join(sub, 'inner'), { recursive: true, mode: 0o700 });
+      await writeFile(neighbour, `x ${legacy} x\ny ${legacy}-${process.pid + 1}-${'0'.repeat(16)} y\n`, { mode: 0o600 });
+      await writeFile(own, `x ${MARKER} x\n`, { mode: 0o600 });
+      expect(await newOutsideFilesHolding(before, [MARKER]), 'only the file with this run\'s own marker').toEqual([own]);
+    } finally {
+      await rm(sub, { recursive: true, force: true });
+    }
   });
 
   for (const form of ['PGPASSWORD', 'URL'] as const) {
