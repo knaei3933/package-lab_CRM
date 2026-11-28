@@ -1,8 +1,8 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { link, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -984,51 +984,100 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
    * [folder, depth]: tmpdir() down to depth 3 (tmpdir()/a/b/file), the cwd down to depth 2 (not into node_modules, .git, .next),
    * /dev/shm directly, and /tmp directly when tmpdir() is not /tmp. Symbolic links are not followed. Only files that are new or
    * were written again between the two listings are opened, and only to look for the test's own needles: a file that cannot be
-   * read or is larger than OUTSIDE_MAX_BYTES is skipped, and nothing of any file's content is printed (a hit is its path).
+   * read is skipped (one larger than 32 MiB was too, until fix6 Low-3), and nothing of any file's content is printed (a hit is its path).
    */
-  const OUTSIDE_MAX_BYTES = 32 * 1024 * 1024;
-  const OUTSIDE_SKIPPED_FOLDERS = new Set(['node_modules', '.git', '.next']);
-  const OUTSIDE_ROOTS: Array<[string, number]> = (() => {
-    const roots = new Map<string, number>();
-    const add = (folder: string, depth: number) => roots.set(path.resolve(folder), Math.max(depth, roots.get(path.resolve(folder)) ?? 0));
-    add(tmpdir(), 3);
-    add(process.cwd(), 2);
+  /**
+   * fix6 Low-3: the look still missed a copy four levels down in tmpdir(), one in tmpdir()/.git (the skipped names applied to every
+   * root), one larger than 32 MiB (skipped), and one in /var/tmp or directly in the home folder. Now: tmpdir() is listed to any
+   * depth, with a cap on the number of files (OUTSIDE_MAX_FILES; reaching it fails the test with the reason, it is not a silent
+   * stop); node_modules / .git / .next are skipped under the cwd only; /var/tmp and os.homedir() are listed directly, like /dev/shm
+   * (and /tmp when tmpdir() is elsewhere). A folder that is a root of its own is listed by that root only. A file of any size is read
+   * from the start in chunks (up to its size when listed) until a needle is found. Only new or rewritten files are opened, only to
+   * look for this run's own needles, and nothing of any file's content is printed or logged (a hit is its path).
+   */
+  const OUTSIDE_CHUNK_BYTES = 1024 * 1024;
+  const OUTSIDE_MAX_FILES = 200_000;
+  const CWD_SKIPPED_FOLDERS = new Set(['node_modules', '.git', '.next']);
+  type OutsideRoot = { folder: string; depth: number; skip: Set<string> };
+  const OUTSIDE_ROOTS: OutsideRoot[] = (() => {
+    const roots = new Map<string, OutsideRoot>();
+    const add = (where: string, depth: number, skip = new Set<string>()) => {
+      const folder = path.resolve(where);
+      const had = roots.get(folder);
+      // the same folder twice: the wider look wins (the deeper depth, and only the names both skip)
+      roots.set(folder, had
+        ? { folder, depth: Math.max(had.depth, depth), skip: new Set([...had.skip].filter(name => skip.has(name))) }
+        : { folder, depth, skip });
+    };
+    add(tmpdir(), Number.POSITIVE_INFINITY);
+    add(process.cwd(), 2, CWD_SKIPPED_FOLDERS);
     add('/dev/shm', 1);
+    add('/var/tmp', 1);
+    add(homedir(), 1);
     if (path.resolve(tmpdir()) !== '/tmp') add('/tmp', 1);
-    return [...roots];
+    return [...roots.values()];
   })();
   /** What a file is (inode, size, mtime): a file written again under the same name counts as new. */
   const identity = (file: string) => {
     try { const s = statSync(file); return `${s.ino}:${s.size}:${s.mtimeMs}`; } catch { return ''; }
   };
-  /** The regular files under `folder`, `depth` levels down (1 = directly in it). Unreadable folders are skipped. */
-  async function filesUnder(folder: string, depth: number, into: Set<string>) {
-    for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
-      const full = path.join(folder, entry.name);
-      if (entry.isFile()) into.add(full);
-      else if (entry.isDirectory() && depth > 1 && !OUTSIDE_SKIPPED_FOLDERS.has(entry.name)) await filesUnder(full, depth - 1, into);
-    }
-    return into;
-  }
-  async function outsideFiles() {
+  /** The regular files of the roots (symbolic links are not followed; unreadable folders are skipped). Throws past `maxFiles`. */
+  async function collectOutsideFiles(roots: OutsideRoot[], maxFiles = OUTSIDE_MAX_FILES) {
     const files = new Set<string>();
-    for (const [folder, depth] of OUTSIDE_ROOTS) await filesUnder(folder, depth, files);
+    const rootFolders = new Set(roots.map(root => root.folder));
+    const walk = async (root: OutsideRoot, folder: string, depth: number): Promise<void> => {
+      for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
+        const full = path.join(folder, entry.name);
+        if (entry.isFile()) {
+          files.add(full);
+          if (files.size > maxFiles) {
+            throw new Error(`the look outside the case folder found more than ${maxFiles} files (in ${root.folder}); `
+              + 'run with a TMPDIR of this run\'s own so that every new file can be looked at');
+          }
+        } else if (entry.isDirectory() && depth > 1 && !root.skip.has(entry.name) && !rootFolders.has(full)) {
+          await walk(root, full, depth - 1);
+        }
+      }
+    };
+    for (const root of roots) await walk(root, root.folder, root.depth);
     return files;
   }
   async function outsideNames() {
     const names = new Map<string, string>();
-    for (const file of await outsideFiles()) names.set(file, identity(file));
+    for (const file of await collectOutsideFiles(OUTSIDE_ROOTS)) names.set(file, identity(file));
     return names;
+  }
+  /** True when the file holds one of the needles: read from the start in chunks (with an overlap), up to `size` bytes. */
+  function fileHolds(file: string, size: number, needles: string[]) {
+    const wanted = needles.map(needle => Buffer.from(needle));
+    const overlap = Math.max(...wanted.map(needle => needle.length)) - 1;
+    let descriptor: number;
+    try { descriptor = openSync(file, 'r'); } catch { return false; }
+    try {
+      const buffer = Buffer.alloc(OUTSIDE_CHUNK_BYTES + overlap);
+      let carried = 0;
+      for (let done = 0; done < size;) {
+        let read = 0;
+        try { read = readSync(descriptor, buffer, carried, OUTSIDE_CHUNK_BYTES, null); } catch { return false; }
+        if (read === 0) return false;
+        done += read;
+        const end = carried + read;
+        const window = buffer.subarray(0, end);
+        if (wanted.some(needle => window.includes(needle))) return true;
+        carried = Math.min(overlap, end);
+        buffer.copyWithin(0, end - carried, end);
+      }
+      return false;
+    } finally {
+      closeSync(descriptor);
+    }
   }
   async function newOutsideFilesHolding(before: Map<string, string>, needles: string[]) {
     const hits: string[] = [];
-    for (const file of await outsideFiles()) {
+    for (const file of await collectOutsideFiles(OUTSIDE_ROOTS)) {
       const now = identity(file);
       if (!now || before.get(file) === now) continue;
-      if (Number(now.split(':')[1]) > OUTSIDE_MAX_BYTES) continue;
-      let bytes: Buffer;
-      try { bytes = readFileSync(file); } catch { continue; }
-      if (needles.some(needle => bytes.includes(needle))) hits.push(file);
+      if (fileHolds(file, Number(now.split(':')[1]), needles)) hits.push(file);
     }
     return hits.sort();
   }
@@ -1052,8 +1101,8 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
   });
 
   it('sees a new file holding the marker two and three levels down in TMPDIR and in the cwd, and lists /tmp when TMPDIR is elsewhere (fix5 Low-B)', async () => {
-    const roots = new Map(OUTSIDE_ROOTS);
-    expect(roots.get(path.resolve(tmpdir()))).toBe(3);
+    const roots = new Map(OUTSIDE_ROOTS.map(root => [root.folder, root.depth]));
+    expect(roots.get(path.resolve(tmpdir())) ?? 0, 'tmpdir() at least 3 deep (any depth since fix6 Low-3)').toBeGreaterThanOrEqual(3);
     expect(roots.get(path.resolve(process.cwd())) ?? 0).toBeGreaterThanOrEqual(2);
     expect(roots.get('/dev/shm') ?? 0).toBeGreaterThanOrEqual(1);
     // /tmp is only listed here, not written to: it is no folder of this test's own when TMPDIR points elsewhere
@@ -1075,6 +1124,52 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
       await rm(inCwd, { force: true });
     }
     expect(await newOutsideFilesHolding(before, [MARKER])).toEqual([]);
+  });
+
+  it('sees a new file holding the marker at any depth in TMPDIR, in TMPDIR\'s .git / node_modules / .next, and in a file of any size; lists /var/tmp and the home folder (fix6 Low-3)', async () => {
+    const byFolder = new Map(OUTSIDE_ROOTS.map(root => [root.folder, root]));
+    expect(byFolder.get(path.resolve(tmpdir()))?.depth, 'tmpdir() to any depth').toBe(Number.POSITIVE_INFINITY);
+    expect([...(byFolder.get(path.resolve(tmpdir()))?.skip ?? ['?'])], 'nothing is skipped under tmpdir()').toEqual([]);
+    expect([...(byFolder.get(path.resolve(process.cwd()))?.skip ?? [])].sort(), 'the cwd skips these only').toEqual(['.git', '.next', 'node_modules']);
+    // /var/tmp and the home folder are only listed here, not written to: they are no folders of this test's own
+    for (const folder of ['/var/tmp', homedir(), '/dev/shm']) {
+      expect(byFolder.get(path.resolve(folder))?.depth ?? 0, `${folder} directly`).toBeGreaterThanOrEqual(1);
+    }
+    const before = await outsideNames();
+    const sub = path.join(tmpdir(), `kbg-low3-${process.pid}-${Date.now()}`);
+    const deep = path.join(sub, 'a', 'b', 'c', 'd', 'copy.log');
+    const inGit = path.join(sub, '.git', 'copy.log');
+    const inModules = path.join(sub, 'node_modules', 'pkg', 'copy.log');
+    const inNext = path.join(sub, '.next', 'copy.log');
+    const big = path.join(sub, 'big.log');
+    const straddle = path.join(sub, 'straddle.log');
+    const quiet = path.join(sub, 'a', 'b', 'c', 'd', 'other.log');
+    try {
+      for (const file of [deep, inGit, inModules, inNext]) {
+        await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+        await writeFile(file, `x ${MARKER} x\n`, { mode: 0o600 });
+      }
+      await writeFile(quiet, 'no needle here\n', { mode: 0o600 });
+      // the marker after 33 MiB of zeros, and one split over the first chunk boundary
+      await writeFile(big, Buffer.concat([Buffer.alloc(33 * 1024 * 1024), Buffer.from(` ${MARKER}\n`)]), { mode: 0o600 });
+      await writeFile(straddle, Buffer.concat([Buffer.alloc(OUTSIDE_CHUNK_BYTES - 5), Buffer.from(`${MARKER}\n`)]), { mode: 0o600 });
+      expect(await newOutsideFilesHolding(before, [MARKER])).toEqual([deep, inGit, inModules, inNext, big, straddle].sort());
+    } finally {
+      await rm(sub, { recursive: true, force: true });
+    }
+    expect(await newOutsideFilesHolding(before, [MARKER])).toEqual([]);
+  });
+
+  it('fails with the reason when a root holds more files than the cap, instead of stopping the look quietly (fix6 Low-3)', async () => {
+    const sub = await mkdtemp(path.join(tmpdir(), 'kbg-low3-cap-'));
+    try {
+      for (const name of ['1', '2', '3', '4']) await writeFile(path.join(sub, name), '', { mode: 0o600 });
+      await expect(collectOutsideFiles([{ folder: sub, depth: Number.POSITIVE_INFINITY, skip: new Set() }], 3))
+        .rejects.toThrow(/found more than 3 files \(in .*kbg-low3-cap-.*\); run with a TMPDIR of this run's own/);
+      expect((await collectOutsideFiles([{ folder: sub, depth: Number.POSITIVE_INFINITY, skip: new Set() }], 4)).size).toBe(4);
+    } finally {
+      await rm(sub, { recursive: true, force: true });
+    }
   });
 
   /**
@@ -1140,6 +1235,10 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
     expect(result.traceText).toContain(ROUND_TRIP_TEXT);
     expect(result.traceText).toContain(MARKER);
     expect(await filesHolding(c.root, [MARKER, ROUND_TRIP_TEXT])).toEqual([]);
-    expect(await newOutsideFilesHolding(outsideBefore, [MARKER, ROUND_TRIP_TEXT]), 'no copy of the log next to the case folder (Low-3 iii)').toEqual([]);
+    // outside the case folder, the round trip is looked for as THIS run's own text (its timestamp and the script's pid): the fixed
+    // prefix alone is in files of others too (a shell history, another run's log), which a rewrite would make look new (fix6 Low-3)
+    const ownRoundTrip = result.traceText.match(new RegExp(`${ROUND_TRIP_TEXT} \\d{14} \\d+`))?.[0];
+    expect(ownRoundTrip, 'the round trip text of this run, with its timestamp and pid').toBeDefined();
+    expect(await newOutsideFilesHolding(outsideBefore, [MARKER, ownRoundTrip!]), 'no copy of the log next to the case folder (Low-3 iii)').toEqual([]);
   });
 });
