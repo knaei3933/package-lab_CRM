@@ -414,15 +414,29 @@ describe('backup lock files', () => {
         return { pathPrefix: await foreignOwnerStat(c, '9') };
       }]
     ];
+    // fix4 Low-3 (i): the URLs carry a marker password, which must not reach the alert (nor stdout/stderr) of a refusal.
+    const URL_MARKER = 'lockmarker5e8d21';
+    const markedLockUrl = (database: string) => {
+      const url = new URL(`postgresql://kanei_guard@127.0.0.1:1/${database}`);
+      url.password = URL_MARKER;
+      return url.toString();
+    };
     for (const [label, words, prepare] of SHAPES) {
       it(`refuses ${label} at the run lock with rc 2, alerts once, and writes no last-attempt.json`, async () => {
         const c = await makeCase();
         const lock = path.join(c.state, 'backup.lock');
         const alert = path.join(c.root, 'alert.txt');
         const options = await prepare(c, lock);
-        const result = await runScript(c, { BACKUP_ALERT_CMD: `cat >> ${JSON.stringify(alert)}` }, { ...options, timeoutMs: 15_000 });
+        const result = await runScript(c, {
+          BACKUP_ALERT_CMD: `cat >> ${JSON.stringify(alert)}`,
+          DATABASE_URL: markedLockUrl('kanei_backup_guard_source'),
+          BACKUP_VERIFY_DATABASE_URL: markedLockUrl('kanei_backup_verify_guard')
+        }, { ...options, timeoutMs: 15_000 });
         const line = `refused: ${lock} ${words}`;
         expect(result.code).toBe(2);
+        expect(readFileSync(alert, 'utf8'), 'the alert holds no value of DATABASE_URL (Low-3 i)').not.toContain(URL_MARKER);
+        expect(readFileSync(alert, 'utf8')).not.toContain('kanei_backup_guard_source');
+        expect(result.stderr + result.stdout).not.toContain(URL_MARKER);
         expect(result.stderr).toContain(line);
         expect(result.stdout).not.toContain('backup stage');
         expect(existsSync(path.join(c.state, 'last-attempt.json'))).toBe(false);
@@ -597,6 +611,34 @@ describe('backup verification keyring check', () => {
       expect(await agentsOf(c.home)).toEqual([]);
     });
   }
+
+  // fix4 Low-3 (ii): a run refused quietly because another run uses its TMPDIR ("another backup is using this TMPDIR") must not
+  // stop the keyring agent: that agent may belong to the run that holds the TMPDIR (it is decrypting with it).
+  it('leaves the keyring agent running when the run is refused quietly at the TMPDIR lock (another run may be using it)', async () => {
+    const c = await makeCase({ documents: true });
+    gpgHomes.push(c.home);
+    await new Promise(resolve => execFile('gpg-connect-agent', ['--homedir', c.home, '/bye'], { timeout: 30_000 }, resolve));
+    expect((await agentsOf(c.home)).length, 'an agent of the test keyring runs, as in the run that holds the TMPDIR').toBe(1);
+    const lock = path.join(c.tmp, '.kanei-backup-tmp.lock');
+    await writeFile(lock, '', { mode: 0o600 });
+    const holder = spawn('flock', ['-o', lock, 'sleep', '30'], { detached: true, stdio: 'ignore' });
+    try {
+      let held = false;
+      for (let tenth = 0; tenth < 100 && !held; tenth += 1) {
+        held = await new Promise<boolean>(resolve => execFile('flock', ['-n', lock, 'true'], error => resolve(Boolean(error))));
+        if (!held) await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      expect(held, 'the stand-in run holds the TMPDIR lock').toBe(true);
+      const alert = path.join(c.root, 'alert.txt');
+      const result = await runScript(c, { BACKUP_ALERT_CMD: `cat >> ${JSON.stringify(alert)}` }, { timeoutMs: 15_000 });
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain('another backup is using this TMPDIR');
+      expect(existsSync(alert)).toBe(false);
+      expect((await agentsOf(c.home)).length, 'the agent the other run uses is still running').toBe(1);
+    } finally {
+      try { process.kill(-holder.pid!, 'SIGKILL'); } catch { /* gone */ }
+    }
+  });
 });
 
 /** The pids of the gpg-agent processes whose command line names `home` as --homedir (this test's own keyrings only). */
@@ -860,10 +902,50 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
     return hits;
   }
 
+  /**
+   * fix4 Low-3 (iii): filesHolding sees the case folder only, so a copy of the strace log written next to it (directly in this
+   * process's TMPDIR, or in /dev/shm) was not seen. The files directly in those folders are listed before a traced run; after it,
+   * a NEW file there that holds a needle is a hit. Other test files may make files there at the same time, so a new file without
+   * a needle is not one (the marker and the round-trip text are in no other test's files). Unreadable files (another user's) are skipped.
+   */
+  const OUTSIDE_FOLDERS = [...new Set([tmpdir(), '/dev/shm'])];
+  async function outsideNames() {
+    const names = new Map<string, Set<string>>();
+    for (const folder of OUTSIDE_FOLDERS) names.set(folder, new Set(await readdir(folder).catch(() => [] as string[])));
+    return names;
+  }
+  async function newOutsideFilesHolding(before: Map<string, Set<string>>, needles: string[]) {
+    const hits: string[] = [];
+    for (const folder of OUTSIDE_FOLDERS) {
+      for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
+        if (!entry.isFile() || before.get(folder)?.has(entry.name)) continue;
+        let bytes: Buffer;
+        try { bytes = readFileSync(path.join(folder, entry.name)); } catch { continue; }
+        if (needles.some(needle => bytes.includes(needle))) hits.push(path.join(folder, entry.name));
+      }
+    }
+    return hits;
+  }
+
+  it('sees a new file holding the marker directly in TMPDIR or /dev/shm (the look outside the case folder is not blind)', async () => {
+    const before = await outsideNames();
+    const probe = path.join(tmpdir(), `kbg-outside-probe-${process.pid}-${Date.now()}`);
+    await writeFile(probe, `x ${MARKER} x\n`, { mode: 0o600 });
+    try {
+      expect(await newOutsideFilesHolding(before, [MARKER])).toEqual([probe]);
+    } finally {
+      await rm(probe, { force: true });
+    }
+    expect(await newOutsideFilesHolding(before, [MARKER])).toEqual([]);
+  });
+
   for (const form of ['PGPASSWORD', 'URL'] as const) {
     it(`restore-verification.sh writes the password (given by ${form}) to no file`, async () => {
       const c = await makeCase({ documents: true });
-      const result = await traced(c, restoreScript, await restoreEnv(c, form));
+      const env = await restoreEnv(c, form);
+      const outsideBefore = await outsideNames();
+      const result = await traced(c, restoreScript, env);
+      expect(await newOutsideFilesHolding(outsideBefore, [MARKER]), 'no copy of the log next to the case folder (Low-3 iii)').toEqual([]);
       expect(result.stderr).not.toContain('too long');
       // it got as far as the database stage: it wrote its own connection file, so file writes are seen at all
       expect(result.fileWrites.some(line => line.includes('/connection.tsv>'))).toBe(true);
@@ -882,6 +964,7 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
     await gpg(maker, ['--passphrase', '', '--quick-generate-key', 'Kanei Guard Test <guard@test.invalid>', 'default', 'default', '0']);
     await gpg(c.home, ['--import'], await gpg(maker, ['--armor', '--export-secret-keys', 'guard@test.invalid']));
     await writeFile(c.key, await gpg(maker, ['--armor', '--export', 'guard@test.invalid']), { mode: 0o600 });
+    const outsideBefore = await outsideNames();
     const result = await traced(c, script, {
       PATH: `${bin}:${process.env.PATH ?? ''}`, HOME: c.root, GUARD_CALLS: c.calls,
       DATABASE_URL: markedUrl('kanei_backup_guard_source'),
@@ -897,5 +980,6 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
     expect(result.traceText).toContain(ROUND_TRIP_TEXT);
     expect(result.traceText).toContain(MARKER);
     expect(await filesHolding(c.root, [MARKER, ROUND_TRIP_TEXT])).toEqual([]);
+    expect(await newOutsideFilesHolding(outsideBefore, [MARKER, ROUND_TRIP_TEXT]), 'no copy of the log next to the case folder (Low-3 iii)').toEqual([]);
   });
 });
