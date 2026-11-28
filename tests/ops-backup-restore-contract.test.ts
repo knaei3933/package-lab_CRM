@@ -2,6 +2,16 @@ import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 const backup = readFileSync('scripts/backup-kanei.sh', 'utf8');
+
+/**
+ * True when `statement` stands on a line of its own in `text`: trailing blanks are allowed, and so is a comment, but only after at
+ * least one blank (`EXIT#c` is one word to bash: "invalid signal specification"). Lines end only at "\n" and a "\r" is part of the
+ * line (a CRLF line is `EXIT\r` to bash), so a JS `$` that also matches before "\r" is not used (L-5).
+ */
+function onItsOwnLine(text: string, statement: string): boolean {
+  const pin = new RegExp(`^${statement.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:[ \\t]+#[^\\r]*|[ \\t]*)$`);
+  return text.split('\n').some(line => pin.test(line));
+}
 const restore = readFileSync('scripts/restore-verification.sh', 'utf8');
 const restoreNode = readFileSync('scripts/restore-verification.mjs', 'utf8');
 
@@ -32,18 +42,25 @@ describe('backup/restore operational contract', () => {
     // whole lines, so a commented-out trap does not pass
     for (const line of ["trap cleanup EXIT", "trap 'on_signal 143 SIGTERM' TERM", "trap 'on_signal 130 SIGINT' INT", "trap 'on_signal 129 SIGHUP' HUP"]) {
       // a whole statement on its own line: trailing blanks or a trailing comment are allowed, a leading '#' is not
-      expect(backup, line).toMatch(new RegExp(`^${line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[ \\t]*(?:#.*)?$`, 'm'));
+      expect(onItsOwnLine(backup, line), line).toBe(true);
     }
   });
 
   it('the trap-line pin accepts trailing blanks or a comment and still rejects a commented-out trap', () => {
-    const pin = (line: string) => new RegExp(`^${line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[ \\t]*(?:#.*)?$`, 'm');
     const line = 'trap cleanup EXIT';
-    expect(`x\n${line}\ny`).toMatch(pin(line));
-    expect(`x\n${line}   \ny`).toMatch(pin(line));
-    expect(`x\n${line}  # runs on every exit\ny`).toMatch(pin(line));
-    expect(`x\n# ${line}\ny`).not.toMatch(pin(line));
-    expect(`x\n${line} || true\ny`).not.toMatch(pin(line));
+    expect(onItsOwnLine(`x\n${line}\ny`, line)).toBe(true);
+    expect(onItsOwnLine(`x\n${line}`, line)).toBe(true);
+    expect(onItsOwnLine(`x\n${line}   \ny`, line)).toBe(true);
+    expect(onItsOwnLine(`x\n${line}\t\ny`, line)).toBe(true);
+    expect(onItsOwnLine(`x\n${line}  # runs on every exit\ny`, line)).toBe(true);
+    expect(onItsOwnLine(`x\n${line}\t# runs on every exit\ny`, line)).toBe(true);
+    expect(onItsOwnLine(`x\n# ${line}\ny`, line)).toBe(false);
+    expect(onItsOwnLine(`x\n  ${line}\ny`, line)).toBe(false);
+    expect(onItsOwnLine(`x\n${line} || true\ny`, line)).toBe(false);
+    // L-5: bash reads both of these as a bad signal name and stops with rc 1
+    expect(onItsOwnLine(`x\n${line}#c\ny`, line)).toBe(false);
+    expect(onItsOwnLine(`x\r\n${line}\r\ny\r\n`, line)).toBe(false);
+    expect(onItsOwnLine(`x\n${line} # comment\r\ny`, line)).toBe(false);
   });
 
   it('restores via stdin and libpq environment without a credential URL argument', () => {
