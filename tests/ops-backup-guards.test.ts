@@ -174,6 +174,26 @@ describe('backup lock files', () => {
     });
   }
 
+  // fix3 L-4: an operator who searches the runbook for a lock refusal line finds it, worded as the script prints it.
+  it('lists every lock refusal line of the script in the runbook (§11), with what to do', () => {
+    const source = readFileSync(script, 'utf8');
+    const runbook = readFileSync(path.join(process.cwd(), 'ops/BACKUP_RESTORE_OPERATIONS.md'), 'utf8');
+    const section = runbook.slice(runbook.indexOf('## 11.'));
+    for (const words of ['is a symbolic link', 'is not a regular file', 'changed while it was opened', 'could not be opened for reading', 'is owned by another user']) {
+      for (const lock of ['$state_dir/backup.lock', '$tmp_root/.kanei-backup-tmp.lock']) {
+        expect(source, `${lock} ${words} in the script`).toContain(`"refused: ${lock} ${words}"`);
+      }
+      // one list line per refusal: the line exactly as printed, then "→" and what to do
+      const line = section.split('\n').find(text => text.trimStart().startsWith(`- \`refused: <パス> ${words}\``));
+      expect(line, `"- \`refused: <パス> ${words}\`" in §11`).toBeDefined();
+      expect(line, `what to do for "${words}"`).toMatch(new RegExp(`^\\s*- \`refused: <パス> ${words}\` → \\S`));
+    }
+    for (const words of ['another backup is already running', 'another backup is using this TMPDIR']) {
+      expect(source).toContain(`'${words}'`);
+      expect(section).toContain(`\`${words}\``);
+    }
+  });
+
   // fix3 M-1: a gpg without --homedir uses the runner's ~/.gnupg (fails under ProtectHome=true; its gpg.conf changes the output).
   it('names --homedir "$BACKUP_GPG_HOMEDIR" on every gpg call of the backup script (dump, documents, manifest, keyring checks)', () => {
     const calls = readFileSync(script, 'utf8').split('\n').filter(line => /(^|[\s|(])gpg\s/.test(line) && !/^\s*#/.test(line));

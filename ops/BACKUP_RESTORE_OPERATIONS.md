@@ -156,6 +156,12 @@ BACKUP_ROOT=/... BACKUP_SECONDARY_ROOT=/... BACKUP_STATE_DIR=/... \
 ## 11. 同時実行・スナップショット・停止
 
 - `backup.lock`（`BACKUP_STATE_DIR` 内）を最初に取る。続けて `TMPDIR` 内の `.kanei-backup-tmp.lock` も取る。掃除は `TMPDIR` を単位に作業フォルダを消すため、ロックも同じ単位で持つ（掃除の側を「pid が生きていない・年齢」で絞る案より、実装が単純で、2 つの実行が互いの作業フォルダに触れない保証が強い）。`BACKUP_STATE_DIR` がちがっても `TMPDIR` が同じ後着は、`another backup is using this TMPDIR`・終了コード 2 で断られ、状態・保存先・作業フォルダに何もしない。別の `TMPDIR` を使えば並行できる。ロックのファイル（2 つとも）が別のユーザーの持ち物なら（`TMPDIR` を共有の `/tmp` にしたとき、ほかのユーザーが先に作った場合など）、`refused: <パス> is owned by another user`・終了コード 2 で断る。`TMPDIR` のロックのときは、ほかの断りと同じく失敗として記録し、通知する（静かには断らない）。
+- ロックのファイルの形による断り（どれも終了コード 2、`backup stage` に進まず、状態・保存先・作業フォルダを変えない。`<パス>` は `$BACKUP_STATE_DIR/backup.lock` か `$TMPDIR/.kanei-backup-tmp.lock`）。`TMPDIR` のロックでは `last-attempt.json` に失敗と理由を記録して通知する。`backup.lock` では `BACKUP_ALERT_CMD` へ 1 回だけ通知し（件名 `KANEI backup FAILED <時刻>`、本文に理由と `last-attempt.json was not written`）、`last-attempt.json` は書かない（ロックを持っていないので、走っている実行の記録を上書きしうるため）:
+  - `refused: <パス> is a symbolic link` → だれが link を置いたかを調べる（link の先のファイルは変えていない）。link を消し、ふつうのファイルが無い状態にすれば、次の実行が作りなおす。
+  - `refused: <パス> is not a regular file` → ディレクトリ・FIFO などが置かれている。中身を確かめてから別の場所へ移す（FIFO は開かずに断るので、待ちつづけない）。
+  - `refused: <パス> changed while it was opened` → 確かめてから開くまでのあいだに、パスが別の物に入れかわった。だれかがその場所を書きかえていないか（共有の `/tmp` など）を調べ、そのフォルダを backup service user だけが書ける場所（0700）にする。
+  - `refused: <パス> could not be opened for reading` → service user が読めない（例: mode 0200、持ち主の取りちがえ）。`ls -l` で持ち主と mode を見て、service user の 0600 にもどす。
+  - `refused: <パス> is owned by another user` → ほかのユーザーのファイル。そのユーザーの実行でないかを確かめ、`TMPDIR` なら service user 専用の 0700 のフォルダを使う。
 - ロックを取れなかった後着の説明（以下、同じ `backup.lock` の場合）:ロックを取れなかった後着は、メッセージ `another backup is already running`・終了コード 2 で終わり、他の実行の作業フォルダ・`last-attempt.json`・保存先を何も変えない（作業フォルダも作らない）。SIGKILL 残渣の exact 名の work directory は、ロックを取れた実行だけが消す。
 - 行数の記録と `pg_dump` は同じ時点で行う。1 本の `REPEATABLE READ` トランザクションが `pg_export_snapshot()` を取り、その中で表ごとの行数を数え、`pg_dump --snapshot=<id>` が同じ時点を dump する。dump 中も書き込みは止まらず、数えたあとに入った行で不合格にならない。保持用の接続は成功・失敗・SIGTERM/SIGINT・親の SIGKILL（stdin の EOF）のいずれでも ROLLBACK して閉じ、`idle in transaction` を残さない。
 - パスワードはファイルに書かない。子プロセスの環境変数（`PGPASSWORD`）だけで渡し、argv にも出さない。`restore-verification.sh` と `run-restore-drill.sh` も同じで、`pgpass` 系のファイルは作らない（`PGPASSFILE` を呼び出し側が渡した場合だけ、そのファイルを使う）。
