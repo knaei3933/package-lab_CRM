@@ -364,10 +364,12 @@ describe('backup verification keyring check', () => {
     revoked: CANNOT_ENCRYPT
   };
 
-  /** Fingerprints (primary, then each subkey in order) of `who` in `home`. */
-  async function fingerprints(home: string, who: string) {
+  /** Fingerprint `index` of `who` in `home` (0 = primary, 1 = its first subkey). */
+  async function fingerprint(home: string, who: string, index: 0 | 1) {
     const listing = await gpg(home, ['--with-colons', '--list-keys', who]);
-    return listing.split('\n').filter(line => line.startsWith('fpr:')).map(line => line.split(':')[9]);
+    const found = listing.split('\n').filter(line => line.startsWith('fpr:')).map(line => line.split(':')[9])[index];
+    if (!found) throw new Error(`no fingerprint ${index} for ${who}`);
+    return found;
   }
   /** A new key in its own maker home under this run's TMPDIR folder: ed25519 primary and, unless sign-only, a cv25519 encryption subkey. */
   async function makeKey(c: Case, name: string, shape: 'normal' | 'sign-only' | 'expired') {
@@ -384,7 +386,7 @@ describe('backup verification keyring check', () => {
       // made in 2020 with one day of validity, so both keys are long expired now
       const past = ['--faked-system-time', '20200101T000000!', '--passphrase', ''];
       await gpg(maker, [...past, '--quick-generate-key', uid, 'ed25519', 'sign', '1d']);
-      await gpg(maker, [...past, '--quick-add-key', (await fingerprints(maker, who))[0], 'cv25519', 'encr', '1d']);
+      await gpg(maker, [...past, '--quick-add-key', await fingerprint(maker, who, 0), 'cv25519', 'encr', '1d']);
     }
     return { maker, who };
   }
@@ -397,7 +399,7 @@ describe('backup verification keyring check', () => {
       const { maker, who } = await makeKey(c, 'a', shape);
       if (kind === 'revoked') {
         // the revocation certificate gpg wrote at creation, armed (its BEGIN line carries a ':' so it cannot be imported by accident)
-        const primary = (await fingerprints(maker, who))[0];
+        const primary = await fingerprint(maker, who, 0);
         const certificate = readFileSync(path.join(maker, 'openpgp-revocs.d', `${primary}.rev`), 'utf8').replace(/^:-----BEGIN/m, '-----BEGIN');
         await gpg(maker, ['--import'], certificate);
       }
@@ -414,7 +416,7 @@ describe('backup verification keyring check', () => {
       }
       if (kind === 'stub-primary-no-encryption-secret' || kind === 'encryption-secret-removed') {
         // only the secret of the encryption subkey goes ("fpr!" names that one subkey); its public half stays
-        await gpg(c.home, ['--yes', '--delete-secret-keys', `${(await fingerprints(c.home, who))[1]}!`]);
+        await gpg(c.home, ['--yes', '--delete-secret-keys', `${await fingerprint(c.home, who, 1)}!`]);
       }
     }
     const before = await readdir(c.tmp);
@@ -536,9 +538,9 @@ const WATCHED_PATH = /^\/(?!dev\/(?!shm\/|mqueue\/))/;
 const WRITE_CALL = /^(?:\[pid\s+)?\d*\]?\s*(write|writev|pwrite64|pwritev2?)\((\d+)<([^>]*)>, (.*)$/;
 const COPY_CALL = /^(?:\[pid\s+)?\d*\]?\s*(sendfile|splice|copy_file_range)\((.*)$/;
 /** Descriptor -> path notes in argument order, e.g. `5</home/x/out>` -> '/home/x/out'. */
-const descriptorPaths = (args: string) => [...args.matchAll(/\b\d+<([^>]*)>/g)].map(match => match[1]);
+const descriptorPaths = (args: string) => [...args.matchAll(/\b\d+<([^>]*)>/g)].map(match => match[1] ?? '');
 /** Every quoted (C-escaped) string of the call, joined: a write's buffer, or a writev's iov_base pieces in order. */
-const quotedBytes = (args: string) => [...args.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map(match => match[1]).join('');
+const quotedBytes = (args: string) => [...args.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map(match => match[1] ?? '').join('');
 
 /**
  * Reads an strace log: the watched file writes, the bytes written to each file joined in call order (a marker written in two or
@@ -550,17 +552,17 @@ function readTrace(lines: string[], marker: string) {
   const bytesByFile = new Map<string, string>();
   const copies: { call: string; destination: string; line: string }[] = [];
   for (const line of lines) {
-    const write = WRITE_CALL.exec(line);
-    if (write && WATCHED_PATH.test(write[3])) {
+    const [, , , file = '', args = ''] = WRITE_CALL.exec(line) ?? [];
+    if (file && WATCHED_PATH.test(file)) {
       fileWrites.push(line);
-      bytesByFile.set(write[3], (bytesByFile.get(write[3]) ?? '') + quotedBytes(write[4]));
+      bytesByFile.set(file, (bytesByFile.get(file) ?? '') + quotedBytes(args));
       continue;
     }
-    const copy = COPY_CALL.exec(line);
-    if (copy) {
+    const [, call = '', copyArgs = ''] = COPY_CALL.exec(line) ?? [];
+    if (call) {
       // sendfile(out, in, ...) names the destination first; splice(in, off, out, ...) and copy_file_range(in, off, out, ...) third
-      const destination = descriptorPaths(copy[2])[copy[1] === 'sendfile' ? 0 : 1];
-      if (destination !== undefined && WATCHED_PATH.test(destination)) copies.push({ call: copy[1], destination, line });
+      const destination = descriptorPaths(copyArgs)[call === 'sendfile' ? 0 : 1];
+      if (destination !== undefined && WATCHED_PATH.test(destination)) copies.push({ call, destination, line });
     }
   }
   const marked = [...bytesByFile].filter(([, bytes]) => bytes.includes(marker)).map(([file]) => file);
