@@ -253,6 +253,59 @@ describe('/settings/password (two steps)', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it('fix2 N-4: every sentence of both steps has its Korean, and the screen shows it to a Korean-display user (refusals through FormResult)', async () => {
+    const { OwnPasswordSteps } = await import('../apps/web/src/components/OwnPasswordForm.js');
+    const { describeApiFailure } = await import('../apps/web/src/lib/error-dictionary.js');
+    const dict = (code: string) => describeApiFailure({ status: 422, code, apiMessage: null });
+    const hangul = /[가-힣]/;
+    // The actions' own sentences.
+    const own: Array<Awaited<ReturnType<typeof passwordActions.prepareOwnPasswordAction>>> = [];
+    own.push(await passwordActions.prepareOwnPasswordAction(null, form({ currentPassword: '' }, null)));
+    callApi.mockResolvedValue({ ok: false, status: 0, data: null, error: 'x', errorKo: null, code: 'API_TIMEOUT', failure: 'timeout' });
+    own.push(await passwordActions.prepareOwnPasswordAction(null, form({ currentPassword: 'p' }, null)));
+    callApi.mockResolvedValue(ok({ pendingPassword: 'x' }, 200));
+    own.push(await passwordActions.prepareOwnPasswordAction(null, form({ currentPassword: 'p' }, null)));
+    callApi.mockResolvedValue(ok({ pendingPassword: 'Abcdefghijklmnopqrstuvwx', confirmToken: TICKET }, 200));
+    const prepared = await passwordActions.prepareOwnPasswordAction(null, form({ currentPassword: 'p' }, null));
+    own.push(prepared);
+    own.push(await passwordActions.confirmOwnPasswordAction(null, step2({ newPassword: ' ' })));
+    own.push(await passwordActions.confirmOwnPasswordAction(null, step2({ confirmToken: '' })));
+    vi.stubGlobal('fetch', vi.fn(async () => { throw Object.assign(new Error('timeout'), { name: 'TimeoutError' }); }));
+    own.push(await passwordActions.confirmOwnPasswordAction(null, step2()));
+    stubFetch(200, { changed: true });
+    own.push(await passwordActions.confirmOwnPasswordAction(null, step2()));
+    stubFetch(200, { changed: true, revokedSessionCount: 3 }, [SET_COOKIE]);
+    const switched = await passwordActions.confirmOwnPasswordAction(null, step2());
+    own.push(switched);
+    stubFetch(200, { changed: true }, [SET_COOKIE]);
+    own.push(await passwordActions.confirmOwnPasswordAction(null, step2()));
+    sessionToken.value = null;
+    own.push(await passwordActions.confirmOwnPasswordAction(null, step2()));
+    for (const state of own) expect(state.messageKo, state.message).toMatch(hangul);
+    expect(switched.messageKo).toContain('2건');
+    // The API's refusals keep the dictionary's Korean.
+    sessionToken.value = 'old-session-token';
+    stubFetch(422, { code: 'NEW_PASSWORD_MISMATCH', error: 'x' });
+    const mismatch = await passwordActions.confirmOwnPasswordAction(null, step2());
+    expect(mismatch.messageKo).toBe(dict('NEW_PASSWORD_MISMATCH').messageKo);
+    const wrong = { ok: false, message: dict('CURRENT_PASSWORD_INCORRECT').message, messageKo: dict('CURRENT_PASSWORD_INCORRECT').messageKo, code: 'CURRENT_PASSWORD_INCORRECT' };
+    // The screen: Korean shown with showKorean, not without.
+    const draw = (showKorean: boolean, states: { prepared: typeof prepared | null; confirmed: typeof prepared | null }) => renderToStaticMarkup(
+      <RenderedContextProvider value={{ projectId: '', showKorean }}>
+        <OwnPasswordSteps prepared={states.prepared} confirmed={states.confirmed} prepareAction={() => undefined} confirmAction={() => undefined} preparing={false} confirming={false} />
+      </RenderedContextProvider>
+    );
+    const ko = (s: string | null | undefined) => String(s);
+    expect(draw(true, { prepared: wrong, confirmed: null })).toContain(ko(wrong.messageKo));
+    expect(draw(false, { prepared: wrong, confirmed: null })).not.toContain(ko(wrong.messageKo));
+    expect(draw(true, { prepared, confirmed: null })).toContain(ko(prepared.messageKo));
+    expect(draw(true, { prepared, confirmed: mismatch })).toContain(ko(mismatch.messageKo));
+    expect(draw(true, { prepared, confirmed: switched })).toContain(ko(switched.messageKo));
+    expect(draw(false, { prepared, confirmed: switched })).not.toContain(ko(switched.messageKo));
+    // The refusal lines are the shared FormResult (alert region), as on the other forms.
+    expect(draw(true, { prepared: wrong, confirmed: null })).toContain('form-result--error');
+  });
+
   it('the screen asks for the current password (masked) and shows neither a new password nor step 2 before step 1 answers; every role gets the page', async () => {
     const out = render(<OwnPasswordForm prepare={passwordActions.prepareOwnPasswordAction} confirm={passwordActions.confirmOwnPasswordAction} />);
     expect(out).toMatch(/<input[^>]*name="currentPassword"[^>]*type="password"[^>]*autoComplete="current-password"|<input[^>]*type="password"[^>]*name="currentPassword"/i);
