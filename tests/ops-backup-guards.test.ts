@@ -929,36 +929,63 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
 
   /**
    * fix4 Low-3 (iii): filesHolding sees the case folder only, so a copy of the strace log written next to it (directly in this
-   * process's TMPDIR, or in /dev/shm) was not seen. The files directly in those folders are listed (inode, size, mtime) before a
+   * process's TMPDIR, or in /dev/shm) was not seen. The files in the folders below (fix5 Low-B) are listed (inode, size, mtime) before a
    * traced run; after it, a file there that is new or was written again (one copy name reused by every traced test) and holds a
    * needle is a hit. Other test files may make files there at the same time, so a new file without
    * a needle is not one (the marker and the round-trip text are in no other test's files). Unreadable files (another user's) are skipped.
    */
-  const OUTSIDE_FOLDERS = [...new Set([tmpdir(), '/dev/shm'])];
-  /** What a file directly in the folder is (inode, size, mtime): a file written again under the same name counts as new. */
+  /**
+   * fix5 Low-B: the look went only one level deep (folders skipped) and saw neither the cwd nor, with TMPDIR elsewhere, /tmp. Now
+   * [folder, depth]: tmpdir() down to depth 3 (tmpdir()/a/b/file), the cwd down to depth 2 (not into node_modules, .git, .next),
+   * /dev/shm directly, and /tmp directly when tmpdir() is not /tmp. Symbolic links are not followed. Only files that are new or
+   * were written again between the two listings are opened, and only to look for the test's own needles: a file that cannot be
+   * read or is larger than OUTSIDE_MAX_BYTES is skipped, and nothing of any file's content is printed (a hit is its path).
+   */
+  const OUTSIDE_MAX_BYTES = 32 * 1024 * 1024;
+  const OUTSIDE_SKIPPED_FOLDERS = new Set(['node_modules', '.git', '.next']);
+  const OUTSIDE_ROOTS: Array<[string, number]> = (() => {
+    const roots = new Map<string, number>();
+    const add = (folder: string, depth: number) => roots.set(path.resolve(folder), Math.max(depth, roots.get(path.resolve(folder)) ?? 0));
+    add(tmpdir(), 3);
+    add(process.cwd(), 2);
+    add('/dev/shm', 1);
+    if (path.resolve(tmpdir()) !== '/tmp') add('/tmp', 1);
+    return [...roots];
+  })();
+  /** What a file is (inode, size, mtime): a file written again under the same name counts as new. */
   const identity = (file: string) => {
     try { const s = statSync(file); return `${s.ino}:${s.size}:${s.mtimeMs}`; } catch { return ''; }
   };
-  async function outsideNames() {
-    const names = new Map<string, Map<string, string>>();
-    for (const folder of OUTSIDE_FOLDERS) {
-      const seen = new Map<string, string>();
-      for (const name of await readdir(folder).catch(() => [] as string[])) seen.set(name, identity(path.join(folder, name)));
-      names.set(folder, seen);
+  /** The regular files under `folder`, `depth` levels down (1 = directly in it). Unreadable folders are skipped. */
+  async function filesUnder(folder: string, depth: number, into: Set<string>) {
+    for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
+      const full = path.join(folder, entry.name);
+      if (entry.isFile()) into.add(full);
+      else if (entry.isDirectory() && depth > 1 && !OUTSIDE_SKIPPED_FOLDERS.has(entry.name)) await filesUnder(full, depth - 1, into);
     }
+    return into;
+  }
+  async function outsideFiles() {
+    const files = new Set<string>();
+    for (const [folder, depth] of OUTSIDE_ROOTS) await filesUnder(folder, depth, files);
+    return files;
+  }
+  async function outsideNames() {
+    const names = new Map<string, string>();
+    for (const file of await outsideFiles()) names.set(file, identity(file));
     return names;
   }
-  async function newOutsideFilesHolding(before: Map<string, Map<string, string>>, needles: string[]) {
+  async function newOutsideFilesHolding(before: Map<string, string>, needles: string[]) {
     const hits: string[] = [];
-    for (const folder of OUTSIDE_FOLDERS) {
-      for (const entry of await readdir(folder, { withFileTypes: true }).catch(() => [])) {
-        if (!entry.isFile() || before.get(folder)?.get(entry.name) === identity(path.join(folder, entry.name))) continue;
-        let bytes: Buffer;
-        try { bytes = readFileSync(path.join(folder, entry.name)); } catch { continue; }
-        if (needles.some(needle => bytes.includes(needle))) hits.push(path.join(folder, entry.name));
-      }
+    for (const file of await outsideFiles()) {
+      const now = identity(file);
+      if (!now || before.get(file) === now) continue;
+      if (Number(now.split(':')[1]) > OUTSIDE_MAX_BYTES) continue;
+      let bytes: Buffer;
+      try { bytes = readFileSync(file); } catch { continue; }
+      if (needles.some(needle => bytes.includes(needle))) hits.push(file);
     }
-    return hits;
+    return hits.sort();
   }
 
   it('sees a new file holding the marker directly in TMPDIR or /dev/shm (the look outside the case folder is not blind)', async () => {
@@ -975,6 +1002,32 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
       expect(await newOutsideFilesHolding(again, [MARKER])).toEqual([probe]);
     } finally {
       await rm(probe, { force: true });
+    }
+    expect(await newOutsideFilesHolding(before, [MARKER])).toEqual([]);
+  });
+
+  it('sees a new file holding the marker two and three levels down in TMPDIR and in the cwd, and lists /tmp when TMPDIR is elsewhere (fix5 Low-B)', async () => {
+    const roots = new Map(OUTSIDE_ROOTS);
+    expect(roots.get(path.resolve(tmpdir()))).toBe(3);
+    expect(roots.get(path.resolve(process.cwd())) ?? 0).toBeGreaterThanOrEqual(2);
+    expect(roots.get('/dev/shm') ?? 0).toBeGreaterThanOrEqual(1);
+    // /tmp is only listed here, not written to: it is no folder of this test's own when TMPDIR points elsewhere
+    expect(roots.get('/tmp') ?? 0, '/tmp directly, also when TMPDIR is not /tmp').toBeGreaterThanOrEqual(1);
+    const before = await outsideNames();
+    const tag = `kbg-low-b-${process.pid}-${Date.now()}`;
+    const sub = path.join(tmpdir(), tag);
+    const two = path.join(sub, 'copy.log');
+    const three = path.join(sub, 'inner', 'copy.log');
+    const quiet = path.join(sub, 'inner', 'other.log');
+    const inCwd = path.join(process.cwd(), `${tag}.log`);
+    try {
+      await mkdir(path.join(sub, 'inner'), { recursive: true, mode: 0o700 });
+      for (const file of [two, three, inCwd]) await writeFile(file, `x ${MARKER} x\n`, { mode: 0o600 });
+      await writeFile(quiet, 'no needle here\n', { mode: 0o600 });
+      expect(await newOutsideFilesHolding(before, [MARKER])).toEqual([two, three, inCwd].sort());
+    } finally {
+      await rm(sub, { recursive: true, force: true });
+      await rm(inCwd, { force: true });
     }
     expect(await newOutsideFilesHolding(before, [MARKER])).toEqual([]);
   });
