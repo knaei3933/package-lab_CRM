@@ -482,9 +482,11 @@ Targets that are admin, self-deactivation, and physical deletion are not support
 |---|---|---|---|
 | `USER_NOT_FOUND` | 404 | 利用者が見つかりません | 停止済み・再開済み・パスワード出しなおし・役割変更の対象が有効な staff/viewer/auditor でない |
 | `USER_LOGIN_NAME_EXISTS` | 409 | このログイン名はすでに使われています。別のログイン名を入力してください | 大文字・小文字を区別しないで同じとみなす。`POST /api/users` |
-| `USER_ONE_TIME_KEY_FORBIDDEN` | 400 | はじめのパスワードは一度だけ表示します。画面からもう一度新しい操作として送ってください | `POST /api/users`・`POST /api/users/:userId/password-reset`・`POST /api/me/password`（p7/seven）に `Idempotency-Key` を付けた |
+| `USER_ONE_TIME_KEY_FORBIDDEN` | 400 | はじめのパスワードは一度だけ表示します。画面からもう一度新しい操作として送ってください | `POST /api/users`・`POST /api/users/:userId/password-reset`・`POST /api/me/password`・`POST /api/me/password/confirm`（p7/seven）に `Idempotency-Key` を付けた |
 | `CURRENT_PASSWORD_REQUIRED` | 422 | いまのパスワードを入力してください | p7/seven: `POST /api/me/password` の `currentPassword` が無い・空・文字列でない・1024 文字より長い（`field: currentPassword`） |
 | `CURRENT_PASSWORD_INCORRECT` | 422 | いまのパスワードが正しくありません | p7/seven: `POST /api/me/password` のいまのパスワードがちがう。ログインのロックと同じく `LOGIN_FAILED` 1 件に数える（5 件で `LOGIN_TEMPORARILY_LOCKED` 429） |
+| `NEW_PASSWORD_MISMATCH` | 422 | 打ちこんだ新しいパスワードが、表示したものと合いません。パスワードはまだ変わっていません | p7/seven fix1: `POST /api/me/password/confirm` で打ち返した新しいパスワードが、1 段めで見せたものとちがう（`field: newPassword`）。ロックには数えない |
+| `PASSWORD_CHANGE_TICKET_INVALID` | 409 | この切りかえは使えません。パスワードがこの間に別の操作で変わったか、切りかえの期限が切れました | p7/seven fix1: `POST /api/me/password/confirm` の `confirmToken` が、いまのパスワードのハッシュで確かめられない（別のタブの切りかえ・出しなおしで先に変わった、形がちがう）か、10 分の期限が切れた（`reason: changed_or_invalid` / `expired`、`field: confirmToken`） |
 | `USER_ADMIN_TARGET_FORBIDDEN` | 422 | 代表者の停止・役割変更はこの画面では行えません | 対象が admin。admin の追加・昇格・降格の道は P7 では作らない |
 | `USER_SELF_DEACTIVATION_FORBIDDEN` | 422 | 自分自身は停止できません | 呼び出した代表が自分を `deactivate` しようとした |
 | `USER_INACTIVE` | 422 | 停止中の利用者は、再開してからパスワードを出しなおせます | 停止中の対象に対する `password-reset` |

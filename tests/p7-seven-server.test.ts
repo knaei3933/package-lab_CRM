@@ -16,6 +16,7 @@ import { createApp } from '../apps/api/src/app.js';
 import { issueToken, SESSION_COOKIE, sessionTokenHashForRole } from '../apps/api/src/auth.js';
 import { loginGuardIdentity, LOGIN_FAILURE_LIMIT } from '../apps/api/src/login-guard.js';
 import { hashPassword } from '../apps/api/src/password.js';
+import { checkOwnPasswordTicket, issueOwnPasswordTicket } from '../apps/api/src/own-password.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
 // The shared test database, or this batch's own scratch database (same schema, ledger 35).
@@ -53,6 +54,14 @@ async function request(cookie: string | null, method: string, url: string, body?
 const as = (role: Role | null) => (role ? tokens[role] : null);
 const createSeven = (role: Role | null, body: unknown, key?: string) => request(as(role), 'POST', '/api/partner-accounts/seven', body, key);
 const changePassword = (cookie: string | null, body: unknown) => request(cookie, 'POST', '/api/me/password', body, null);
+const confirmPassword = (cookie: string | null, body: unknown) => request(cookie, 'POST', '/api/me/password/confirm', body, null);
+/** Both steps: step 1 with the current password, step 2 typing back the shown password. */
+async function changeOwnPassword(cookie: string | null, currentPassword: string) {
+  const prepared = await changePassword(cookie, { currentPassword });
+  expect(prepared.status, prepared.text).toBe(200);
+  const confirmed = await confirmPassword(cookie, { confirmToken: prepared.body.confirmToken, newPassword: prepared.body.pendingPassword });
+  return { prepared, confirmed, password: prepared.body.pendingPassword as string };
+}
 const login = (role: Role, password: string) => request(null, 'POST', '/api/auth/login', { username: usernames[role], password }, null);
 
 async function newSession(role: Role): Promise<string> {
@@ -218,6 +227,24 @@ describe('POST /api/partner-accounts/seven (セブン化学, once)', () => {
     expect(await sevenRows()).toHaveLength(0);
   });
 
+  it('L-6 (B1): only a soft-deleted セブン化学 left — a registration with another name is 201 (a deleted row is not "already registered")', async () => {
+    expect((await createSeven('admin', SEVEN)).status).toBe(201);
+    await pool.query("update accounts set deleted_at = now() where role = 'seven'");
+    const again = await createSeven('admin', { name: '合成セブン化学（登録しなおし）' });
+    expect(again.status, again.text).toBe(201);
+    expect((await sevenRows()).filter((row) => row.name === '合成セブン化学（登録しなおし）')).toHaveLength(1);
+  });
+
+  it('L-4: the same name as a soft-deleted セブン化学 is 409 PARTNER_ACCOUNT_DUPLICATE (field name) saying it was deleted, not SEVEN_ACCOUNT_EXISTS', async () => {
+    expect((await createSeven('admin', SEVEN)).status).toBe(201);
+    await pool.query("update accounts set deleted_at = now() where role = 'seven'");
+    const refused = await createSeven('admin', { name: SEVEN.name });
+    expect(refused.status, refused.text).toBe(409);
+    expect(refused.body).toMatchObject({ code: 'PARTNER_ACCOUNT_DUPLICATE', field: 'name' });
+    expect(refused.body.error).toContain('削除');
+    expect(await sevenAudits()).toHaveLength(1);
+  });
+
   it('creation only: the existing edit / stop routes still refuse a セブン化学 row (404), its name and state stay', async () => {
     const created = await createSeven('admin', SEVEN);
     const identity = await request(tokens.admin, 'PATCH', `/api/partner-accounts/${created.body.id}/identity`, { name: '別の名前', externalCode: null });
@@ -245,39 +272,161 @@ describe('POST /api/partner-accounts/seven (セブン化学, once)', () => {
   });
 });
 
-describe('POST /api/me/password (own password)', () => {
+describe('POST /api/me/password + /confirm (own password, two steps)', () => {
   beforeEach(resetDatabase);
 
-  it.each(ROLES)('%s: changes their own password — old one dead, new one logs in, the answer carries a fresh session', async (role) => {
-    const answer = await changePassword(tokens[role], { currentPassword: startPassword(role) });
-    expect(answer.status, answer.text).toBe(200);
-    expect(answer.headers.get('cache-control')).toBe('private, no-store');
-    const fresh = answer.body.oneTimePassword as string;
-    expect(fresh).toMatch(/^[A-Za-z0-9_-]{24}$/);
-    const cookie = sessionCookieOf(answer.headers);
+  it.each(ROLES)('%s: step 1 shows a new password that is not in effect yet; step 2 switches — old one dead, new one logs in, a fresh session', async (role) => {
+    const hash = await storedHash(role);
+    const prepared = await changePassword(tokens[role], { currentPassword: startPassword(role) });
+    expect(prepared.status, prepared.text).toBe(200);
+    expect(prepared.headers.get('cache-control')).toBe('private, no-store');
+    expect(prepared.body).toMatchObject({ inEffect: false });
+    expect(prepared.body.pendingPassword).toMatch(/^[A-Za-z0-9_-]{24}$/);
+    expect(sessionCookieOf(prepared.headers)).toBeNull();
+    // Step 1 writes nothing: the hash, the sessions and the audit stay as they were.
+    expect(await storedHash(role)).toBe(hash);
+    expect((await request(tokens[role], 'GET', '/api/me')).status).toBe(200);
+    expect((await login(role, startPassword(role))).status).toBe(201);
+    expect(await auditCount()).toBe(0);
+    const confirmed = await confirmPassword(tokens[role], { confirmToken: prepared.body.confirmToken, newPassword: ` ${prepared.body.pendingPassword} ` });
+    expect(confirmed.status, confirmed.text).toBe(200);
+    expect(confirmed.headers.get('cache-control')).toBe('private, no-store');
+    expect(confirmed.body).toMatchObject({ changed: true });
+    expect(JSON.stringify(confirmed.body)).not.toContain(prepared.body.pendingPassword);
+    const cookie = sessionCookieOf(confirmed.headers);
     expect(cookie).not.toBeNull();
     expect(cookie).not.toBe(tokens[role]);
     expect((await request(cookie, 'GET', '/api/me')).status).toBe(200);
+    expect((await request(tokens[role], 'GET', '/api/me')).status).toBe(401);
     expect((await login(role, startPassword(role))).status).toBe(401);
-    expect((await login(role, fresh)).status).toBe(201);
+    expect((await login(role, prepared.body.pendingPassword)).status).toBe(201);
+  });
+
+  it('M-1: when step 1 is answered but the answer is lost, nothing has changed — the person still logs in with the password they know', async () => {
+    const prepared = await changePassword(tokens.admin, { currentPassword: startPassword('admin') });
+    expect(prepared.status).toBe(200);
+    // (the answer never reaches the person: step 2 is never sent)
+    expect((await login('admin', startPassword('admin'))).status).toBe(201);
+    expect((await login('admin', prepared.body.pendingPassword)).status).toBe(401);
+    expect(Number((await pool.query("select count(*)::int as n from audit_events where action = 'USER_PASSWORD_CHANGED'")).rows[0].n)).toBe(0);
+  });
+
+  it('step 2 with a typed value that is not the shown one: 422 NEW_PASSWORD_MISMATCH, nothing changes, not counted by the lock; the right value then works', async () => {
+    const hash = await storedHash('staff');
+    const prepared = await changePassword(tokens.staff, { currentPassword: startPassword('staff') });
+    for (let n = 0; n < LOGIN_FAILURE_LIMIT + 1; n += 1) {
+      const refused = await confirmPassword(tokens.staff, { confirmToken: prepared.body.confirmToken, newPassword: `typo-${n}` });
+      expect(refused.status, refused.text).toBe(422);
+      expect(refused.body).toMatchObject({ code: 'NEW_PASSWORD_MISMATCH', field: 'newPassword' });
+    }
+    expect(await storedHash('staff')).toBe(hash);
+    expect(Number((await pool.query("select count(*)::int as n from audit_events where action = 'LOGIN_FAILED'")).rows[0].n)).toBe(0);
+    const confirmed = await confirmPassword(tokens.staff, { confirmToken: prepared.body.confirmToken, newPassword: prepared.body.pendingPassword });
+    expect(confirmed.status, confirmed.text).toBe(200);
+  });
+
+  it('a ticket works once: a second confirmation with it is 409 PASSWORD_CHANGE_TICKET_INVALID and the new password stays', async () => {
+    const { prepared, confirmed, password } = await changeOwnPassword(tokens.viewer, startPassword('viewer'));
+    expect(confirmed.status).toBe(200);
+    const fresh = sessionCookieOf(confirmed.headers);
+    const again = await confirmPassword(fresh, { confirmToken: prepared.body.confirmToken, newPassword: password });
+    expect(again.status, again.text).toBe(409);
+    expect(again.body).toMatchObject({ code: 'PASSWORD_CHANGE_TICKET_INVALID', reason: 'changed_or_invalid' });
+    expect((await login('viewer', password)).status).toBe(201);
+  });
+
+  it('L-6 (A2): two tabs prepare and both confirm — one switches (200), the other is told the password changed meanwhile (409, not "wrong current password"), and the returned password logs in', async () => {
+    const tabA = await changePassword(tokens.auditor, { currentPassword: startPassword('auditor') });
+    const otherTab = await newSession('auditor');
+    const tabB = await changePassword(otherTab, { currentPassword: startPassword('auditor') });
+    const answers = await Promise.all([
+      confirmPassword(tokens.auditor, { confirmToken: tabA.body.confirmToken, newPassword: tabA.body.pendingPassword }),
+      confirmPassword(otherTab, { confirmToken: tabB.body.confirmToken, newPassword: tabB.body.pendingPassword })
+    ]);
+    expect(answers.map((answer) => answer.status).sort()).toEqual([200, 409]);
+    const loser = answers.find((answer) => answer.status === 409)!;
+    expect(loser.body.code).toBe('PASSWORD_CHANGE_TICKET_INVALID');
+    expect(loser.body.error).toContain('別の操作');
+    const winner = answers[0]!.status === 200 ? tabA : tabB;
+    expect((await login('auditor', winner.body.pendingPassword)).status).toBe(201);
+    expect(Number((await pool.query("select count(*)::int as n from audit_events where action = 'USER_PASSWORD_CHANGED'")).rows[0].n)).toBe(1);
+  });
+
+  it('L-6 (A2, deterministic): a password changed by another transaction while the switch waits for the row is seen under the lock — 409, that change stays', async () => {
+    const prepared = await changePassword(tokens.staff, { currentPassword: startPassword('staff') });
+    const otherHash = await hashPassword('p7seven-other-transaction-pass');
+    const other = await pool.connect();
+    try {
+      await other.query('begin');
+      await other.query('update users set password_hash = $1 where id = $2', [otherHash, ids.staff]);
+      let settled = false;
+      const pending = confirmPassword(tokens.staff, { confirmToken: prepared.body.confirmToken, newPassword: prepared.body.pendingPassword })
+        .finally(() => { settled = true; });
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      expect(settled, 'the switch must wait for the user row').toBe(false);
+      await other.query('commit');
+      const answer = await pending;
+      expect(answer.status, answer.text).toBe(409);
+      expect(answer.body.code).toBe('PASSWORD_CHANGE_TICKET_INVALID');
+    } finally {
+      await other.query('rollback').catch(() => undefined);
+      other.release();
+    }
+    expect(await storedHash('staff')).toBe(otherHash);
+  });
+
+  it('a ticket is bound to its person, its exact shape and its 10 minutes', async () => {
+    const prepared = await changePassword(tokens.admin, { currentPassword: startPassword('admin') });
+    const ticket: string = prepared.body.confirmToken;
+    // Another person's session cannot use it.
+    const foreign = await confirmPassword(tokens.staff, { confirmToken: ticket, newPassword: prepared.body.pendingPassword });
+    expect(foreign.status).toBe(409);
+    // Any edited part (here the expiry pushed later) no longer verifies.
+    const parts = ticket.split('.');
+    parts[2] = String(Number(parts[2]) + 3_600_000);
+    expect((await confirmPassword(tokens.admin, { confirmToken: parts.join('.'), newPassword: prepared.body.pendingPassword })).status).toBe(409);
+    expect((await confirmPassword(tokens.admin, { confirmToken: 'v1.not.a.ticket', newPassword: prepared.body.pendingPassword })).status).toBe(409);
+    expect((await login('admin', startPassword('admin'))).status).toBe(201);
+    const now = new Date('2026-11-28T00:00:00Z');
+    const made = issueOwnPasswordTicket({ userId: ids.admin, currentHash: 'scrypt:a:b', newPassword: 'p', now });
+    const at = (ms: number) => checkOwnPasswordTicket(made.ticket, { userId: ids.admin, currentHash: 'scrypt:a:b', typedPassword: 'p', now: new Date(now.getTime() + ms) });
+    expect(at(10 * 60 * 1000 - 1)).toEqual({ ok: true });
+    expect(at(10 * 60 * 1000)).toEqual({ ok: false, reason: 'expired' });
+    expect(checkOwnPasswordTicket(made.ticket, { userId: ids.admin, currentHash: 'scrypt:a:c', typedPassword: 'p', now })).toEqual({ ok: false, reason: 'stale' });
+    expect(made.ticket).not.toContain('scrypt');
   });
 
   it('cuts every other session of the person (and the one that asked); other people keep theirs', async () => {
     const second = await newSession('staff');
     const third = await newSession('staff');
-    const answer = await changePassword(tokens.staff, { currentPassword: startPassword('staff') });
-    expect(answer.status).toBe(200);
-    expect(answer.body.revokedSessionCount).toBe(3);
+    const { confirmed } = await changeOwnPassword(tokens.staff, startPassword('staff'));
+    expect(confirmed.status).toBe(200);
+    expect(confirmed.body.revokedSessionCount).toBe(3);
     for (const token of [tokens.staff, second, third]) expect((await request(token, 'GET', '/api/me')).status).toBe(401);
-    expect((await request(sessionCookieOf(answer.headers), 'GET', '/api/me')).status).toBe(200);
+    expect((await request(sessionCookieOf(confirmed.headers), 'GET', '/api/me')).status).toBe(200);
     for (const role of ['admin', 'viewer', 'auditor'] as const) expect((await request(tokens[role], 'GET', '/api/me')).status, role).toBe(200);
   });
 
-  it('a wrong current password is 422 CURRENT_PASSWORD_INCORRECT, changes nothing, and is one LOGIN_FAILED row of the login lock', async () => {
+  it('L-5: the count of cut logins (answer and audit) counts only sessions that were still valid; expired ones are revoked but not counted', async () => {
+    for (let n = 1; n <= 3; n += 1) {
+      const { tokenHash } = issueToken();
+      await db.insert(sessions).values({ id: uuidv7(), userId: ids.viewer, tokenHash, expiresAt: new Date(Date.now() - n * 86_400_000) });
+    }
+    const { confirmed } = await changeOwnPassword(tokens.viewer, startPassword('viewer'));
+    expect(confirmed.status).toBe(200);
+    expect(confirmed.body.revokedSessionCount).toBe(1);
+    const { rows } = await pool.query("select after_state from audit_events where action = 'USER_PASSWORD_CHANGED'");
+    expect(rows[0].after_state.revokedSessionCount).toBe(1);
+    // Every old row is revoked (the expired ones too); only the fresh session is open.
+    expect(Number((await pool.query('select count(*)::int as n from sessions where user_id = $1 and revoked_at is null', [ids.viewer])).rows[0].n)).toBe(1);
+  });
+
+  it('a wrong current password (step 1) is 422 CURRENT_PASSWORD_INCORRECT, changes nothing, and is one LOGIN_FAILED row of the login lock', async () => {
     const hash = await storedHash('viewer');
     const refused = await changePassword(tokens.viewer, { currentPassword: 'not-the-password' });
     expect(refused.status, refused.text).toBe(422);
     expect(refused.body).toMatchObject({ code: 'CURRENT_PASSWORD_INCORRECT', field: 'currentPassword' });
+    expect(refused.body.confirmToken).toBeUndefined();
     expect(await storedHash('viewer')).toBe(hash);
     expect((await request(tokens.viewer, 'GET', '/api/me')).status).toBe(200);
     const { rows } = await pool.query("select entity_type, entity_id, after_state, request_metadata from audit_events where action = 'LOGIN_FAILED'");
@@ -290,7 +439,8 @@ describe('POST /api/me/password (own password)', () => {
     expect(JSON.stringify(rows)).not.toContain('not-the-password');
   });
 
-  it(`after ${LOGIN_FAILURE_LIMIT} wrong current passwords the change is locked (429) even with the right one, and so is the login — the same count`, async () => {
+  it(`after ${LOGIN_FAILURE_LIMIT} wrong current passwords both steps are locked (429) even with the right values, and so is the login — the same count`, async () => {
+    const early = await changePassword(tokens.auditor, { currentPassword: startPassword('auditor') });
     for (let n = 0; n < LOGIN_FAILURE_LIMIT; n += 1) {
       expect((await changePassword(tokens.auditor, { currentPassword: `wrong-${n}` })).status).toBe(422);
     }
@@ -299,19 +449,20 @@ describe('POST /api/me/password (own password)', () => {
     expect(locked.status, locked.text).toBe(429);
     expect(locked.body.code).toBe('LOGIN_TEMPORARILY_LOCKED');
     expect(locked.body.retryAfterSeconds).toBeGreaterThan(0);
+    const lockedConfirm = await confirmPassword(tokens.auditor, { confirmToken: early.body.confirmToken, newPassword: early.body.pendingPassword });
+    expect(lockedConfirm.status).toBe(429);
     expect(await storedHash('auditor')).toBe(hash);
-    const loginLocked = await login('auditor', startPassword('auditor'));
-    expect(loginLocked.status).toBe(429);
+    expect((await login('auditor', startPassword('auditor'))).status).toBe(429);
     // Login failures count for the change as well (one bucket).
     await resetDatabase();
     for (let n = 0; n < LOGIN_FAILURE_LIMIT; n += 1) expect((await login('staff', `wrong-${n}`)).status).toBe(401);
     expect((await changePassword(tokens.staff, { currentPassword: startPassword('staff') })).status).toBe(429);
   });
 
-  it('the audit row holds neither the old nor the new password nor any hash, and there is exactly one', async () => {
+  it('the audit row holds neither the old nor the new password nor any hash, and there is exactly one (written by step 2 only)', async () => {
     const before = await storedHash('admin');
-    const answer = await changePassword(tokens.admin, { currentPassword: startPassword('admin') });
-    expect(answer.status).toBe(200);
+    const { confirmed, password } = await changeOwnPassword(tokens.admin, startPassword('admin'));
+    expect(confirmed.status).toBe(200);
     const after = await storedHash('admin');
     expect(after).not.toBe(before);
     const { rows } = await pool.query("select action, entity_type, entity_id, actor_user_id, project_id, before_state, after_state, request_metadata from audit_events where action = 'USER_PASSWORD_CHANGED'");
@@ -321,39 +472,48 @@ describe('POST /api/me/password (own password)', () => {
       after_state: { id: ids.admin, passwordChanged: true, revokedSessionCount: 1 }, request_metadata: { operation: 'auth:password_change' }
     });
     const everything = JSON.stringify((await pool.query('select * from audit_events')).rows);
-    for (const secret of [startPassword('admin'), answer.body.oneTimePassword, before, after, 'scrypt:']) expect(everything).not.toContain(secret);
+    for (const secret of [startPassword('admin'), password, before, after, 'scrypt:']) expect(everything).not.toContain(secret);
   });
 
-  it('no other person: a target in the body is refused 422 and both passwords stay; there is no route with a user id', async () => {
+  it('no other person: a target in the body is refused 422 on both steps and both passwords stay; no route takes a user id', async () => {
     const staffHash = await storedHash('staff');
     const adminHash = await storedHash('admin');
     const refused = await changePassword(tokens.admin, { currentPassword: startPassword('admin'), userId: ids.staff });
     expect(refused.status).toBe(422);
+    const prepared = await changePassword(tokens.admin, { currentPassword: startPassword('admin') });
+    expect((await confirmPassword(tokens.admin, { confirmToken: prepared.body.confirmToken, newPassword: prepared.body.pendingPassword, userId: ids.staff })).status).toBe(422);
     expect(await storedHash('staff')).toBe(staffHash);
     expect(await storedHash('admin')).toBe(adminHash);
-    // Another person's current password does not change mine or theirs either.
-    const wrongPerson = await changePassword(tokens.admin, { currentPassword: startPassword('staff') });
-    expect(wrongPerson.status).toBe(422);
-    expect(await storedHash('staff')).toBe(staffHash);
+    // Another person's current password does not prepare anything either.
+    expect((await changePassword(tokens.admin, { currentPassword: startPassword('staff') })).status).toBe(422);
     expect((await request(tokens.admin, 'POST', `/api/me/password/${ids.staff}`, { currentPassword: startPassword('admin') }, null)).status).toBe(404);
   });
 
-  it('request shapes: no session 401, an Idempotency-Key 400 USER_ONE_TIME_KEY_FORBIDDEN, no / empty current password 422 — none changes the hash', async () => {
+  it('request shapes: no session 401, an Idempotency-Key 400 USER_ONE_TIME_KEY_FORBIDDEN (both steps), no / empty values 422 / 409 — none changes the hash', async () => {
     const hash = await storedHash('staff');
     expect((await changePassword(null, { currentPassword: startPassword('staff') })).status).toBe(401);
+    expect((await confirmPassword(null, { confirmToken: 'x', newPassword: 'y' })).status).toBe(401);
     const keyed = await request(tokens.staff, 'POST', '/api/me/password', { currentPassword: startPassword('staff') }, `p7seven-${tag()}`);
     expect(keyed.status).toBe(400);
     expect(keyed.body.code).toBe('USER_ONE_TIME_KEY_FORBIDDEN');
+    const keyedConfirm = await request(tokens.staff, 'POST', '/api/me/password/confirm', { confirmToken: 'x', newPassword: 'y' }, `p7seven-${tag()}`);
+    expect(keyedConfirm.body.code).toBe('USER_ONE_TIME_KEY_FORBIDDEN');
     for (const body of [{}, { currentPassword: '' }, { currentPassword: 12345 }, 'not json']) {
       const refused = await changePassword(tokens.staff, body);
       expect(refused.status, JSON.stringify(body)).toBe(422);
     }
+    const prepared = await changePassword(tokens.staff, { currentPassword: startPassword('staff') });
+    expect((await confirmPassword(tokens.staff, { confirmToken: prepared.body.confirmToken })).body.code).toBe('NEW_PASSWORD_MISMATCH');
+    expect((await confirmPassword(tokens.staff, { newPassword: prepared.body.pendingPassword })).body.code).toBe('PASSWORD_CHANGE_TICKET_INVALID');
+    expect((await confirmPassword(tokens.staff, 'not json')).status).toBe(422);
     expect(await storedHash('staff')).toBe(hash);
     expect(Number((await pool.query("select count(*)::int as n from audit_events where action = 'LOGIN_FAILED'")).rows[0].n)).toBe(0);
   });
 
-  it('a stopped person cannot change (their sessions are already cut: 401)', async () => {
+  it('a stopped person cannot change (their sessions are already cut: 401 on both steps)', async () => {
+    const prepared = await changePassword(tokens.viewer, { currentPassword: startPassword('viewer') });
     await pool.query('update users set is_active = false where id = $1', [ids.viewer]);
     expect((await changePassword(tokens.viewer, { currentPassword: startPassword('viewer') })).status).toBe(401);
+    expect((await confirmPassword(tokens.viewer, { confirmToken: prepared.body.confirmToken, newPassword: prepared.body.pendingPassword })).status).toBe(401);
   });
 });

@@ -339,7 +339,11 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
       // The unique constraints stay the last defence (external_code, (name, role)).
       if (postgresCode(error) === '23505') {
         const constraint = String((error as { cause?: { constraint?: string } }).cause?.constraint ?? (error as { constraint?: string }).constraint ?? '');
-        return /external_code/.test(constraint) ? { duplicateCode: true as const } : { exists: true as const };
+        if (/external_code/.test(constraint)) return { duplicateCode: true as const };
+        // fix1 (L-4): (name, role) is unique over soft-deleted rows too. No live セブン化学 was found under
+        // the lock, so this is a deleted row with the same name — say that, not "already registered".
+        if (constraint === 'accounts_active_role_name_unique') return { duplicateDeletedName: true as const };
+        return { exists: true as const };
       }
       throw error;
     });
@@ -351,6 +355,13 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
     }
     if ('duplicateCode' in outcome) {
       return reply(context, { error: 'この取引先コードはすでに使われています', code: 'PARTNER_ACCOUNT_DUPLICATE', field: 'externalCode' }, 409);
+    }
+    if ('duplicateDeletedName' in outcome) {
+      return reply(context, {
+        error: '同じ名前のセブン化学が過去に登録され、削除されています。別の名前で登録してください',
+        code: 'PARTNER_ACCOUNT_DUPLICATE',
+        field: 'name'
+      }, 409);
     }
     const { row } = outcome;
     return reply(context, {

@@ -166,6 +166,7 @@ import {
   type DocumentContentCheck
 } from './document-storage.js';
 import { generateInitialPassword, hashPassword, verifyPassword } from './password.js';
+import { checkOwnPasswordTicket, issueOwnPasswordTicket } from './own-password.js';
 import {
   LOGIN_FAILURE_LIMIT,
   LOGIN_FAILURE_WINDOW_MS,
@@ -296,6 +297,7 @@ function decodeFilmOrderCursor(value: string): FilmOrderCursor | null {
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 /** p7/seven: the signed-in person's own password change. */
 const OWN_PASSWORD_PATH = '/api/me/password';
+const OWN_PASSWORD_CONFIRM_PATH = '/api/me/password/confirm';
 // A syntactically valid scrypt record for the fixed decoy password. It is not
 // an account credential and cannot authenticate; verification is only timing
 // filler for unknown usernames.
@@ -1043,7 +1045,7 @@ export function createApp({
     // Authentication and role errors still take their normal path, without
     // filling the idempotency store.
     // p7/seven: the own-password change answers a new one-time password too; the route itself refuses the key.
-    if (context.req.path === OWN_PASSWORD_PATH) return next();
+    if (context.req.path === OWN_PASSWORD_PATH || context.req.path === OWN_PASSWORD_CONFIRM_PATH) return next();
     if (/^\/api\/users(?:\/[^/]+)?\/(?:password-reset)?$/.test(context.req.path) || context.req.path === '/api/users') {
       const user = await getSessionUser(context.req.raw, db);
       if (user && canPerform(toActor(user), 'user_account:manage', 'F1').allowed) {
@@ -1439,52 +1441,76 @@ export function createApp({
 
   /**
    * p7/seven (BOOTSTRAP_ADMIN.md オーナー判断まち 1): the signed-in person changes their OWN password.
-   * Every role (admin・staff・viewer・auditor) uses this one path; there is no target id, so no one
+   * Every role (admin・staff・viewer・auditor) uses these paths; there is no target id, so no one
    * changes another person's password here (the representative's reset of others stays
    * POST /api/users/:id/password-reset).
    *
-   * - body `{ currentPassword }` only (any other key → 422): the current password is always checked;
-   * - the new password follows the existing rule of every password in this system: the server makes
-   *   it (generateInitialPassword, 24 characters) and shows it once in this answer — never cached
-   *   (no Idempotency-Key: 400 USER_ONE_TIME_KEY_FORBIDDEN; Cache-Control private, no-store);
-   * - a wrong current password is a LOGIN_FAILED row of the login lock for (login name, client
-   *   address) — the same count, window and lock as the login (loginGuardGate); while locked → 429;
+   * fix1 (p7-seven-accept1 M-1, owner decision 2 (a)): two steps, so a lost answer never leaves a
+   * password nobody knows (see own-password.ts for the ticket).
+   *
+   * Step 1 — POST /api/me/password `{ currentPassword }`:
+   * - the current password is checked; a wrong one is a LOGIN_FAILED row of the login lock for
+   *   (login name, client address) — the same count, window and lock as the login (loginGuardGate);
+   *   while locked → 429. This is the only step that counts;
+   * - the new password follows the rule of every password in this system: the server makes it
+   *   (generateInitialPassword, 24 characters) and shows it once — but it is NOT in effect yet:
+   *   nothing is written (no hash, no session change, no audit row). The answer carries a ticket
+   *   (10 minutes) for step 2.
+   * Step 2 — POST /api/me/password/confirm `{ confirmToken, newPassword }`:
+   * - the person types the new password back; the lock is checked (429 while locked) but a typing
+   *   mistake is not counted (the ticket already proves the current password);
+   * - under the user row lock, the ticket is checked against the hash stored NOW: a password changed
+   *   meanwhile (another tab's confirm, a reset) → 409 PASSWORD_CHANGE_TICKET_INVALID, a typed value
+   *   that is not the shown one → 422 NEW_PASSWORD_MISMATCH;
    * - on success, in one transaction: the hash, every session of this person revoked (this one too),
-   *   and one USER_PASSWORD_CHANGED audit row holding neither the password nor any hash; then a new
-   *   session is issued like the login does (new token, new cookie) — the session that asked does not
-   *   survive the change, the browser that asked continues on the fresh one.
+   *   one USER_PASSWORD_CHANGED audit row (no value, no hash; revokedSessionCount counts the sessions
+   *   that were still valid), and a new session issued like the login (new token, new cookie).
+   * Neither step takes an Idempotency-Key (400 USER_ONE_TIME_KEY_FORBIDDEN): step 1 answers a
+   * password and step 2 a cookie, which a replay must never repeat. Both answers: private, no-store.
    */
-  app.post(OWN_PASSWORD_PATH, async (context) => {
+  async function ownPasswordCaller(context: Context<AuthContext>, allowedKeys: readonly string[]) {
     context.header('Cache-Control', 'private, no-store');
     const user = await getSessionUser(context.req.raw, db);
-    if (!user) return context.json({ error: '認証が必要です', code: 'AUTH_REQUIRED' }, 401);
+    if (!user) return { ok: false as const, response: context.json({ error: '認証が必要です', code: 'AUTH_REQUIRED' }, 401) };
     if (context.req.header('Idempotency-Key') !== undefined) {
-      return context.json({ error: ERROR_MESSAGES_JA.USER_ONE_TIME_KEY_FORBIDDEN!, code: 'USER_ONE_TIME_KEY_FORBIDDEN' }, 400);
+      return { ok: false as const, response: context.json({ error: ERROR_MESSAGES_JA.USER_ONE_TIME_KEY_FORBIDDEN!, code: 'USER_ONE_TIME_KEY_FORBIDDEN' }, 400) };
     }
     const body = await context.req.json().catch(() => null) as Record<string, unknown> | null;
-    if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some((key) => key !== 'currentPassword')) {
-      return context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED', field: 'body' }, 422);
-    }
-    const current = body.currentPassword;
-    if (typeof current !== 'string' || current.length === 0 || current.length > 1024) {
-      return context.json({ error: ERROR_MESSAGES_JA.CURRENT_PASSWORD_REQUIRED!, code: 'CURRENT_PASSWORD_REQUIRED', field: 'currentPassword' }, 422);
+    if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some((key) => !allowedKeys.includes(key))) {
+      return { ok: false as const, response: context.json({ error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED', field: 'body' }, 422) };
     }
     const [self] = await db.select({ username: users.username, passwordHash: users.passwordHash })
       .from(users).where(eq(users.id, user.id)).limit(1);
-    if (!self) return context.json({ error: '認証が必要です', code: 'AUTH_REQUIRED' }, 401);
-    const credentialMatches = await verifyPassword(current, self.passwordHash);
+    if (!self) return { ok: false as const, response: context.json({ error: '認証が必要です', code: 'AUTH_REQUIRED' }, 401) };
     const client = clientAddress(context, trustedProxyCidrs);
     const remoteAddress = client.address;
-    const enforceSourceLimit = client.source === 'forwarded' && trustedProxyConfigured;
-    const guardEntityId = loginGuardIdentity(self.username, remoteAddress);
-    const sourceEntityId = loginGuardSourceEntity(remoteAddress);
-    const newPassword = generateInitialPassword();
-    const newHash = await hashPassword(newPassword);
-    const { token, tokenHash } = issueToken();
+    return {
+      ok: true as const, user, body, self, remoteAddress,
+      guard: {
+        enforceSourceLimit: client.source === 'forwarded' && trustedProxyConfigured,
+        sourceEntityId: loginGuardSourceEntity(remoteAddress),
+        guardEntityId: loginGuardIdentity(self.username, remoteAddress),
+        remoteAddress
+      }
+    };
+  }
+
+  function ownPasswordLocked(context: Context<AuthContext>, retryAfterSeconds: number) {
+    context.header('Retry-After', String(retryAfterSeconds));
+    return context.json({ error: '試行回数が多いため、しばらくしてから再試行してください', code: 'LOGIN_TEMPORARILY_LOCKED', retryAfterSeconds }, 429);
+  }
+
+  app.post(OWN_PASSWORD_PATH, async (context) => {
+    const caller = await ownPasswordCaller(context, ['currentPassword']);
+    if (!caller.ok) return caller.response;
+    const current = caller.body.currentPassword;
+    if (typeof current !== 'string' || current.length === 0 || current.length > 1024) {
+      return context.json({ error: ERROR_MESSAGES_JA.CURRENT_PASSWORD_REQUIRED!, code: 'CURRENT_PASSWORD_REQUIRED', field: 'currentPassword' }, 422);
+    }
+    const credentialMatches = await verifyPassword(current, caller.self.passwordHash);
     const now = new Date();
-    const expiresAt = new Date(now.getTime() + SESSION_TTL_MS);
     const outcome = await db.transaction(async (tx) => {
-      const gate = await loginGuardGate(tx, { enforceSourceLimit, sourceEntityId, guardEntityId, remoteAddress, now });
+      const gate = await loginGuardGate(tx, { ...caller.guard, now });
       if (gate.locked) return { outcome: 'locked' as const, retryAfterSeconds: gate.retryAfterSeconds };
       if (!credentialMatches) {
         await recordAuditEvent(tx, {
@@ -1492,7 +1518,7 @@ export function createApp({
           actorUserId: null,
           action: 'LOGIN_FAILED',
           entityType: 'login_guard',
-          entityId: guardEntityId,
+          entityId: caller.guard.guardEntityId,
           beforeState: null,
           afterState: {
             reason: 'invalid_current_password',
@@ -1501,49 +1527,84 @@ export function createApp({
             identityFailureCount: gate.identityFailureCount + 1
           },
           occurredAt: now,
-          requestMetadata: { operation: 'auth:password_change_failed', remoteAddress }
+          requestMetadata: { operation: 'auth:password_change_failed', remoteAddress: caller.remoteAddress }
         });
         return { outcome: 'invalid' as const };
       }
-      // The row lock orders this change against a representative's reset / stop of the same person.
+      return { outcome: 'checked' as const };
+    });
+    if (outcome.outcome === 'locked') return ownPasswordLocked(context, outcome.retryAfterSeconds);
+    if (outcome.outcome === 'invalid') {
+      return context.json({ error: ERROR_MESSAGES_JA.CURRENT_PASSWORD_INCORRECT!, code: 'CURRENT_PASSWORD_INCORRECT', field: 'currentPassword' }, 422);
+    }
+    const newPassword = generateInitialPassword();
+    const { ticket, expiresAt } = issueOwnPasswordTicket({ userId: caller.user.id, currentHash: caller.self.passwordHash, newPassword, now });
+    return context.json({ pendingPassword: newPassword, confirmToken: ticket, expiresAt: expiresAt.toISOString(), inEffect: false }, 200);
+  });
+
+  app.post(OWN_PASSWORD_CONFIRM_PATH, async (context) => {
+    const caller = await ownPasswordCaller(context, ['confirmToken', 'newPassword']);
+    if (!caller.ok) return caller.response;
+    const { confirmToken } = caller.body;
+    const typed = typeof caller.body.newPassword === 'string' ? caller.body.newPassword.trim() : '';
+    if (typeof confirmToken !== 'string' || confirmToken.length === 0 || confirmToken.length > 512) {
+      return context.json({ error: ERROR_MESSAGES_JA.PASSWORD_CHANGE_TICKET_INVALID!, code: 'PASSWORD_CHANGE_TICKET_INVALID', field: 'confirmToken' }, 409);
+    }
+    if (typed.length === 0 || typed.length > 1024) {
+      return context.json({ error: ERROR_MESSAGES_JA.NEW_PASSWORD_MISMATCH!, code: 'NEW_PASSWORD_MISMATCH', field: 'newPassword' }, 422);
+    }
+    const newHash = await hashPassword(typed);
+    const { token, tokenHash } = issueToken();
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + SESSION_TTL_MS);
+    const outcome = await db.transaction(async (tx) => {
+      const gate = await loginGuardGate(tx, { ...caller.guard, now });
+      if (gate.locked) return { outcome: 'locked' as const, retryAfterSeconds: gate.retryAfterSeconds };
+      // The row lock orders this switch against another tab's switch, a reset or a stop of the same person;
+      // the ticket is checked against the hash read UNDER the lock, so the loser of two switches is refused.
       const [target] = await tx.select({ id: users.id, role: users.role, isActive: users.isActive, deletedAt: users.deletedAt, passwordHash: users.passwordHash })
-        .from(users).where(eq(users.id, user.id)).limit(1).for('update');
-      // Stopped meanwhile, or the password changed since it was checked (a reset, or a parallel change).
+        .from(users).where(eq(users.id, caller.user.id)).limit(1).for('update');
       if (!target || !target.isActive || target.deletedAt !== null) return { outcome: 'gone' as const };
-      if (target.passwordHash !== self.passwordHash) return { outcome: 'invalid' as const };
-      await tx.update(users).set({ passwordHash: newHash, updatedAt: now }).where(eq(users.id, user.id));
+      const check = checkOwnPasswordTicket(confirmToken, { userId: caller.user.id, currentHash: target.passwordHash, typedPassword: typed, now });
+      if (!check.ok) return { outcome: check.reason };
+      await tx.update(users).set({ passwordHash: newHash, updatedAt: now }).where(eq(users.id, caller.user.id));
+      // Every session is revoked; the count names only those still valid (L-5: expired rows are not "logins").
       const revoked = await tx.update(sessions).set({ revokedAt: now })
-        .where(and(eq(sessions.userId, user.id), isNull(sessions.revokedAt)))
-        .returning({ id: sessions.id });
+        .where(and(eq(sessions.userId, caller.user.id), isNull(sessions.revokedAt)))
+        .returning({ id: sessions.id, expiresAt: sessions.expiresAt });
+      const revokedSessionCount = revoked.filter((row) => row.expiresAt.getTime() > now.getTime()).length;
       await tx.insert(sessions).values({
-        id: uuidv7(now), userId: user.id, tokenHash: sessionTokenHashForRole(tokenHash, target.role), expiresAt
+        id: uuidv7(now), userId: caller.user.id, tokenHash: sessionTokenHashForRole(tokenHash, target.role), expiresAt
       });
       await recordAuditEvent(tx, {
         projectId: null,
         id: uuidv7(now),
-        actorUserId: user.id,
+        actorUserId: caller.user.id,
         action: 'USER_PASSWORD_CHANGED',
         entityType: 'user_account',
-        entityId: user.id,
+        entityId: caller.user.id,
         beforeState: null,
-        afterState: { id: user.id, passwordChanged: true, revokedSessionCount: revoked.length },
+        afterState: { id: caller.user.id, passwordChanged: true, revokedSessionCount },
         occurredAt: now,
-        requestMetadata: { operation: 'auth:password_change', remoteAddress }
+        requestMetadata: { operation: 'auth:password_change', remoteAddress: caller.remoteAddress }
       });
-      return { outcome: 'changed' as const, revokedSessionCount: revoked.length };
+      return { outcome: 'changed' as const, revokedSessionCount };
     });
-    if (outcome.outcome === 'locked') {
-      context.header('Retry-After', String(outcome.retryAfterSeconds));
-      return context.json({
-        error: '試行回数が多いため、しばらくしてから再試行してください',
-        code: 'LOGIN_TEMPORARILY_LOCKED',
-        retryAfterSeconds: outcome.retryAfterSeconds
-      }, 429);
-    }
-    if (outcome.outcome === 'invalid') {
-      return context.json({ error: ERROR_MESSAGES_JA.CURRENT_PASSWORD_INCORRECT!, code: 'CURRENT_PASSWORD_INCORRECT', field: 'currentPassword' }, 422);
-    }
+    if (outcome.outcome === 'locked') return ownPasswordLocked(context, outcome.retryAfterSeconds);
     if (outcome.outcome === 'gone') return context.json({ error: '認証が必要です', code: 'AUTH_REQUIRED' }, 401);
+    if (outcome.outcome === 'mismatch') {
+      return context.json({ error: ERROR_MESSAGES_JA.NEW_PASSWORD_MISMATCH!, code: 'NEW_PASSWORD_MISMATCH', field: 'newPassword' }, 422);
+    }
+    if (outcome.outcome !== 'changed') {
+      return context.json({
+        error: outcome.outcome === 'expired'
+          ? '切りかえの期限（10 分）が切れました。パスワードは変わっていません。いまのパスワードを入れて、はじめからやりなおしてください'
+          : ERROR_MESSAGES_JA.PASSWORD_CHANGE_TICKET_INVALID!,
+        code: 'PASSWORD_CHANGE_TICKET_INVALID',
+        reason: outcome.outcome === 'expired' ? 'expired' : 'changed_or_invalid',
+        field: 'confirmToken'
+      }, 409);
+    }
     setCookie(context, 'kanei_mvp_session', token, {
       httpOnly: true,
       sameSite: 'Lax',
@@ -1551,7 +1612,7 @@ export function createApp({
       path: '/',
       expires: expiresAt
     });
-    return context.json({ oneTimePassword: newPassword, revokedSessionCount: outcome.revokedSessionCount }, 200);
+    return context.json({ changed: true, revokedSessionCount: outcome.revokedSessionCount }, 200);
   });
 
   app.get('/api/me', async (context) => {

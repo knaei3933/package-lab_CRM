@@ -348,6 +348,9 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
   SEVEN_ACCOUNT_EXISTS: 'セブン化学はすでに登録されています。2 つめは登録できません',
   CURRENT_PASSWORD_REQUIRED: 'いまのパスワードを入力してください',
   CURRENT_PASSWORD_INCORRECT: 'いまのパスワードが正しくありません',
+  // ---- p7/seven fix1: the second step of the own-password change
+  NEW_PASSWORD_MISMATCH: '打ちこんだ新しいパスワードが、表示したものと合いません。パスワードはまだ変わっていません',
+  PASSWORD_CHANGE_TICKET_INVALID: 'この切りかえは使えません。パスワードがこの間に別の操作で変わったか、切りかえの期限が切れました。いまのパスワードを確かめて、はじめからやりなおしてください',
   USER_ONE_TIME_KEY_FORBIDDEN: 'はじめのパスワードは一度だけ表示します。画面からもう一度新しい操作として送ってください',
   USER_ADMIN_TARGET_FORBIDDEN: '代表者の停止・役割変更はこの画面では行えません',
   USER_SELF_DEACTIVATION_FORBIDDEN: '自分自身は停止できません',
