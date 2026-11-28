@@ -291,6 +291,11 @@ if [[ -L "$state_dir/backup.lock" ]]; then
   echo "refused: $state_dir/backup.lock is a symbolic link" >&2
   exit 2
 fi
+# Something other than a regular file (a directory, a FIFO) at the lock path is refused the same way (L-3).
+if [[ -e "$state_dir/backup.lock" && ! -f "$state_dir/backup.lock" ]]; then
+  echo "refused: $state_dir/backup.lock is not a regular file" >&2
+  exit 2
+fi
 exec 9>>"$state_dir/backup.lock"
 if ! flock -n 9; then
   echo 'another backup is already running' >&2
@@ -318,6 +323,10 @@ fi
 # different state folders but the same TMPDIR must not delete each other's work folders.
 if [[ -L "$tmp_root/.kanei-backup-tmp.lock" ]]; then
   failure_reason="refused: $tmp_root/.kanei-backup-tmp.lock is a symbolic link"
+  { echo "$failure_reason" >&2; exit 2; }
+fi
+if [[ -e "$tmp_root/.kanei-backup-tmp.lock" && ! -f "$tmp_root/.kanei-backup-tmp.lock" ]]; then
+  failure_reason="refused: $tmp_root/.kanei-backup-tmp.lock is not a regular file"
   { echo "$failure_reason" >&2; exit 2; }
 fi
 exec 8>>"$tmp_root/.kanei-backup-tmp.lock"

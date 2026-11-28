@@ -112,6 +112,19 @@ describe('backup lock files', () => {
       expect(statSync(victim).ino).toBe(inode);
       expect(readFileSync(victim).equals(PRECIOUS)).toBe(true);
     });
+
+    // L-3: a real directory at the lock path is refused like the other lock refusals (rc 2, one fixed line), not by a bash error.
+    it(`refuses a real directory at ${label} with rc 2 and a fixed line`, async () => {
+      const c = await makeCase();
+      await mkdir(lockPath(c), { mode: 0o700 });
+      await writeFile(path.join(lockPath(c), 'inside.txt'), PRECIOUS, { mode: 0o600 });
+      const result = await runScript(c);
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain(`refused: ${lockPath(c)} is not a regular file`);
+      expect(result.stderr).not.toMatch(/line \d+:|Is a directory/);
+      expect(result.stdout).not.toContain('backup stage');
+      expect(readFileSync(path.join(lockPath(c), 'inside.txt')).equals(PRECIOUS)).toBe(true);
+    });
   }
 });
 
