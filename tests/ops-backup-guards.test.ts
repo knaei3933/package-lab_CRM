@@ -157,6 +157,21 @@ describe('backup lock files', () => {
       expect(result.stdout).not.toContain('backup stage');
       expect(readFileSync(path.join(lockPath(c), 'inside.txt')).equals(PRECIOUS)).toBe(true);
     });
+
+    // L-C: a FIFO at the lock path must be refused by the same check, before any open: a read-only open of a FIFO with no writer
+    // blocks forever. The run is bounded (SIGKILL after 15 s) so a regression shows up as a failed test, not a hung suite.
+    it(`refuses a FIFO at ${label} with rc 2 and a fixed line, without blocking`, async () => {
+      const c = await makeCase();
+      await new Promise<void>((resolve, reject) => execFile('mkfifo', ['-m', '0600', lockPath(c)], error => error ? reject(error) : resolve()));
+      const started = Date.now();
+      const result = await runScript(c, {}, { timeoutMs: 15_000 });
+      expect(result.killed, 'the run blocked on the FIFO and was killed').toBe(false);
+      expect(Date.now() - started).toBeLessThan(15_000);
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain(`refused: ${lockPath(c)} is not a regular file`);
+      expect(result.stdout).not.toContain('backup stage');
+      expect(statSync(lockPath(c)).isFIFO()).toBe(true);
+    });
   }
 
   it('creates a missing lock file as an empty regular file and passes it', async () => {
