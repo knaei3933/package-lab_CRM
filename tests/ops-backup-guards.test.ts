@@ -194,6 +194,23 @@ describe('backup lock files', () => {
     }
   });
 
+  // fix4 (decision 2 of accept4 §11): two runs that share BACKUP_GPG_HOMEDIR can stop each other's gpg-agent (L-2). The runbook
+  // says to give parallel runs their own keyring too, and names the two failure reasons such a run can end with, as the script
+  // writes them, so an operator does not rebuild a keyring that is fine.
+  it('tells in §11 to give parallel runs their own keyring, naming the two reasons exactly as the script writes them', () => {
+    const source = readFileSync(script, 'utf8');
+    const runbook = readFileSync(path.join(process.cwd(), 'ops/BACKUP_RESTORE_OPERATIONS.md'), 'utf8');
+    const section = runbook.slice(runbook.indexOf('## 11.'), runbook.indexOf('\n## ', runbook.indexOf('## 11.') + 1));
+    const line = section.split('\n').find(text => text.includes('並行させるなら鍵束も分ける'));
+    expect(line, 'the parallel keyring line in §11').toBeDefined();
+    for (const reason of ['verification keyring has no secret key', 'isolated restore verification failed']) {
+      expect(source, `the script writes "${reason}"`).toContain(`failure_reason='${reason}'`);
+      expect(line, `§11 names "${reason}" as written`).toContain(`\`${reason}\``);
+    }
+    expect(line).toContain('`BACKUP_GPG_HOMEDIR`');
+    expect(line).toContain('鍵束はこわれていない');
+  });
+
   // fix3 M-1: a gpg without --homedir uses the runner's ~/.gnupg (fails under ProtectHome=true; its gpg.conf changes the output).
   it('names --homedir "$BACKUP_GPG_HOMEDIR" on every gpg call of the backup script (dump, documents, manifest, keyring checks)', () => {
     const calls = readFileSync(script, 'utf8').split('\n').filter(line => /(^|[\s|(])gpg\s/.test(line) && !/^\s*#/.test(line));

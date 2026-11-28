@@ -156,6 +156,7 @@ BACKUP_ROOT=/... BACKUP_SECONDARY_ROOT=/... BACKUP_STATE_DIR=/... \
 ## 11. 同時実行・スナップショット・停止
 
 - `backup.lock`（`BACKUP_STATE_DIR` 内）を最初に取る。続けて `TMPDIR` 内の `.kanei-backup-tmp.lock` も取る。掃除は `TMPDIR` を単位に作業フォルダを消すため、ロックも同じ単位で持つ（掃除の側を「pid が生きていない・年齢」で絞る案より、実装が単純で、2 つの実行が互いの作業フォルダに触れない保証が強い）。`BACKUP_STATE_DIR` がちがっても `TMPDIR` が同じ後着は、`another backup is using this TMPDIR`・終了コード 2 で断られ、状態・保存先・作業フォルダに何もしない。別の `TMPDIR` を使えば並行できる。ロックのファイル（2 つとも）が別のユーザーの持ち物なら（`TMPDIR` を共有の `/tmp` にしたとき、ほかのユーザーが先に作った場合など）、`refused: <パス> is owned by another user`・終了コード 2 で断る。`TMPDIR` のロックのときは、ほかの断りと同じく失敗として記録し、通知する（静かには断らない）。
+- 並行させるなら鍵束も分ける（`BACKUP_GPG_HOMEDIR` も実行ごとに別にする。実行の終わりに鍵束の gpg-agent を止めるため）。並行で鍵束を共有すると `verification keyring has no secret key`・`isolated restore verification failed` で落ちることがある（鍵束はこわれていない。もう一度走らせる）。
 - ロックのファイルの形による断り（どれも終了コード 2、`backup stage` に進まず、`last-success.json`・保存先・作業フォルダを変えない。`<パス>` は `$BACKUP_STATE_DIR/backup.lock` か `$TMPDIR/.kanei-backup-tmp.lock`）。`TMPDIR` のロックでは `last-attempt.json` に失敗と理由を記録して通知する。`backup.lock` では `BACKUP_ALERT_CMD` へ 1 回だけ通知し（件名 `KANEI backup FAILED <時刻>`、本文に理由と `last-attempt.json was not written`）、`last-attempt.json` は書かない（ロックを持っていないので、走っている実行の記録を上書きしうるため）:
   - `refused: <パス> is a symbolic link` → だれが link を置いたかを調べる（link の先のファイルは変えていない）。link を消し、ふつうのファイルが無い状態にすれば、次の実行が作りなおす。
   - `refused: <パス> is not a regular file` → ディレクトリ・FIFO などが置かれている。中身を確かめてから別の場所へ移す（FIFO は開かずに断るので、待ちつづけない）。
