@@ -177,7 +177,8 @@ describe('backup lock files', () => {
     const source = readFileSync(script, 'utf8');
     for (const [fd, lock] of [['9', '"$state_dir/backup.lock"'], ['8', '"$tmp_root/.kanei-backup-tmp.lock"']] as const) {
       expect(source).toContain(`[[ -e ${lock} ]] || ( set -o noclobber; : > ${lock} ) 2>/dev/null || true`);
-      expect(source).toContain(`if ! { exec ${fd}<${lock}; } 2>/dev/null || ! lock_fd_matches_path ${fd} ${lock}; then`);
+      expect(source).toContain(`if ! { exec ${fd}<${lock}; } 2>/dev/null; then`);
+      expect(source).toContain(`if ! lock_fd_matches_path ${fd} ${lock}; then`);
       expect(source).not.toMatch(new RegExp(`exec ${fd}(>|>>|<>)`));
     }
   });
@@ -221,6 +222,33 @@ describe('backup lock files', () => {
       // the directory itself is moved to the path, so device and inode agree and only the file type refuses it
       expect(await harness('exec 9<d && mv lock lock.old && mv d lock')).toBe('REFUSE');
     });
+  });
+
+  // L-B: a lock file this user cannot read (0200) fails the read-only open. Nothing changed, so it must not be reported as a race
+  // ("changed while it was opened"), but as the open failure it is. Root reads any file, so this needs a non-root user.
+  for (const [label, lockPath] of LOCKS) {
+    it(`refuses an unreadable file at ${label} as "could not be opened for reading", not as a change`, async () => {
+      expect(process.getuid?.(), 'this check needs a non-root user').not.toBe(0);
+      const c = await makeCase();
+      await writeFile(lockPath(c), PRECIOUS, { mode: 0o200 });
+      const result = await runScript(c);
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain(`refused: ${lockPath(c)} could not be opened for reading`);
+      expect(result.stderr).not.toContain('changed while it was opened');
+      expect(result.stderr).not.toMatch(/line \d+:|Permission denied/);
+      expect(statSync(lockPath(c)).mode & 0o777).toBe(0o200);
+      expect(statSync(lockPath(c)).size).toBe(PRECIOUS.length);
+    });
+  }
+
+  it('records the unreadable TMPDIR lock refusal as failed with that reason', async () => {
+    const c = await makeCase();
+    const lock = path.join(c.tmp, '.kanei-backup-tmp.lock');
+    await writeFile(lock, '', { mode: 0o200 });
+    const result = await runScript(c);
+    expect(result.code).toBe(2);
+    const state = JSON.parse(readFileSync(path.join(c.state, 'last-attempt.json'), 'utf8')) as { status: string; reason: string };
+    expect(state).toMatchObject({ status: 'failed', reason: `refused: ${lock} could not be opened for reading` });
   });
 
   // L-A: the locks are opened read-only, so in a shared sticky TMPDIR (/tmp) a lock file another user made (and keeps flocked)

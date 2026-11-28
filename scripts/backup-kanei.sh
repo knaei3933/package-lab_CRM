@@ -314,7 +314,12 @@ if [[ -e "$state_dir/backup.lock" && ! -f "$state_dir/backup.lock" ]]; then
   exit 2
 fi
 [[ -e "$state_dir/backup.lock" ]] || ( set -o noclobber; : > "$state_dir/backup.lock" ) 2>/dev/null || true
-if ! { exec 9<"$state_dir/backup.lock"; } 2>/dev/null || ! lock_fd_matches_path 9 "$state_dir/backup.lock"; then
+# A failed open (a lock file this user cannot read, e.g. mode 0200) is not a race and is reported as what it is (L-B).
+if ! { exec 9<"$state_dir/backup.lock"; } 2>/dev/null; then
+  echo "refused: $state_dir/backup.lock could not be opened for reading" >&2
+  exit 2
+fi
+if ! lock_fd_matches_path 9 "$state_dir/backup.lock"; then
   echo "refused: $state_dir/backup.lock changed while it was opened" >&2
   exit 2
 fi
@@ -355,7 +360,11 @@ if [[ -e "$tmp_root/.kanei-backup-tmp.lock" && ! -f "$tmp_root/.kanei-backup-tmp
   { echo "$failure_reason" >&2; exit 2; }
 fi
 [[ -e "$tmp_root/.kanei-backup-tmp.lock" ]] || ( set -o noclobber; : > "$tmp_root/.kanei-backup-tmp.lock" ) 2>/dev/null || true
-if ! { exec 8<"$tmp_root/.kanei-backup-tmp.lock"; } 2>/dev/null || ! lock_fd_matches_path 8 "$tmp_root/.kanei-backup-tmp.lock"; then
+if ! { exec 8<"$tmp_root/.kanei-backup-tmp.lock"; } 2>/dev/null; then
+  failure_reason="refused: $tmp_root/.kanei-backup-tmp.lock could not be opened for reading"
+  { echo "$failure_reason" >&2; exit 2; }
+fi
+if ! lock_fd_matches_path 8 "$tmp_root/.kanei-backup-tmp.lock"; then
   failure_reason="refused: $tmp_root/.kanei-backup-tmp.lock changed while it was opened"
   { echo "$failure_reason" >&2; exit 2; }
 fi
