@@ -9,7 +9,11 @@
  * exists" checks is exercised by itself (with two sentinels at once, the first refusal hid the others).
  * The sentinel is dropped by name after its case. Runs with the rehearsal (vitest.rehearsal.config.ts),
  * never in `vitest run`.
- * The sentinel label is the label + "x".
+ *
+ * Limits are the checklist's (docs/operations/GO_LIVE_REHEARSAL_CHECKLIST.md 「試験で通す」): label 2–16 of
+ * [a-z0-9], REHEARSAL_TMPDIR at most 40 characters — the same as tests/p7-rehearsal.check.ts, so any
+ * setting the checklist allows runs both files. The sentinel label is the label + "x"; a 16-character
+ * label has its last character replaced instead ("x", or "y" when it already ends in "x").
  */
 import { execFile } from 'node:child_process';
 import path from 'node:path';
@@ -17,11 +21,18 @@ import { promisify } from 'node:util';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 const execFileAsync = promisify(execFile);
-const TMPDIR_LIMIT = 36;
+const LABEL_LIMIT = 16;
+const TMPDIR_LIMIT = 40;
 const rehearsalLabel = process.env.REHEARSAL_DB_LABEL ?? 'p7rh';
 const date = process.env.REHEARSAL_DB_DATE ?? '20261128';
-const label = `${rehearsalLabel}x`;
-if (!/^[a-z0-9]{2,16}$/.test(label) || !/^[0-9]{8}$/.test(date)) throw new Error('REHEARSAL_DB_LABEL (+x) must be 2–16 of [a-z0-9] and REHEARSAL_DB_DATE 8 digits');
+if (!new RegExp(`^[a-z0-9]{2,${LABEL_LIMIT}}$`).test(rehearsalLabel) || !/^[0-9]{8}$/.test(date)) {
+  throw new Error(`REHEARSAL_DB_LABEL must be 2–${LABEL_LIMIT} of [a-z0-9] and REHEARSAL_DB_DATE 8 digits`);
+}
+function sentinelLabelOf(label: string): string {
+  if (label.length < LABEL_LIMIT) return `${label}x`;
+  return `${label.slice(0, LABEL_LIMIT - 1)}${label.endsWith('x') ? 'y' : 'x'}`;
+}
+const label = sentinelLabelOf(rehearsalLabel);
 const NAMES = {
   main: `kanei_crm_${label}_${date}`,
   restore: `kanei_crm_${label}_restore_${date}`,
@@ -71,6 +82,15 @@ async function runRehearsal(): Promise<{ code: number; output: string }> {
 }
 
 describe('the rehearsal refuses an existing database name and leaves it alone', () => {
+  it('the sentinel label differs from the rehearsal label, stays within the label limit and keeps its first characters', () => {
+    expect(label).not.toBe(rehearsalLabel);
+    expect(label.length).toBeLessThanOrEqual(LABEL_LIMIT);
+    expect(label.startsWith(rehearsalLabel.slice(0, LABEL_LIMIT - 1))).toBe(true);
+    expect(sentinelLabelOf('p7sevenfix2')).toBe('p7sevenfix2x');
+    expect(sentinelLabelOf('p7sevenfix2edge1')).toBe('p7sevenfix2edgex');
+    expect(sentinelLabelOf('p7sevenfix2edgex')).toBe('p7sevenfix2edgey');
+  });
+
   it.each(Object.entries(NAMES))('a sentinel at the %s name only: refused naming it, the sentinel and its row stay, the other two names are not created', async (_which, name) => {
     await psql('postgres', `create database "${name}" template template0 encoding 'UTF8'`);
     made.add(name);
