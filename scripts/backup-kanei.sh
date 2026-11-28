@@ -371,10 +371,14 @@ done
 [[ -d "$DOCUMENT_STORAGE_DIR" ]] || { failure_reason='DOCUMENT_STORAGE_DIR is not a directory'; { echo "$failure_reason" >&2; exit 2; }; }
 [[ -r "$BACKUP_GPG_PUBLIC_KEY" ]] || { failure_reason='BACKUP_GPG_PUBLIC_KEY is not readable'; { echo "$failure_reason" >&2; exit 2; }; }
 [[ -d "$BACKUP_GPG_HOMEDIR" ]] || { failure_reason='BACKUP_GPG_HOMEDIR is not a directory'; { echo "$failure_reason" >&2; exit 2; }; }
-gpg --homedir "$BACKUP_GPG_HOMEDIR" --batch --quiet --list-secret-keys >/dev/null 2>&1 9>&- 8>&- || {
+# gpg --list-secret-keys ends with rc 0 on a keyring that holds no secret key, so look for a secret-key record ("sec") in the
+# machine-readable listing instead of trusting the exit code (seven-accept1 L-3).
+secret_key_listing=$(gpg --homedir "$BACKUP_GPG_HOMEDIR" --batch --quiet --with-colons --list-secret-keys 2>/dev/null 9>&- 8>&-) || secret_key_listing=
+if ! grep -q '^sec:' <<< "$secret_key_listing"; then
   failure_reason='verification keyring has no secret key'
   { echo "$failure_reason" >&2; exit 2; }
-}
+fi
+unset secret_key_listing
 retention_days=${BACKUP_RETENTION_DAYS:-35}
 daily_keep=${BACKUP_DAILY_KEEP:-7}
 weekly_keep=${BACKUP_WEEKLY_KEEP:-4}

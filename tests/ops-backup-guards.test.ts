@@ -21,11 +21,19 @@ beforeAll(async () => {
   bin = path.join(dir, 'bin');
   await mkdir(bin, { mode: 0o700 });
   for (const tool of ['psql', 'createdb', 'dropdb', 'pg_dump', 'pg_restore']) {
-    await writeFile(path.join(bin, tool), ['#!/bin/sh', 'printf "%s %s\\n" "$(basename "$0")" "$*" >> "$GUARD_CALLS"', 'exit 1'].join('\n'), { mode: 0o700 });
+    // dropdb "succeeds" so a run whose key check passes goes on to the createdb stand-in (which fails): the call list then shows
+    // exactly how far toward creating the verification database a run got.
+    const exit = tool === 'dropdb' ? 'exit 0' : 'exit 1';
+    await writeFile(path.join(bin, tool), ['#!/bin/sh', 'printf "%s %s\\n" "$(basename "$0")" "$*" >> "$GUARD_CALLS"', exit].join('\n'), { mode: 0o700 });
   }
 });
 
+/** gpg homes made by the keyring tests: their agents are stopped before the folders go. */
+const gpgHomes: string[] = [];
 afterAll(async () => {
+  for (const home of gpgHomes) {
+    await new Promise(resolve => execFile('gpgconf', ['--homedir', home, '--kill', 'gpg-agent'], { timeout: 10_000 }, resolve));
+  }
   if (dir) await rm(dir, { recursive: true, force: true });
 });
 
@@ -192,6 +200,54 @@ describe('backup lock files', () => {
   });
 });
 
+
+function gpg(home: string, args: string[], input?: string) {
+  return new Promise<string>((resolve, reject) => {
+    const child = execFile('gpg', ['--homedir', home, '--batch', '--quiet', ...args], { timeout: 60_000 }, (error, stdout) => error ? reject(error) : resolve(String(stdout)));
+    if (input !== undefined) child.stdin?.end(input);
+  });
+}
+
+/**
+ * The verification keyring check (seven-accept1 L-3): `gpg --list-secret-keys` ends with rc 0 on a keyring with no secret key, so
+ * the check now looks for a `sec` record in the --with-colons listing. A keyring with no secret key stops the run with rc 2 and a
+ * fixed line before the verification database is touched (no dropdb/createdb call); a keyring with one goes on to createdb.
+ * Real gpg, with keyrings in this run's own folder under TMPDIR.
+ */
+describe('backup verification keyring check', () => {
+  async function keyringCase(kind: 'empty' | 'public-only' | 'secret') {
+    const c = await makeCase({ documents: true });
+    gpgHomes.push(c.home);
+    if (kind !== 'empty') {
+      const maker = path.join(c.root, 'gm');
+      await mkdir(maker, { mode: 0o700 });
+      gpgHomes.push(maker);
+      await gpg(maker, ['--passphrase', '', '--quick-generate-key', 'Kanei Guard Test <guard@test.invalid>', 'default', 'default', '0']);
+      const exported = await gpg(maker, ['--armor', '--export', 'guard@test.invalid']);
+      await writeFile(c.key, exported, { mode: 0o600 });
+      if (kind === 'public-only') await gpg(c.home, ['--import'], exported);
+      else await gpg(c.home, ['--import'], await gpg(maker, ['--armor', '--export-secret-keys', 'guard@test.invalid']));
+    }
+    return { c, result: await runScript(c) };
+  }
+
+  for (const kind of ['empty', 'public-only'] as const) {
+    it(`stops with rc 2 and a fixed line on a keyring with no secret key (${kind}), before any database call`, async () => {
+      const { c, result } = await keyringCase(kind);
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain('verification keyring has no secret key');
+      expect(result.stdout).not.toContain('backup stage');
+      expect(existsSync(c.calls)).toBe(false);
+    });
+  }
+
+  it('goes on to the verification database with a keyring that holds a secret key', async () => {
+    const { c, result } = await keyringCase('secret');
+    expect(result.stderr).not.toContain('no secret key');
+    expect(result.stderr).toContain('could not create isolated restore verification database');
+    expect(readFileSync(c.calls, 'utf8')).toMatch(/^createdb .*kanei_backup_verify_guard$/m);
+  });
+});
 
 /**
  * D4: restore-verification.sh refuses a TMPDIR (or KANEI_PREFLIGHT_TMPDIR) longer than 60 characters right after the token check,
