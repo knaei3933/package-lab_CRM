@@ -286,7 +286,16 @@ cleanup() {
 # Prevent overlapping daily runs. The lock is taken before anything else is
 # touched: a refused run changes no state file, work folder, or destination.
 # A lock file that is a symbolic link would be followed by the redirection and its target truncated (a key file, a
-# dump). Refuse a link before opening anything, and open for append so an existing regular file is never emptied.
+# dump). Refuse a link before opening anything. The checks and the open are not one step, so the open itself cannot
+# change anything either (L-2): a missing lock file is created with noclobber (O_EXCL, which never follows a symbolic
+# link), the lock is then opened READ-ONLY (no create, no truncate; flock works on a read-only descriptor), and what was
+# opened must be the very regular file now at the path (same device and inode), or the run is refused.
+lock_fd_matches_path() {
+  local fd=$1 lock_path=$2 opened at_path
+  opened=$(stat -L -c '%d:%i:%F' "/proc/self/fd/$fd" 2>/dev/null) || return 1
+  at_path=$(stat -c '%d:%i:%F' -- "$lock_path" 2>/dev/null) || return 1
+  [[ "$opened" == "$at_path" && "$opened" == *:regular* ]]
+}
 if [[ -L "$state_dir/backup.lock" ]]; then
   echo "refused: $state_dir/backup.lock is a symbolic link" >&2
   exit 2
@@ -296,7 +305,11 @@ if [[ -e "$state_dir/backup.lock" && ! -f "$state_dir/backup.lock" ]]; then
   echo "refused: $state_dir/backup.lock is not a regular file" >&2
   exit 2
 fi
-exec 9>>"$state_dir/backup.lock"
+[[ -e "$state_dir/backup.lock" ]] || ( set -o noclobber; : > "$state_dir/backup.lock" ) 2>/dev/null || true
+if ! { exec 9<"$state_dir/backup.lock"; } 2>/dev/null || ! lock_fd_matches_path 9 "$state_dir/backup.lock"; then
+  echo "refused: $state_dir/backup.lock changed while it was opened" >&2
+  exit 2
+fi
 if ! flock -n 9; then
   echo 'another backup is already running' >&2
   exit 2
@@ -329,7 +342,11 @@ if [[ -e "$tmp_root/.kanei-backup-tmp.lock" && ! -f "$tmp_root/.kanei-backup-tmp
   failure_reason="refused: $tmp_root/.kanei-backup-tmp.lock is not a regular file"
   { echo "$failure_reason" >&2; exit 2; }
 fi
-exec 8>>"$tmp_root/.kanei-backup-tmp.lock"
+[[ -e "$tmp_root/.kanei-backup-tmp.lock" ]] || ( set -o noclobber; : > "$tmp_root/.kanei-backup-tmp.lock" ) 2>/dev/null || true
+if ! { exec 8<"$tmp_root/.kanei-backup-tmp.lock"; } 2>/dev/null || ! lock_fd_matches_path 8 "$tmp_root/.kanei-backup-tmp.lock"; then
+  failure_reason="refused: $tmp_root/.kanei-backup-tmp.lock changed while it was opened"
+  { echo "$failure_reason" >&2; exit 2; }
+fi
 if ! flock -n 8; then
   refused_quietly=true
   echo 'another backup is using this TMPDIR' >&2

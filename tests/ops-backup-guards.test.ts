@@ -126,5 +126,69 @@ describe('backup lock files', () => {
       expect(readFileSync(path.join(lockPath(c), 'inside.txt')).equals(PRECIOUS)).toBe(true);
     });
   }
+
+  it('creates a missing lock file as an empty regular file and passes it', async () => {
+    const c = await makeCase();
+    const result = await runScript(c);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('DOCUMENT_STORAGE_DIR is not a directory');
+    for (const [, lockPath] of LOCKS) {
+      expect(statSync(lockPath(c)).isFile()).toBe(true);
+      expect(statSync(lockPath(c)).size).toBe(0);
+    }
+  });
+
+  // L-2: the symlink check and the open are two steps, so a link swapped in between could still be followed. The open itself
+  // must not be able to create or change anything (no O_CREAT, no truncation): a missing lock is made with noclobber (O_EXCL never
+  // follows a link) and the lock is opened read-only. The source is read here because the race cannot be hit on demand.
+  it('opens both locks read-only after a noclobber create, never for writing', () => {
+    const source = readFileSync(script, 'utf8');
+    for (const [fd, lock] of [['9', '"$state_dir/backup.lock"'], ['8', '"$tmp_root/.kanei-backup-tmp.lock"']] as const) {
+      expect(source).toContain(`[[ -e ${lock} ]] || ( set -o noclobber; : > ${lock} ) 2>/dev/null || true`);
+      expect(source).toContain(`if ! { exec ${fd}<${lock}; } 2>/dev/null || ! lock_fd_matches_path ${fd} ${lock}; then`);
+      expect(source).not.toMatch(new RegExp(`exec ${fd}(>|>>|<>)`));
+    }
+  });
+
+  // L-2: after the open, what was opened must be the regular file now at the path (same device and inode). The function is cut out
+  // of the script and run in a harness that opens fd 9 and then changes the path, the way a swap after the check would.
+  describe('lock_fd_matches_path', () => {
+    async function harness(swap: string) {
+      const c = await makeCase();
+      const file = path.join(c.root, 'harness.sh');
+      await writeFile(file, [
+        '#!/bin/bash',
+        'set -u',
+        `body=$(awk '/^lock_fd_matches_path\\(\\) \\{/ {on=1} on {print} on && /^\\}/ {exit}' ${JSON.stringify(script)})`,
+        '[[ -n "$body" ]] || { echo no-function; exit 9; }',
+        'eval "$body"',
+        'cd "$1"',
+        'printf "first\\n" > lock; printf "other\\n" > other; mkdir d',
+        'exec 9<lock',
+        swap,
+        'if lock_fd_matches_path 9 "$1/lock"; then echo MATCH; else echo REFUSE; fi'
+      ].join('\n'), { mode: 0o700 });
+      return new Promise<string>(resolve => execFile('bash', [file, c.root], { timeout: 30_000 }, (_e, stdout) => resolve(String(stdout).trim())));
+    }
+    it('matches the regular file that is still at the path', async () => {
+      expect(await harness(':')).toBe('MATCH');
+    });
+    it('matches when a hard link to the same file is put at the path (same inode)', async () => {
+      expect(await harness('ln -f lock lock.hard && mv -fT lock.hard lock')).toBe('MATCH');
+    });
+    it('refuses when the path became a symbolic link to the opened file', async () => {
+      expect(await harness('mv lock kept && ln -s "$1/kept" lock')).toBe('REFUSE');
+    });
+    it('refuses when the path became another regular file', async () => {
+      expect(await harness('mv -fT other lock')).toBe('REFUSE');
+    });
+    it('refuses when the path is gone', async () => {
+      expect(await harness('mv lock gone')).toBe('REFUSE');
+    });
+    it('refuses when what was opened is not a regular file', async () => {
+      // the directory itself is moved to the path, so device and inode agree and only the file type refuses it
+      expect(await harness('exec 9<d && mv lock lock.old && mv d lock')).toBe('REFUSE');
+    });
+  });
 });
 
