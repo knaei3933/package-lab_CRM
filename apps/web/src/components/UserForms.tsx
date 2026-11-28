@@ -7,6 +7,7 @@ import type { ConfirmOptions } from './form-feedback';
 import type { ActionState } from '../lib/types';
 import { DISPLAY_NAME_MAX } from '@kanei/core/user-input';
 import { shouldResetAfterResult } from '../lib/form-validation';
+import { createSubmitInFlight } from '../lib/saved-record';
 
 const ROLES = [
   { value: 'staff', label: '担当者', ko: '담당자' },
@@ -69,6 +70,11 @@ export function UserCreateForm({ action }: { action: FormAction }) {
   const displayNameHintId = useId();
   const formRef = useRef<HTMLFormElement>(null);
   const resetFor = useRef<typeof state>(null);
+  // p7/polish fix 3 (review Low-1): a ref-held lock like the shell's (P0 R05 H7) — React's
+  // pending arrives a render later, so a second press in the same tick sent the action
+  // again and its refusal (the login name now taken) replaced the success and its password.
+  const [inFlight] = useState(createSubmitInFlight);
+  inFlight.observe(state, pending === true);
   useEffect(() => {
     if (!formRef.current || !shouldResetAfterResult(state, resetFor.current)) return;
     resetFor.current = state;
@@ -82,7 +88,7 @@ export function UserCreateForm({ action }: { action: FormAction }) {
       aria-busy={pending}
       onSubmit={(event) => {
         event.preventDefault();
-        if (pending) return;
+        if (pending || !inFlight.acquire(state)) return;
         const formData = new FormData(event.currentTarget);
         startTransition(() => formAction(formData));
       }}
