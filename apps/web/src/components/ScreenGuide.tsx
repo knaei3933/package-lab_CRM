@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { screenGuideFor } from '../lib/navigation';
+import { DASHBOARD_PATH, PROJECT_PICKER_GUIDE, screenGuideFor } from '../lib/navigation';
 import { parseProjectPath, scopeHref, unscopedPath } from '../lib/project-route';
 import { KoGloss, useRenderedContext } from './RenderedContext';
 
@@ -17,7 +17,8 @@ export function ScreenGuideLine({ role }: { role?: string | null | undefined }) 
   const rendered = useRenderedContext();
   const archived = rendered?.projectArchived === true;
   // P1 R20: the guide of the list a /p/{code}/… address stands for; the order screen has none.
-  const guide = screenGuideFor(unscopedPath(pathname), role);
+  // p7/polish fix 2 (review N-a): /dashboard without a project is the project picker, not the project dashboard.
+  const guide = pathname === DASHBOARD_PATH ? PROJECT_PICKER_GUIDE : screenGuideFor(unscopedPath(pathname), role);
   const projectCode = parseProjectPath(pathname)?.projectCode ?? null;
   if (!guide) return null;
   return (

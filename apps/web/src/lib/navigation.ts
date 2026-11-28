@@ -332,6 +332,20 @@ const ROLE_GUIDE_FACTS: Readonly<Record<NavRole, Partial<Record<string, { doHere
   }
 };
 
+/**
+ * p7/polish fix 2 (review N-a): /dashboard itself is where a project is chosen (two or more
+ * projects) or where none can be opened; a project's own dashboard is /p/{code}. Its line
+ * names what that screen shows (the chooser's heading, the 「次にやること」 of the no-project
+ * screen), the same for every role. The project dashboard keeps the lines above.
+ */
+export const PROJECT_PICKER_GUIDE: ScreenGuide = {
+  step: null,
+  phase: 'ホーム',
+  doHere: '「作業する案件を選んでください」の一覧から、案件を押して開きます。開ける案件がないときは、画面の「次にやること」に従います。',
+  doHereKo: '「作業する案件を選んでください」(작업할 안건을 선택하세요) 목록에서 안건을 눌러 엽니다. 열 수 있는 안건이 없을 때는 화면의 「次にやること」(다음에 할 일)를 따릅니다.',
+  next: null
+};
+
 /** The guide of the screen at `pathname`, or null (login screen, unknown path). */
 export function screenGuideFor(pathname: string | null, role?: string | null | undefined): ScreenGuide | null {
   if (!pathname) return null;

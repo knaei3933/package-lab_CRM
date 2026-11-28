@@ -48,7 +48,7 @@ describe('D27 (N-3): the Korean of every read-only guide line', () => {
   it.each([
     ['/p/PRJ-1/deliveries', 'viewer', `납품과 수수료 준비 상태 목록입니다. ${VIEWER_KO_TAIL}`],
     ['/p/PRJ-1/maker-po', 'auditor', `제조사 발주서 작성·대표 승인·발송·수입 확인 상태와 이력 목록입니다. ${AUDITOR_KO_TAIL}`],
-    ['/dashboard', 'viewer', `${DASHBOARD_KO_HEAD} ${VIEWER_KO_TAIL}`]
+    ['/p/PRJ-1', 'viewer', `${DASHBOARD_KO_HEAD} ${VIEWER_KO_TAIL}`] // fix 2 N-a: the project dashboard; /dashboard alone is the picker
   ])('renders %s for %s with the Korean gloss in lang="ko", and without it in Japanese-only mode', (path, role, ko) => {
     const html = render(path, role);
     expect(html).toContain(`<span class="p1-ko" lang="ko">${ko}</span>`);
@@ -70,7 +70,7 @@ describe('D28 (lows N-2): the auditor dashboard guide', () => {
   });
 
   it('renders the auditor dashboard line in Japanese and Korean', () => {
-    const html = render('/dashboard', 'auditor');
+    const html = render('/p/PRJ-1', 'auditor');
     expect(html).toContain('監査のため記録・変更はできません');
     expect(html).toContain(`<span class="p1-ko" lang="ko">${DASHBOARD_KO_HEAD} ${AUDITOR_KO_TAIL}</span>`);
   });
