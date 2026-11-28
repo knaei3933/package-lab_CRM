@@ -1482,6 +1482,9 @@ describe('backup and restore runtime operations', () => {
         const before = (await readdir(primary)).filter(name => name.endsWith('.gpg')).sort();
         const error = await runBackup({ TMPDIR: root, PATH: `${shim}:${process.env.PATH}` }).then(() => null, (value: { stderr?: string }) => value);
         expect(error?.stderr).toContain('secondary backup copy hash mismatch');
+        // D5 (ops-accept FIX-3 Low 5): the refused run is recorded as a failure, not left to an older record
+        expect((await lastAttempt()).status).toBe('failed');
+        expect((await lastAttempt()).reason).toBe('secondary backup copy hash mismatch');
         expect((await readdir(primary)).filter(name => name.endsWith('.gpg')).sort()).toEqual(before);
         await expectNoSuccess();
       }, BACKUP_TEST_CEILING_MS);
