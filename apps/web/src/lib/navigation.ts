@@ -278,8 +278,8 @@ const ROLE_GUIDE_FACTS: Readonly<Record<NavRole, Partial<Record<string, { doHere
   staff: {},
   viewer: {
     [DASHBOARD_PATH]: {
-      doHere: '「いま起きていること」を上から順に見ます。行は表示だけです。発注の画面は閲覧権限では開けません。',
-      doHereKo: '「지금 일어나고 있는 일」을 위에서부터 순서대로 봅니다. 행은 표시만입니다. 발주 화면은 열람 권한으로 열 수 없습니다.'
+      doHere: '「止まっている発注」と「進行中の作業（誰が何をするか）」で状況を見ます。行は表示だけです。発注の画面は閲覧権限では開けません。',
+      doHereKo: '「止まっている発注」(멈춰 있는 발주)와 「進行中の作業（誰が何をするか）」(진행 중인 작업)에서 상황을 봅니다. 행은 표시만입니다. 발주 화면은 열람 권한으로 열 수 없습니다.'
     },
     '/orders': {
       doHere: 'フィルム発注とセブン化学発注書の一覧です。行は表示だけです。発注の画面は閲覧権限では開けません。',
@@ -304,9 +304,10 @@ const ROLE_GUIDE_FACTS: Readonly<Record<NavRole, Partial<Record<string, { doHere
   },
   auditor: {
     // p7/polish D28 (lows N-2): the auditor reads the dashboard; 「いま自分がやること」 is not theirs to carry out.
+    // fix 1 (review L-2): both read-only lines name the headings the dashboard draws for them (Japanese only, so the Korean quotes them).
     [DASHBOARD_PATH]: {
-      doHere: '「いま起きていること」を上から順に見ます。発注の画面は開けますが、監査のため記録・変更はできません。',
-      doHereKo: '「지금 일어나고 있는 일」을 위에서부터 순서대로 봅니다. 발주 화면은 열 수 있지만 감사를 위해 기록·변경은 할 수 없습니다.'
+      doHere: '「止まっている発注」と「進行中の作業（誰が何をするか）」で状況を見ます。発注の画面は開けますが、監査のため記録・変更はできません。',
+      doHereKo: '「止まっている発注」(멈춰 있는 발주)와 「進行中の作業（誰が何をするか）」(진행 중인 작업)에서 상황을 봅니다. 발주 화면은 열 수 있지만 감사를 위해 기록·변경은 할 수 없습니다.'
     },
     '/orders': {
       doHere: 'フィルム発注とセブン化学発注書の一覧です。発注の画面は開けますが、監査のため記録・変更はできません。',
