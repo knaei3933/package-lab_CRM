@@ -902,11 +902,14 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
       expect(trace.marked).toEqual(['/dev/shm/kanei-x', '/dev/mqueue/q']);
     });
     it('finds the marker written to one file in pieces (write, then pwrite64/writev), but not pieces spread over two files', () => {
+      // the pieces are cut from this run's own marker (fix6 Low-2: it is no longer one constant)
+      const [p1, p2, p3] = [MARKER.slice(0, 6), MARKER.slice(6, 9), MARKER.slice(9)];
+      const [q1, q2] = [MARKER.slice(0, 8), MARKER.slice(8)];
       const trace = readTrace([
-        line(10, 'write(3</home/x/split>, "guardm", 6) = 6'),
-        line(11, 'writev(3</home/x/split>, [{iov_base="ark", iov_len=3}, {iov_base="er7f3a9c", iov_len=8}], 2) = 11'),
-        line(10, 'write(4</home/x/a>, "guardmar", 8) = 8'),
-        line(10, 'pwrite64(5</home/x/b>, "ker7f3a9c", 9, 0) = 9')
+        line(10, `write(3</home/x/split>, "${p1}", ${p1.length}) = ${p1.length}`),
+        line(11, `writev(3</home/x/split>, [{iov_base="${p2}", iov_len=${p2.length}}, {iov_base="${p3}", iov_len=${p3.length}}], 2) = ${p2.length + p3.length}`),
+        line(10, `write(4</home/x/a>, "${q1}", ${q1.length}) = ${q1.length}`),
+        line(10, `pwrite64(5</home/x/b>, "${q2}", ${q2.length}, 0) = ${q2.length}`)
       ], MARKER);
       expect(trace.marked).toEqual(['/home/x/split']);
     });
