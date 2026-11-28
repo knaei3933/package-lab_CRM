@@ -88,6 +88,8 @@ manifestは現行backup formで必須成果物であり、`BACKUP_MANIFEST_GPG` 
 | `BACKUP_PGCONNECT_TIMEOUT` | libpq timeout | 既定10秒、非整数はcutover前提でstop |
 | `TMPDIR` | drill work root | 任意。先に権限0700で作る。60文字まで。こえると復元の確かめが終了2で止まる。短い権限限定path推奨 |
 
+`PG_RESTORE_CMD`・`PG_DUMP_CMD`・`PGPASSFILE` の 3 つだけは、cutover が受けついだ `PG*` を消すとき（`clear_postgres_environment`）にも残り、rollback の復元（`restore-verification.sh` の任意の上書き）にそのまま効く。ほかの `PG*`・`PG_*`（`PGHOST`・`PG_PSQL_CMD` など）は消えるので、宛先は URL だけで決まる。
+
 `RESTORE_TARGET_DB` と `RESTORED_STORAGE_DIR` は現行 drillのcaller envではなくなった。設定してもcutover rollbackは前提として要求しない。
 
 ## 7. 承認前に決まっていなければならないこと
