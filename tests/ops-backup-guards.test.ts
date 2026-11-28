@@ -541,7 +541,45 @@ describe('backup verification keyring check', () => {
       });
     }
   }
+
+  // fix3 L-2: the keyring's gpg-agent (started by the round trip, or already running) was left behind after the run. The script's
+  // cleanup now stops the agent of BACKUP_GPG_HOMEDIR, whichever way the run ends. Only this test's own keyrings are looked at.
+  it('sees the gpg-agent of a test keyring while it runs (the look below is not blind)', async () => {
+    const c = await makeCase();
+    gpgHomes.push(c.home);
+    await new Promise(resolve => execFile('gpg-connect-agent', ['--homedir', c.home, '/bye'], { timeout: 30_000 }, resolve));
+    expect((await agentsOf(c.home)).length).toBe(1);
+    await new Promise(resolve => execFile('gpgconf', ['--homedir', c.home, '--kill', 'gpg-agent'], { timeout: 10_000 }, resolve));
+    expect(await agentsOf(c.home)).toEqual([]);
+  });
+  for (const kind of ['secret', 'encryption-secret-removed'] as const) {
+    it(`leaves no gpg-agent of the keyring when the run fails (${kind})`, async () => {
+      const { c, result } = await keyringCase(kind);
+      expect(result.code).toBe(2);
+      expect(result.stderr).toMatch(kind === 'secret' ? /could not create isolated restore verification database/ : /cannot decrypt/);
+      expect(await agentsOf(c.home)).toEqual([]);
+    });
+  }
 });
+
+/** The pids of the gpg-agent processes whose command line names `home` as --homedir (this test's own keyrings only). */
+async function agentsOf(home: string) {
+  const alive = (pid: number) => {
+    try { return !readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]?.startsWith('Z'); } catch { return false; }
+  };
+  const found: number[] = [];
+  for (const entry of await readdir('/proc')) {
+    if (!/^\d+$/.test(entry)) continue;
+    let args: string[] = [];
+    try { args = readFileSync(`/proc/${entry}/cmdline`, 'utf8').split('\0'); } catch { continue; }
+    if (path.basename(args[0] ?? '') !== 'gpg-agent') continue;
+    const at = args.indexOf('--homedir');
+    if (at >= 0 && args[at + 1] === home) found.push(Number(entry));
+  }
+  // a stopped agent may still be on its way out: look again for up to 2 s before reporting one
+  for (let tenth = 0; tenth < 20 && found.some(alive); tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
+  return found.filter(alive);
+}
 
 /**
  * D4: restore-verification.sh refuses a TMPDIR (or KANEI_PREFLIGHT_TMPDIR) longer than 60 characters right after the token check,

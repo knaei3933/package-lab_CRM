@@ -280,6 +280,9 @@ cleanup() {
         "result: failure; no new success marker was written; reason: ${failure_reason}; inspect operator logs"
     fi
   fi
+  # The keyring's gpg-agent (started by the round trip or the restore proof) would outlive the run when it is not started by systemd
+  # (fix3 L-2). Stop it, whichever way the run ended; a missing gpgconf or an agent that is not running changes nothing.
+  gpgconf --homedir "$BACKUP_GPG_HOMEDIR" --kill gpg-agent >/dev/null 2>&1 9>&- 8>&- || true
   cd "$restore_home"
   exit "$cleanup_status"
 }

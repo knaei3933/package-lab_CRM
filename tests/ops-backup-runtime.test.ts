@@ -1633,3 +1633,37 @@ describe('backup encryption uses only BACKUP_GPG_HOMEDIR, never the default gpg 
     }
   }, BACKUP_TEST_CEILING_MS);
 });
+
+/** The live gpg-agent processes whose command line names `home` as --homedir (only this file's own keyring is asked about). */
+async function agentsOf(home: string) {
+  const alive = (pid: number) => {
+    try { return !readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]?.startsWith('Z'); } catch { return false; }
+  };
+  const found: number[] = [];
+  for (const entry of await readdir('/proc')) {
+    if (!/^\d+$/.test(entry)) continue;
+    let args: string[] = [];
+    try { args = readFileSync(`/proc/${entry}/cmdline`, 'utf8').split('\0'); } catch { continue; }
+    if (path.basename(args[0] ?? '') !== 'gpg-agent') continue;
+    const at = args.indexOf('--homedir');
+    if (at >= 0 && args[at + 1] === home) found.push(Number(entry));
+  }
+  for (let tenth = 0; tenth < 20 && found.some(alive); tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
+  return found.filter(alive);
+}
+
+// fix3 L-2: the keyring's gpg-agent was left running after the run; cleanup now stops it (here: the success ending).
+describe('backup leaves no gpg-agent of BACKUP_GPG_HOMEDIR behind (L-2)', () => {
+  afterEach(async () => { await reapOwnProcesses(); });
+
+  it('stops the keyring agent when the run succeeds, also one that was already running before the run', async () => {
+    await new Promise(resolve => execFile('gpg-connect-agent', ['--homedir', gpgHome, '/bye'], { timeout: 30_000 }, resolve));
+    expect((await agentsOf(gpgHome)).length, 'an agent of the test keyring runs before the backup').toBe(1);
+    await runBackup();
+    const success = JSON.parse(await readFile(path.join(state, 'last-success.json'), 'utf8'));
+    expect(success.status).toBe('success');
+    successTimestamp = success.timestamp;
+    successArtifacts = { database: success.primary.database, documents: success.primary.documents, manifest: success.primary.manifest };
+    expect(await agentsOf(gpgHome)).toEqual([]);
+  }, BACKUP_TEST_CEILING_MS);
+});
