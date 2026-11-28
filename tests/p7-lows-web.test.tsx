@@ -35,7 +35,9 @@ describe('p7 remaining low fixes (web)', () => {
     expect(viewer?.doHere).toContain('行は表示だけです');
     expect(viewer?.doHere).not.toContain('項目を押すと');
     expect(screenGuideFor('/dashboard', 'staff')?.doHere).toContain('項目を押すと');
-    expect(screenGuideFor('/dashboard', 'auditor')?.doHere).toContain('項目を押すと');
+    // p7/polish D28: the auditor has its own read-only dashboard line now (tests/p7-polish-guides.test.tsx).
+    expect(screenGuideFor('/dashboard', 'auditor')?.doHere).not.toContain('項目を押すと');
+    expect(screenGuideFor('/dashboard', 'auditor')?.doHere).toContain('監査のため記録・変更はできません');
   });
 
   it('list guides match what viewer and auditor can actually do', async () => {

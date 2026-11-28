@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 const guidePath = vi.hoisted(() => ({ current: '/dashboard' }));
 vi.mock('next/navigation', () => ({ usePathname: () => guidePath.current }));
 
-const { screenGuideFor } = await import('../apps/web/src/lib/navigation.js');
+const { screenGuideFor, SCREEN_GUIDES } = await import('../apps/web/src/lib/navigation.js');
 const { ScreenGuideLine } = await import('../apps/web/src/components/ScreenGuide.js');
 const { RenderedContextProvider } = await import('../apps/web/src/components/RenderedContext.js');
 
@@ -29,6 +29,7 @@ const EXPECTED_KO: Array<[string, 'viewer' | 'auditor', string]> = [
   ['/approvals', 'viewer', `디자인별 고객·세븐화학 승인 상태와 기록 목록입니다. ${VIEWER_KO_TAIL}`],
   ['/maker-po', 'viewer', `제조사 발주서 작성·대표 승인·발송·수입 확인 상태와 이력 목록입니다. ${VIEWER_KO_TAIL}`],
   ['/deliveries', 'viewer', `납품과 수수료 준비 상태 목록입니다. ${VIEWER_KO_TAIL}`],
+  ['/dashboard', 'auditor', `「지금 일어나고 있는 일」을 위에서부터 순서대로 봅니다. ${AUDITOR_KO_TAIL}`],
   ['/orders', 'auditor', `필름 발주와 세븐화학 발주서 목록입니다. ${AUDITOR_KO_TAIL}`],
   ['/documents', 'auditor', `이 안건의 문서(발주서·교정본·각종 증빙) 목록입니다. ${AUDITOR_KO_TAIL}`],
   ['/approvals', 'auditor', `디자인별 고객·세븐화학 승인 상태와 기록 목록입니다. ${AUDITOR_KO_TAIL}`],
@@ -49,5 +50,25 @@ describe('D27 (N-3): the Korean of every read-only guide line', () => {
     const html = render(path, role);
     expect(html).toContain(`<span class="p1-ko" lang="ko">${ko}</span>`);
     expect(render(path, role, false)).not.toContain('lang="ko"');
+  });
+});
+
+describe('D28 (lows N-2): the auditor dashboard guide', () => {
+  it('no longer tells the auditor to carry out 「いま自分がやること」', () => {
+    const auditor = screenGuideFor('/dashboard', 'auditor');
+    expect(auditor?.doHere).toBe('「いま起きていること」を上から順に見ます。発注の画面は開けますが、監査のため記録・変更はできません。');
+    expect(auditor?.doHere).not.toContain('進めます');
+    expect(auditor?.doHere).not.toContain('いま自分がやること');
+  });
+
+  it('keeps the operators and the viewer as they were', () => {
+    for (const role of ['admin', 'staff'] as const) expect(screenGuideFor('/dashboard', role)).toEqual(SCREEN_GUIDES['/dashboard']);
+    expect(screenGuideFor('/dashboard', 'viewer')?.doHere).toBe('「いま起きていること」を上から順に見ます。行は表示だけです。発注の画面は閲覧権限では開けません。');
+  });
+
+  it('renders the auditor dashboard line in Japanese and Korean', () => {
+    const html = render('/dashboard', 'auditor');
+    expect(html).toContain('監査のため記録・変更はできません');
+    expect(html).toContain(`<span class="p1-ko" lang="ko">「지금 일어나고 있는 일」을 위에서부터 순서대로 봅니다. ${AUDITOR_KO_TAIL}</span>`);
   });
 });

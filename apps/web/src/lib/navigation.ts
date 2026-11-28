@@ -303,6 +303,11 @@ const ROLE_GUIDE_FACTS: Readonly<Record<NavRole, Partial<Record<string, { doHere
     }
   },
   auditor: {
+    // p7/polish D28 (lows N-2): the auditor reads the dashboard; 「いま自分がやること」 is not theirs to carry out.
+    [DASHBOARD_PATH]: {
+      doHere: '「いま起きていること」を上から順に見ます。発注の画面は開けますが、監査のため記録・変更はできません。',
+      doHereKo: '「지금 일어나고 있는 일」을 위에서부터 순서대로 봅니다. 발주 화면은 열 수 있지만 감사를 위해 기록·변경은 할 수 없습니다.'
+    },
     '/orders': {
       doHere: 'フィルム発注とセブン化学発注書の一覧です。発注の画面は開けますが、監査のため記録・変更はできません。',
       doHereKo: '필름 발주와 세븐화학 발주서 목록입니다. 발주 화면은 열 수 있지만 감사를 위해 기록·변경은 할 수 없습니다.'
