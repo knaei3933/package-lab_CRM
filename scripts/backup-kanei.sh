@@ -304,28 +304,33 @@ lock_fd_owned_by_me() {
   owner=$(stat -L -c '%u' "/proc/self/fd/$1" 2>/dev/null) || return 1
   [[ "$owner" == "$(id -u)" ]]
 }
-if [[ -L "$state_dir/backup.lock" ]]; then
-  echo "refused: $state_dir/backup.lock is a symbolic link" >&2
+# A refusal because of what is at the run lock path (fix3 L-1) is not a normal overlap: someone has to look. It is written to
+# stderr and sent to BACKUP_ALERT_CMD once. last-attempt.json is NOT written: this run does not hold the run lock, so it could
+# overwrite the record of the run that does. "another backup is already running" stays as it was (stderr only).
+refuse_run_lock() {
+  local reason=$1
+  echo "$reason" >&2
+  send_alert "KANEI backup FAILED ${timestamp}" \
+    "result: refused at the run lock; nothing was changed and last-attempt.json was not written; reason: ${reason}; inspect operator logs"
   exit 2
+}
+if [[ -L "$state_dir/backup.lock" ]]; then
+  refuse_run_lock "refused: $state_dir/backup.lock is a symbolic link"
 fi
 # Something other than a regular file (a directory, a FIFO) at the lock path is refused the same way (L-3).
 if [[ -e "$state_dir/backup.lock" && ! -f "$state_dir/backup.lock" ]]; then
-  echo "refused: $state_dir/backup.lock is not a regular file" >&2
-  exit 2
+  refuse_run_lock "refused: $state_dir/backup.lock is not a regular file"
 fi
 [[ -e "$state_dir/backup.lock" ]] || ( set -o noclobber; : > "$state_dir/backup.lock" ) 2>/dev/null || true
 # A failed open (a lock file this user cannot read, e.g. mode 0200) is not a race and is reported as what it is (L-B).
 if ! { exec 9<"$state_dir/backup.lock"; } 2>/dev/null; then
-  echo "refused: $state_dir/backup.lock could not be opened for reading" >&2
-  exit 2
+  refuse_run_lock "refused: $state_dir/backup.lock could not be opened for reading"
 fi
 if ! lock_fd_matches_path 9 "$state_dir/backup.lock"; then
-  echo "refused: $state_dir/backup.lock changed while it was opened" >&2
-  exit 2
+  refuse_run_lock "refused: $state_dir/backup.lock changed while it was opened"
 fi
 if ! lock_fd_owned_by_me 9; then
-  echo "refused: $state_dir/backup.lock is owned by another user" >&2
-  exit 2
+  refuse_run_lock "refused: $state_dir/backup.lock is owned by another user"
 fi
 if ! flock -n 9; then
   echo 'another backup is already running' >&2

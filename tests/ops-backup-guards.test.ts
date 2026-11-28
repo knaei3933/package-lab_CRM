@@ -1,6 +1,6 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { link, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -333,6 +333,94 @@ describe('backup lock files', () => {
       const result = await runScript(c, {}, { pathPrefix: await foreignOwnerStat(c, '7') });
       expect(result.code).toBe(2);
       expect(result.stderr).toContain('DOCUMENT_STORAGE_DIR is not a directory');
+    });
+  });
+
+  /**
+   * fix3 L-1: a refusal of the run lock in the state folder because of its shape (not "another backup is already running") used to
+   * leave nothing but a stderr line. It now calls BACKUP_ALERT_CMD once. last-attempt.json is still not written: the run does not hold
+   * the run lock, so it could overwrite the record of the run that does.
+   */
+  describe('state-folder run lock refusals are alerted, not recorded (L-1)', () => {
+    /** A stat stand-in that reports another inode for `stat -c %d:%i:%F -- <lie path>` (what is open on the fd is reported truly). */
+    async function changedInodeStat(c: Case, liePath: string) {
+      const realStat = ['/usr/bin/stat', '/bin/stat'].find(candidate => existsSync(candidate));
+      expect(realStat, 'a real stat binary').toBeDefined();
+      const fakeBin = path.join(c.root, 'inode-bin');
+      await mkdir(fakeBin, { mode: 0o700 });
+      await writeFile(path.join(fakeBin, 'stat'), [
+        '#!/bin/bash',
+        `out=$(${realStat} "$@") || exit $?`,
+        `case " $* " in *" -- ${liePath} "*) out=\${out/:/:9} ;; esac`,
+        'printf "%s\\n" "$out"'
+      ].join('\n'), { mode: 0o700 });
+      return fakeBin;
+    }
+    const SHAPES: [string, string, (c: Case, lock: string) => Promise<{ pathPrefix?: string }>][] = [
+      ['a symbolic link', 'is a symbolic link', async (c, lock) => {
+        await writeFile(path.join(c.root, 'target'), PRECIOUS, { mode: 0o600 });
+        await symlink(path.join(c.root, 'target'), lock);
+        return {};
+      }],
+      ['a directory', 'is not a regular file', async (_c, lock) => { await mkdir(lock, { mode: 0o700 }); return {}; }],
+      ['a file that changed while it was opened', 'changed while it was opened', async (c, lock) => {
+        await writeFile(lock, '', { mode: 0o600 });
+        return { pathPrefix: await changedInodeStat(c, lock) };
+      }],
+      ['an unreadable file', 'could not be opened for reading', async (_c, lock) => {
+        expect(process.getuid?.(), 'this check needs a non-root user').not.toBe(0);
+        await writeFile(lock, '', { mode: 0o200 });
+        return {};
+      }],
+      ['a file owned by another user', 'is owned by another user', async (c, lock) => {
+        await writeFile(lock, '', { mode: 0o644 });
+        return { pathPrefix: await foreignOwnerStat(c, '9') };
+      }]
+    ];
+    for (const [label, words, prepare] of SHAPES) {
+      it(`refuses ${label} at the run lock with rc 2, alerts once, and writes no last-attempt.json`, async () => {
+        const c = await makeCase();
+        const lock = path.join(c.state, 'backup.lock');
+        const alert = path.join(c.root, 'alert.txt');
+        const options = await prepare(c, lock);
+        const result = await runScript(c, { BACKUP_ALERT_CMD: `cat >> ${JSON.stringify(alert)}` }, { ...options, timeoutMs: 15_000 });
+        const line = `refused: ${lock} ${words}`;
+        expect(result.code).toBe(2);
+        expect(result.stderr).toContain(line);
+        expect(result.stdout).not.toContain('backup stage');
+        expect(existsSync(path.join(c.state, 'last-attempt.json'))).toBe(false);
+        expect(existsSync(alert), 'an alert was sent').toBe(true);
+        const text = readFileSync(alert, 'utf8');
+        expect(text.match(/^KANEI backup /gm)).toEqual(['KANEI backup ']);
+        expect(text).toMatch(/^KANEI backup FAILED \d{14}\n/);
+        expect(text).toContain(`reason: ${line};`);
+        expect(text).toContain('last-attempt.json was not written');
+        // nothing of the TMPDIR side was touched: the run stopped at the first lock
+        expect(await readdir(c.tmp)).toEqual([]);
+      });
+    }
+
+    it('still refuses "another backup is already running" quietly: no alert, no last-attempt.json (unchanged)', async () => {
+      const c = await makeCase();
+      const lock = path.join(c.state, 'backup.lock');
+      const alert = path.join(c.root, 'alert.txt');
+      await writeFile(lock, '', { mode: 0o600 });
+      const holder = spawn('flock', ['-o', lock, 'sleep', '30'], { detached: true, stdio: 'ignore' });
+      try {
+        let held = false;
+        for (let tenth = 0; tenth < 100 && !held; tenth += 1) {
+          held = await new Promise<boolean>(resolve => execFile('flock', ['-n', lock, 'true'], error => resolve(Boolean(error))));
+          if (!held) await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        expect(held, 'the stand-in run holds the lock').toBe(true);
+        const result = await runScript(c, { BACKUP_ALERT_CMD: `cat >> ${JSON.stringify(alert)}` }, { timeoutMs: 15_000 });
+        expect(result.code).toBe(2);
+        expect(result.stderr).toContain('another backup is already running');
+        expect(existsSync(path.join(c.state, 'last-attempt.json'))).toBe(false);
+        expect(existsSync(alert)).toBe(false);
+      } finally {
+        try { process.kill(-holder.pid!, 'SIGKILL'); } catch { /* gone */ }
+      }
     });
   });
 });
