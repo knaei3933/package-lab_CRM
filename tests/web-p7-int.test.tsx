@@ -103,8 +103,9 @@ describe('P7 /partners screen', () => {
     expect(html).toContain('使用停止にする');
     for (const name of ['name', 'externalCode', 'postalCode', 'address', 'phone']) expect(html, name).toContain(`name="${name}"`);
     expect(html).toContain('value="100-0005"');
+    // p7/seven: this list has no セブン化学, so its registration comes first.
     expect(submitLabels(html)).toEqual([
-      '顧客を登録する', '連絡先を登録する', '住所・電話を保存する', '名前・コードを保存する', '使用停止にする',
+      'セブン化学を登録する', '顧客を登録する', '連絡先を登録する', '住所・電話を保存する', '名前・コードを保存する', '使用停止にする',
       '連絡先を登録する', '住所・電話を保存する', '名前・コードを保存する', '使用停止にする'
     ]);
     expect(HANGUL.test(html)).toBe(false);

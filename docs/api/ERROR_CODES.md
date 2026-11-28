@@ -445,6 +445,7 @@ P4 で既存コードに足した項目（コードは同じ）:
 | `PARTNER_ACCOUNT_INVALID` | 422 | 顧客の名前（200 文字まで）を入力してください。取引先コードは 64 文字までです | P7: `POST /api/partner-accounts` と `PATCH …/identity` の `name`（空・200 文字超・制御文字）または `externalCode`（64 文字超）が不正。`PATCH …/activation` の `isActive` が boolean でないときも同じコード。`field` に項目名が入る |
 | `PARTNER_PROFILE_INVALID` | 422 | 郵便番号は 7 桁の数字、電話番号は数字とハイフン、住所は 300 文字まで（改行・タブは空白に直す。他の制御文字は不可）で入力してください | P7: 郵便番号（`NNN-NNNN`。ハイフンなし・全角・〒は正規化）、住所（300 文字まで。改行・タブは空白に正規化し、他の制御文字は不可）、電話番号（数字 6〜15 桁）の形式違反。`PATCH …/profile` で 3 項目のどれも指定がないときも同じコード。`field` に項目名が入る。入力値は応答に含めない |
 | `PARTNER_ACCOUNT_DUPLICATE` | 409 | 同じ名前の顧客、または同じ取引先コードがすでに登録されています。一覧で確認してください | P7: 同じ名前の顧客、または同じ `externalCode` がすでにある。`field` は `name` か `externalCode` |
+| `SEVEN_ACCOUNT_EXISTS` | 409 | セブン化学はすでに登録されています。2 つめは登録できません | p7/seven: `POST /api/partner-accounts/seven` で、削除されていないセブン化学の行（使用中・停止中とも）がすでにある |
 | `PARTNER_HAS_OPEN_PROJECTS` | 409 | 終わっていない案件があるため、この顧客を使用停止にできません | P7 partner lifecycle: `PATCH /api/partner-accounts/:accountId/activation` で `isActive=false` のとき、対象顧客の削除されていない `DRAFT` か `ACTIVE` 案件が1件でもある。`ARCHIVED` は終了扱い。終わっていない案件の定義は「`projects.deleted_at` が null かつ `projects.status` が `ARCHIVED` 以外」 |
 
 ## P5 int round 2: 却下の確定 (L-1), 置き換え済みの承認 (L-2)
@@ -481,7 +482,9 @@ Targets that are admin, self-deactivation, and physical deletion are not support
 |---|---|---|---|
 | `USER_NOT_FOUND` | 404 | 利用者が見つかりません | 停止済み・再開済み・パスワード出しなおし・役割変更の対象が有効な staff/viewer/auditor でない |
 | `USER_LOGIN_NAME_EXISTS` | 409 | このログイン名はすでに使われています。別のログイン名を入力してください | 大文字・小文字を区別しないで同じとみなす。`POST /api/users` |
-| `USER_ONE_TIME_KEY_FORBIDDEN` | 400 | はじめのパスワードは一度だけ表示します。画面からもう一度新しい操作として送ってください | `POST /api/users` と `POST /api/users/:userId/password-reset` に `Idempotency-Key` を付けた |
+| `USER_ONE_TIME_KEY_FORBIDDEN` | 400 | はじめのパスワードは一度だけ表示します。画面からもう一度新しい操作として送ってください | `POST /api/users`・`POST /api/users/:userId/password-reset`・`POST /api/me/password`（p7/seven）に `Idempotency-Key` を付けた |
+| `CURRENT_PASSWORD_REQUIRED` | 422 | いまのパスワードを入力してください | p7/seven: `POST /api/me/password` の `currentPassword` が無い・空・文字列でない・1024 文字より長い（`field: currentPassword`） |
+| `CURRENT_PASSWORD_INCORRECT` | 422 | いまのパスワードが正しくありません | p7/seven: `POST /api/me/password` のいまのパスワードがちがう。ログインのロックと同じく `LOGIN_FAILED` 1 件に数える（5 件で `LOGIN_TEMPORARILY_LOCKED` 429） |
 | `USER_ADMIN_TARGET_FORBIDDEN` | 422 | 代表者の停止・役割変更はこの画面では行えません | 対象が admin。admin の追加・昇格・降格の道は P7 では作らない |
 | `USER_SELF_DEACTIVATION_FORBIDDEN` | 422 | 自分自身は停止できません | 呼び出した代表が自分を `deactivate` しようとした |
 | `USER_INACTIVE` | 422 | 停止中の利用者は、再開してからパスワードを出しなおせます | 停止中の対象に対する `password-reset` |
