@@ -1344,6 +1344,15 @@ describe('no write of the password to any file, seen by the kernel (strace)', ()
     try {
       await mkdir(path.join(sub, 'inner'), { recursive: true, mode: 0o700 });
       await writeFile(neighbour, `x ${legacy} x\ny ${legacy}-${process.pid + 1}-${'0'.repeat(16)} y\n`, { mode: 0o600 });
+      // fix7 L-4: a run of the same pid (a pid used again, another PID namespace) differs from this one by the nonce alone. Its markers
+      // (a fixed all-zero nonce, unless this run's nonce is that, and a fresh random one) are not hits: so a nonce fixed to one value fails here.
+      const ownNonce = MARKER.slice(-16);
+      expect(/^(.)\1{15}$/.test(ownNonce), 'the nonce is not one character repeated (a fixed stand-in)').toBe(false);
+      const samePid = path.join(sub, 'inner', 'same-pid.log');
+      const fixedNonce = ownNonce === '0'.repeat(16) ? '1'.repeat(16) : '0'.repeat(16);
+      let randomNonce = randomBytes(8).toString('hex');
+      while (randomNonce === ownNonce) randomNonce = randomBytes(8).toString('hex');
+      await writeFile(samePid, `z ${legacy}-${process.pid}-${fixedNonce} z\nw ${legacy}-${process.pid}-${randomNonce} w\n`, { mode: 0o600 });
       await writeFile(own, `x ${MARKER} x\n`, { mode: 0o600 });
       expect(await newOutsideFilesHolding(before, [MARKER]), 'only the file with this run\'s own marker').toEqual([own]);
     } finally {
