@@ -23,6 +23,7 @@ NAS 上で Docker を使う場合でも、バックアップは host 側の syst
 - `BACKUP_GPG_PUBLIC_KEY`: 暗号化用公開鍵。
 - `BACKUP_GPG_HOMEDIR`: 復元証明用 keyring（秘密鍵あり）。0700 にする。
 - `BACKUP_VERIFY_DATABASE_URL`: `kanei_backup_verify_<suffix>` という名前の_scratch_ DB。毎回 `DROP --force` と `CREATE` を繰り返す。
+  - この URL のユーザーには **`CREATEDB` の権限が要る**（`BACKUP_VERIFY_ADMIN_DATABASE`、既定 `postgres` につないで `dropdb`・`createdb` する）。権限が無いと、毎回 `could not create isolated restore verification database`・終了 2 で止まり、新しい成功の印は出ない。本番の前に、このユーザーで `kanei_backup_verify_*` を 1 つ作って消せることを確かめる。
 
 省略時の運用値:
 
