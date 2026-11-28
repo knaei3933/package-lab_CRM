@@ -16,7 +16,8 @@ export const PROJECT_NAME_MAX = 200;
 export function isProjectRouteCode(value: unknown): value is string {
   return typeof value === 'string'
     && value.length > 0
-    && value.length <= PROJECT_CODE_MAX
+    // Code points, like every other name limit (p7/polish D23): 𠮷 counts as one letter.
+    && [...value].length <= PROJECT_CODE_MAX
     && value !== '.'
     && value !== '..'
     && /^[\p{L}\p{N}._-]+$/u.test(value);
@@ -51,6 +52,6 @@ export function validateProjectCreateText(value: unknown): ProjectCreateTextVali
   // The screen trims before this call; the API now does too. Interior controls,
   // format characters, and malformed Unicode still fail on both callers.
   if (/[\p{Cc}\p{Cf}]/u.test(name) || LONE_SURROGATE.test(name)) return { ok: false, code: 'PROJECT_NAME_INVALID' };
-  if (name.length > PROJECT_NAME_MAX) return { ok: false, code: 'PROJECT_NAME_INVALID' };
+  if ([...name].length > PROJECT_NAME_MAX) return { ok: false, code: 'PROJECT_NAME_INVALID' };
   return { ok: true, input: { code, name } };
 }

@@ -39,9 +39,10 @@ function form(entries: Record<string, string>): FormData {
 const GOOD = { code: 'PRJ-2026-001', name: '合成案件', endCustomerAccountId: A, sevenAccountId: B, makerAccountId: C };
 
 describe('checkProjectInput', () => {
-  it('accepts a complete submit and trims the text', () => {
-    const r = lib.checkProjectInput(form({ ...GOOD, code: '  PRJ-2026-001 ', name: ' 合成案件 ' }));
+  it('accepts a complete submit and trims the name (the code is checked as typed, like the API: p7/polish D23)', () => {
+    const r = lib.checkProjectInput(form({ ...GOOD, name: ' 合成案件 ' }));
     expect(r).toEqual({ ok: true, input: GOOD });
+    expect(lib.checkProjectInput(form({ ...GOOD, code: '  PRJ-2026-001 ' }))).toMatchObject({ ok: false, message: lib.PROJECT_CODE_INVALID_MESSAGE });
   });
   it.each([
     ['empty code', { code: '' }, '案件コードを入力してください。'],

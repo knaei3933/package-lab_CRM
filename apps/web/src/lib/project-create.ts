@@ -102,7 +102,9 @@ export type ProjectInputCheck = { ok: true; input: ProjectInput } | { ok: false;
 
 /** The shape check of a submit (the API checks again: roles, active, duplicates). Messages are the dictionary's where one fits. */
 export function checkProjectInput(formData: FormData): ProjectInputCheck {
-  const code = text(formData, 'code');
+  // p7/polish D23: the code is checked as typed, as the API does (a padded code is refused, never trimmed).
+  const rawCode = formData.get('code');
+  const code = typeof rawCode === 'string' ? rawCode : '';
   const name = text(formData, 'name');
   const endCustomerAccountId = text(formData, 'endCustomerAccountId');
   const sevenAccountId = text(formData, 'sevenAccountId');

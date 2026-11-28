@@ -66,7 +66,8 @@ export function UserCreateForm({ action }: { action: FormAction }) {
       </label>
       <label className="p7-users-field">
         表示名 <Ko>표시 이름</Ko>
-        <input name="displayName" type="text" required maxLength={64} autoComplete="off" />
+        {/* The API allows 64 code points; HTML maxLength counts UTF-16 units, so leave room for 64 of any width. */}
+        <input name="displayName" type="text" required maxLength={128} autoComplete="off" />
       </label>
       <label className="p7-users-field">
         役割 <Ko>역할</Ko>
