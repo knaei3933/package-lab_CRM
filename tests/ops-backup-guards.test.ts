@@ -345,38 +345,105 @@ function gpg(home: string, args: string[], input?: string) {
  * Real gpg, with keyrings in this run's own folder under TMPDIR.
  */
 describe('backup verification keyring check', () => {
-  async function keyringCase(kind: 'empty' | 'public-only' | 'secret') {
+  const NO_SECRET = 'verification keyring has no secret key';
+  const CANNOT_ENCRYPT = 'BACKUP_GPG_PUBLIC_KEY cannot encrypt a test message (no usable encryption key: missing, expired or revoked)';
+  const CANNOT_DECRYPT = 'verification keyring cannot decrypt a test message encrypted to BACKUP_GPG_PUBLIC_KEY';
+  type Kind = 'empty' | 'public-only' | 'secret' | 'stub-primary' | 'stub-primary-no-encryption-secret' | 'encryption-secret-removed'
+    | 'other-key' | 'sign-only' | 'expired' | 'revoked';
+  /** What each keyring shape must do (L-E: the review's table of 10). */
+  const EXPECTED: Record<Kind, string | 'createdb'> = {
+    empty: NO_SECRET,
+    'public-only': NO_SECRET,
+    secret: 'createdb',
+    'stub-primary': 'createdb',
+    'stub-primary-no-encryption-secret': NO_SECRET,
+    'encryption-secret-removed': CANNOT_DECRYPT,
+    'other-key': CANNOT_DECRYPT,
+    'sign-only': CANNOT_ENCRYPT,
+    expired: CANNOT_ENCRYPT,
+    revoked: CANNOT_ENCRYPT
+  };
+
+  /** Fingerprints (primary, then each subkey in order) of `who` in `home`. */
+  async function fingerprints(home: string, who: string) {
+    const listing = await gpg(home, ['--with-colons', '--list-keys', who]);
+    return listing.split('\n').filter(line => line.startsWith('fpr:')).map(line => line.split(':')[9]);
+  }
+  /** A new key in its own maker home under this run's TMPDIR folder: ed25519 primary and, unless sign-only, a cv25519 encryption subkey. */
+  async function makeKey(c: Case, name: string, shape: 'normal' | 'sign-only' | 'expired') {
+    const maker = path.join(c.root, `gm-${name}`);
+    await mkdir(maker, { mode: 0o700 });
+    gpgHomes.push(maker);
+    const who = `${name}@test.invalid`;
+    const uid = `Kanei Guard ${name} <${who}>`;
+    if (shape === 'normal') {
+      await gpg(maker, ['--passphrase', '', '--quick-generate-key', uid, 'future-default', 'default', '0']);
+    } else if (shape === 'sign-only') {
+      await gpg(maker, ['--passphrase', '', '--quick-generate-key', uid, 'ed25519', 'sign', '0']);
+    } else {
+      // made in 2020 with one day of validity, so both keys are long expired now
+      const past = ['--faked-system-time', '20200101T000000!', '--passphrase', ''];
+      await gpg(maker, [...past, '--quick-generate-key', uid, 'ed25519', 'sign', '1d']);
+      await gpg(maker, [...past, '--quick-add-key', (await fingerprints(maker, who))[0], 'cv25519', 'encr', '1d']);
+    }
+    return { maker, who };
+  }
+
+  async function keyringCase(kind: Kind) {
     const c = await makeCase({ documents: true });
     gpgHomes.push(c.home);
     if (kind !== 'empty') {
-      const maker = path.join(c.root, 'gm');
-      await mkdir(maker, { mode: 0o700 });
-      gpgHomes.push(maker);
-      await gpg(maker, ['--passphrase', '', '--quick-generate-key', 'Kanei Guard Test <guard@test.invalid>', 'default', 'default', '0']);
-      const exported = await gpg(maker, ['--armor', '--export', 'guard@test.invalid']);
-      await writeFile(c.key, exported, { mode: 0o600 });
-      if (kind === 'public-only') await gpg(c.home, ['--import'], exported);
-      else await gpg(c.home, ['--import'], await gpg(maker, ['--armor', '--export-secret-keys', 'guard@test.invalid']));
+      const shape = kind === 'sign-only' ? 'sign-only' : kind === 'expired' ? 'expired' : 'normal';
+      const { maker, who } = await makeKey(c, 'a', shape);
+      if (kind === 'revoked') {
+        // the revocation certificate gpg wrote at creation, armed (its BEGIN line carries a ':' so it cannot be imported by accident)
+        const primary = (await fingerprints(maker, who))[0];
+        const certificate = readFileSync(path.join(maker, 'openpgp-revocs.d', `${primary}.rev`), 'utf8').replace(/^:-----BEGIN/m, '-----BEGIN');
+        await gpg(maker, ['--import'], certificate);
+      }
+      await writeFile(c.key, await gpg(maker, ['--armor', '--export', who]), { mode: 0o600 });
+      if (kind === 'public-only') {
+        await gpg(c.home, ['--import'], await gpg(maker, ['--armor', '--export', who]));
+      } else if (kind === 'other-key') {
+        const other = await makeKey(c, 'b', 'normal');
+        await gpg(c.home, ['--import'], await gpg(other.maker, ['--armor', '--export-secret-keys', other.who]));
+      } else if (kind === 'stub-primary' || kind === 'stub-primary-no-encryption-secret') {
+        await gpg(c.home, ['--import'], await gpg(maker, ['--armor', '--export-secret-subkeys', who]));
+      } else {
+        await gpg(c.home, ['--import'], await gpg(maker, ['--armor', '--export-secret-keys', who]));
+      }
+      if (kind === 'stub-primary-no-encryption-secret' || kind === 'encryption-secret-removed') {
+        // only the secret of the encryption subkey goes ("fpr!" names that one subkey); its public half stays
+        await gpg(c.home, ['--yes', '--delete-secret-keys', `${(await fingerprints(c.home, who))[1]}!`]);
+      }
     }
-    return { c, result: await runScript(c) };
+    const before = await readdir(c.tmp);
+    const result = await runScript(c);
+    return { c, result, before, after: await readdir(c.tmp) };
   }
 
-  for (const kind of ['empty', 'public-only'] as const) {
-    it(`stops with rc 2 and a fixed line on a keyring with no secret key (${kind}), before any database call`, async () => {
-      const { c, result } = await keyringCase(kind);
-      expect(result.code).toBe(2);
-      expect(result.stderr).toContain('verification keyring has no secret key');
-      expect(result.stdout).not.toContain('backup stage');
-      expect(existsSync(c.calls)).toBe(false);
-    });
+  for (const [kind, expected] of Object.entries(EXPECTED) as [Kind, string][]) {
+    if (expected === 'createdb') {
+      it(`goes on to the verification database with a keyring that can restore the backup (${kind})`, async () => {
+        const { c, result } = await keyringCase(kind);
+        expect(result.stderr).not.toMatch(/no secret key|cannot encrypt|cannot decrypt/);
+        expect(result.stderr).toContain('could not create isolated restore verification database');
+        expect(readFileSync(c.calls, 'utf8')).toMatch(/^createdb .*kanei_backup_verify_guard$/m);
+      });
+    } else {
+      it(`stops with rc 2 and "${expected}" on a keyring that cannot restore the backup (${kind}), before any database call`, async () => {
+        const { c, result, before, after } = await keyringCase(kind);
+        expect(result.code).toBe(2);
+        expect(result.stderr).toContain(expected);
+        expect(result.stdout).not.toContain('backup stage');
+        expect(existsSync(c.calls)).toBe(false); // no dropdb, no createdb: the verification database is never touched
+        const state = JSON.parse(readFileSync(path.join(c.state, 'last-attempt.json'), 'utf8')) as { status: string; reason: string };
+        expect(state).toMatchObject({ status: 'failed', reason: expected });
+        // nothing of the round trip is left in TMPDIR (only the TMPDIR lock is new)
+        expect(after.filter(name => !before.includes(name))).toEqual(['.kanei-backup-tmp.lock']);
+      });
+    }
   }
-
-  it('goes on to the verification database with a keyring that holds a secret key', async () => {
-    const { c, result } = await keyringCase('secret');
-    expect(result.stderr).not.toContain('no secret key');
-    expect(result.stderr).toContain('could not create isolated restore verification database');
-    expect(readFileSync(c.calls, 'utf8')).toMatch(/^createdb .*kanei_backup_verify_guard$/m);
-  });
 });
 
 /**

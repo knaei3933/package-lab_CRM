@@ -405,6 +405,25 @@ if ! grep -q '^sec:' <<< "$secret_key_listing"; then
   { echo "$failure_reason" >&2; exit 2; }
 fi
 unset secret_key_listing
+# A secret key alone does not prove this keyring can restore what this run will write (L-E): the encryption subkey's secret may be
+# missing (ssb#), the secret may belong to another key, or BACKUP_GPG_PUBLIC_KEY may have no usable encryption key (sign-only,
+# expired, revoked). So, before the verification database is touched, one short text is encrypted to BACKUP_GPG_PUBLIC_KEY the way
+# the backup is, and decrypted with this keyring the way the restore proof does. Ciphertext and text stay in pipes and variables:
+# nothing of the round trip is written to a file.
+keyring_probe="kanei backup keyring probe ${timestamp} $$"
+if ! keyring_probe_cipher=$(printf '%s\n' "$keyring_probe" | gpg --homedir "$BACKUP_GPG_HOMEDIR" --batch --quiet --yes \
+    --trust-model always --armor --recipient-file "$BACKUP_GPG_PUBLIC_KEY" --encrypt 2>/dev/null 9>&- 8>&-) \
+  || [[ -z "$keyring_probe_cipher" ]]; then
+  failure_reason='BACKUP_GPG_PUBLIC_KEY cannot encrypt a test message (no usable encryption key: missing, expired or revoked)'
+  { echo "$failure_reason" >&2; exit 2; }
+fi
+if ! keyring_probe_plain=$(printf '%s\n' "$keyring_probe_cipher" | gpg --homedir "$BACKUP_GPG_HOMEDIR" --batch --quiet \
+    --decrypt 2>/dev/null 9>&- 8>&-) \
+  || [[ "$keyring_probe_plain" != "$keyring_probe" ]]; then
+  failure_reason='verification keyring cannot decrypt a test message encrypted to BACKUP_GPG_PUBLIC_KEY'
+  { echo "$failure_reason" >&2; exit 2; }
+fi
+unset keyring_probe keyring_probe_cipher keyring_probe_plain
 retention_days=${BACKUP_RETENTION_DAYS:-35}
 daily_keep=${BACKUP_DAILY_KEEP:-7}
 weekly_keep=${BACKUP_WEEKLY_KEEP:-4}

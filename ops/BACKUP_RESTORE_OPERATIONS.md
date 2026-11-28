@@ -21,7 +21,7 @@ NAS 上で Docker を使う場合でも、バックアップは host 側の syst
 - `BACKUP_ROOT`: 一次保存先。
 - `BACKUP_SECONDARY_ROOT`: 独立した二次保存先。実在のホスト名・認証情報はリポジトリに書かず、NAS/SMB/NFS などを事前に mount したローカルパスとして与える。
 - `BACKUP_GPG_PUBLIC_KEY`: 暗号化用公開鍵。
-- `BACKUP_GPG_HOMEDIR`: 復元証明用 keyring（秘密鍵あり）。0700 にする。
+- `BACKUP_GPG_HOMEDIR`: 復元証明用 keyring（秘密鍵あり）。0700 にする。検証 DB にさわる前に、短い文を `BACKUP_GPG_PUBLIC_KEY` で暗号化し、この keyring で復号する往復を 1 回する（ファイルには書かない）。秘密鍵がない keyring は `verification keyring has no secret key`、公開鍵に使える暗号の鍵がない（署名だけ・期限切れ・失効）ときは `BACKUP_GPG_PUBLIC_KEY cannot encrypt a test message (…)`、復号できない（暗号の副鍵の秘密がない・別の鍵・パスフレーズつき）ときは `verification keyring cannot decrypt a test message encrypted to BACKUP_GPG_PUBLIC_KEY` で、どれも終了コード 2・失敗の記録と通知で止まる。
 - `BACKUP_VERIFY_DATABASE_URL`: `kanei_backup_verify_<suffix>` という名前の_scratch_ DB。毎回 `DROP --force` と `CREATE` を繰り返す。
   - この URL のユーザーには **`CREATEDB` の権限が要る**（`BACKUP_VERIFY_ADMIN_DATABASE`、既定 `postgres` につないで `dropdb`・`createdb` する）。権限が無いと、毎回 `could not reset isolated restore verification database` か `could not create isolated restore verification database`・終了 2 で止まり、新しい成功の印は出ない。本番の前に、このユーザーで `kanei_backup_verify_*` を 1 つ作って消せることを確かめる。
 
