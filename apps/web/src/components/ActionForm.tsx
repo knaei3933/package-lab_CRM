@@ -57,13 +57,16 @@ export function ActionForm({ action, submitLabel, children, hint, hintKo, submit
   const [state, formAction, pending] = useActionState(action, null);
   // P4 H13: a class, not an inline style — an inline style beat the 44px target and the hover of p3-polish.
   const buttonClass = tone === 'danger' ? 'ui-button--danger' : quiet ? 'ui-button--subtle' : 'ui-button';
+  // p7/polish fix 1 (review N-3): the dialog's confirm button takes the colour of the button that opened it,
+  // unless the confirm options name a tone themselves.
+  const confirmOptions = confirm && confirm.tone === undefined && tone === 'danger' ? { ...confirm, tone } : confirm;
   return (
     <FeedbackForm
       action={formAction}
       state={state}
       pending={pending}
-      confirm={resolverFromOptions(confirm, submitLabel)}
-      dialogDefaults={confirm ? { options: confirm, confirmLabel: confirm.confirmLabel ?? submitLabel } : undefined}
+      confirm={resolverFromOptions(confirmOptions, submitLabel)}
+      dialogDefaults={confirmOptions ? { options: confirmOptions, confirmLabel: confirmOptions.confirmLabel ?? submitLabel } : undefined}
       intentLabel={intentLabel ?? submitLabel}
       style={{ display: 'grid', gap: 10 }}
     >
