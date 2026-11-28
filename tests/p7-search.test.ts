@@ -301,6 +301,27 @@ describe('p7/search filters', () => {
     expect([...first.body.orders, ...next.body.orders].map((row) => row.code).sort()).toHaveLength(4);
   });
 
+  it('D18 (polish review L-4): a project code stored full-width is found by the half-width word, through the project code column', async () => {
+    // The project and its order live only inside this test, so the counts of the other tests stay as they are.
+    // Neither the order code nor the project name holds the word: only the project code column can match.
+    const wideProject = uuidv7();
+    const WIDE_CODE = 'ＮＦＫ－ＰＪ'; // ＮＦＫ－ＰＪ
+    await db.execute(sql`insert into projects (id, code, name, business_unit, route, lead_source,
+        end_customer_account_id, seven_account_id, maker_account_id, created_by_user_id, status) values
+      (${wideProject}, ${WIDE_CODE}, '合成全角案件', 'F1', 'F1', 'KANEI', ${id.custA}, ${id.seven}, ${id.maker}, ${id.admin}, 'ACTIVE')`);
+    try {
+      const orderId = await insertOrder(wideProject, 'WIDE-ONLY-ORDER', '2026-08-01T00:00:00Z');
+      const found = async (value: string) => (await search('admin', q({ q: value }))).body.orders.map((row) => [row.code, row.projectCode]);
+      expect(await found('NFK-PJ')).toEqual([['WIDE-ONLY-ORDER', WIDE_CODE]]);
+      expect(await found('nfk-pj')).toEqual([['WIDE-ONLY-ORDER', WIDE_CODE]]);
+      expect(await found(WIDE_CODE)).toEqual([['WIDE-ONLY-ORDER', WIDE_CODE]]);
+      expect((await search('admin', q({ q: 'NFK-PJ' }))).body.orders[0]?.id).toBe(orderId);
+    } finally {
+      await db.execute(sql`delete from film_supply_orders where project_id = ${wideProject}`);
+      await db.execute(sql`delete from projects where id = ${wideProject}`);
+    }
+  });
+
   it('filters by status, only the known values', async () => {
     expect((await search('admin', q({ status: 'ON_HOLD' }))).body.orders.map((row) => row.code)).toEqual(['FSO-P7S-B-002']);
     expect((await search('admin', q({ status: 'CANCELLED' }))).body.orders).toHaveLength(2);
