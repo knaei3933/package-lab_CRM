@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
-import { readFileSync, statSync } from 'node:fs';
-import { link, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { link, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -152,7 +152,7 @@ describe('backup lock files', () => {
 
   // L-2: after the open, what was opened must be the regular file now at the path (same device and inode). The function is cut out
   // of the script and run in a harness that opens fd 9 and then changes the path, the way a swap after the check would.
-  describe('lock_fd_matches_path', () => {
+  describe('lock_fd_matches_path (L-2)', () => {
     async function harness(swap: string) {
       const c = await makeCase();
       const file = path.join(c.root, 'harness.sh');
@@ -192,3 +192,74 @@ describe('backup lock files', () => {
   });
 });
 
+
+/**
+ * D4: restore-verification.sh refuses a TMPDIR (or KANEI_PREFLIGHT_TMPDIR) longer than 60 characters right after the token check,
+ * before its mktemp work folder and before any database call. psql and gpg are stand-ins that record their call; the URL names
+ * port 1. RESTORE_SCRIPT may name another copy of the script (mutation runs).
+ */
+describe('restore-verification early TMPDIR length check (D4)', () => {
+  const restoreScript = process.env.RESTORE_SCRIPT ?? path.join(process.cwd(), 'scripts/restore-verification.sh');
+  async function restoreCase(tmpLength: number, which: 'TMPDIR' | 'KANEI_PREFLIGHT_TMPDIR') {
+    const c = await makeCase({ documents: true });
+    const fakeBin = path.join(c.root, 'restore-bin');
+    await mkdir(fakeBin, { mode: 0o700 });
+    for (const tool of ['psql', 'gpg', 'pg_restore']) {
+      await writeFile(path.join(fakeBin, tool), ['#!/bin/sh', 'printf "%s %s\\n" "$(basename "$0")" "$*" >> "$GUARD_CALLS"', 'exit 1'].join('\n'), { mode: 0o700 });
+    }
+    // a directory whose path is exactly tmpLength characters long
+    const base = path.join(c.root, 'w');
+    const sized = base + 'x'.repeat(tmpLength - base.length);
+    expect(sized.length).toBe(tmpLength);
+    await mkdir(sized, { mode: 0o700 });
+    const short = path.join(c.root, 'tmp');
+    const restored = path.join(c.root, 'restored');
+    await mkdir(restored, { mode: 0o700 });
+    for (const segment of ['db.gpg', 'docs.gpg', 'manifest.gpg']) await writeFile(path.join(c.root, segment), 'segment\n', { mode: 0o600 });
+    const env = {
+      PATH: `${fakeBin}:${process.env.PATH ?? ''}`,
+      HOME: c.root,
+      GUARD_CALLS: c.calls,
+      RESTORE_DATABASE_URL: 'postgresql://kanei_guard@127.0.0.1:1/kanei_restore_drill_guard',
+      RESTORE_TARGET_DB: 'kanei_restore_drill_guard',
+      RESTORE_CONFIRM_TOKEN: 'kanei-restore-confirm-20261119',
+      BACKUP_DATABASE_GPG: path.join(c.root, 'db.gpg'),
+      BACKUP_DOCUMENTS_GPG: path.join(c.root, 'docs.gpg'),
+      BACKUP_MANIFEST_GPG: path.join(c.root, 'manifest.gpg'),
+      RESTORE_GPG_HOMEDIR: c.home,
+      RESTORED_STORAGE_DIR: restored,
+      RESTORE_SOURCE_STORAGE_DIR: c.documents,
+      RESTORE_REPORT: path.join(c.root, 'report.json'),
+      TMPDIR: which === 'TMPDIR' ? sized : short,
+      ...(which === 'KANEI_PREFLIGHT_TMPDIR' ? { KANEI_PREFLIGHT_TMPDIR: sized } : {})
+    };
+    const result = await new Promise<{ code: number; stdout: string; stderr: string }>(resolve => {
+      execFile('bash', [restoreScript], { cwd: process.cwd(), env, timeout: 60_000 }, (error, stdout, stderr) => {
+        const code = error ? (typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : -1) : 0;
+        resolve({ code, stdout: String(stdout), stderr: String(stderr) });
+      });
+    });
+    const calls = existsSync(c.calls) ? readFileSync(c.calls, 'utf8') : '';
+    const workFolders = [...await readdir(sized), ...await readdir(short)].filter(name => name.startsWith('kanei-restore-'));
+    return { ...result, calls, workFolders };
+  }
+
+  for (const which of ['TMPDIR', 'KANEI_PREFLIGHT_TMPDIR'] as const) {
+    it(`refuses a ${which} of 61 characters with rc 2 before any work folder or database call`, async () => {
+      const result = await restoreCase(61, which);
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain('TMPDIR is too long for the schema preflight tool');
+      expect(result.stdout).not.toContain('restore stage');
+      expect(result.workFolders).toEqual([]);
+      expect(result.calls).toBe('');
+    });
+
+    it(`goes on past the length check with a ${which} of exactly 60 characters (it reaches the first psql call)`, async () => {
+      const result = await restoreCase(60, which);
+      expect(result.stderr).not.toContain('too long');
+      expect(result.stdout).toContain('restore stage: preparation');
+      expect(result.calls).toMatch(/^psql /m);
+      expect(result.workFolders).toEqual([]); // the script's own trap removed its work folder
+    });
+  }
+});
