@@ -40,6 +40,20 @@
 set -euo pipefail
 umask 077
 
+# p7/sigterm3 Low-1: the stop on TERM, INT and HUP is the shared scripts/lib/stop-tree.sh (as for run-restore-drill.sh and
+# restore-verification.sh), found next to this script. Without it the script refuses before it touches anything (no state, no
+# work folder, no alert): it never runs without its stop.
+script_dir=$(cd "$(dirname "$0")" && pwd)
+stop_tree_lib="$script_dir/lib/stop-tree.sh"
+if [[ ! -f "$stop_tree_lib" || ! -r "$stop_tree_lib" ]]; then
+  echo "refused: the shared stop functions are missing: $stop_tree_lib (install the whole scripts/ tree, scripts/lib/ included)" >&2
+  exit 2
+fi
+# shellcheck source=lib/stop-tree.sh
+. "$stop_tree_lib"
+stop_tree_label='backup process tree'
+stop_tree_left_text='they were not handed the run lock, which is free once this script exits'
+
 require_env() {
   local name=$1
   [[ -n "${!name:-}" ]] || { echo "required environment variable is missing: ${name}" >&2; exit 2; }
@@ -122,170 +136,14 @@ cleanup_verify_database() {
       >/dev/null 2>&1 || echo 'isolated verification database cleanup failed; inspect PostgreSQL' >&2
 }
 
-# The whole-seconds value of BACKUP_STOP_WAIT_SECONDS, validated BEFORE any arithmetic (it is operator input: nothing
-# unchecked may reach $(( )), where a value like 'x[$(cmd)]' would run a command). Prints the seconds; a bad value is
-# reported on stderr and the default is used.
-stop_wait_seconds() {
-  local raw=${BACKUP_STOP_WAIT_SECONDS-}
-  if [[ -z "$raw" ]]; then
-    printf '10\n'
-  elif [[ "$raw" =~ ^[0-9]{1,4}$ ]] && (( 10#$raw <= 3600 )); then
-    printf '%s\n' "$(( 10#$raw ))"
-  else
-    echo 'BACKUP_STOP_WAIT_SECONDS must be whole seconds from 0 to 3600 (digits only); using the default 10' >&2
-    printf '10\n'
-  fi
-}
-
-# Every descendant of $1 (children, their children, ...) is appended to the global array stop_pids, as "pid:starttime".
-# A child that does not exec (a wrapper script around pg_dump) or the node inside the coproc is a grandchild: only the
-# whole tree is reached. The tree is read from /proc with shell builtins only, so no helper process of this script (a
-# `<(pgrep ...)` subshell, which is itself a child of $1) can show up in it, and no pid that is already gone is listed.
-# The start time is kept so that, just before a signal, a pid that has since been reused by another process is skipped.
-proc_fields() {
-  # $1 = pid; sets proc_state, proc_ppid and proc_start from /proc/<pid>/stat (the fields after the "(comm)" part); returns 1 if gone
-  # or if the line does not have the expected numeric fields (a half-gone process is skipped, never allowed to stop the script).
-  local line rest
-  local -a fields
-  { IFS= read -r line < "/proc/$1/stat"; } 2>/dev/null || return 1
-  rest=${line##*) }
-  fields=($rest)
-  proc_state=${fields[0]-}
-  proc_ppid=${fields[1]-}
-  proc_start=${fields[19]-}
-  [[ "$proc_ppid" =~ ^[0-9]+$ && "$proc_start" =~ ^[0-9]+$ ]]
-}
-
-collect_descendants() {
-  local -A children=()
-  local entry pid proc_state proc_ppid proc_start child queue head=0
-  for entry in /proc/[0-9]*/stat; do
-    pid=${entry#/proc/}; pid=${pid%/stat}
-    proc_fields "$pid" || continue
-    children[$proc_ppid]+="$pid:$proc_start "
-  done
-  queue=("$1")
-  while (( head < ${#queue[@]} )); do
-    for child in ${children[${queue[head]}]-}; do
-      stop_pids+=("$child")
-      queue+=("${child%%:*}")
-    done
-    head=$(( head + 1 ))
-  done
-}
-
-# Still running = the SAME process that was listed ("pid:starttime"; a pid that has since been reused by another process
-# does not count) and not a zombie (it has ended, only its parent has not collected it yet).
-pid_is_running() {
-  local entry=$1 proc_state proc_ppid proc_start
-  proc_fields "${entry%%:*}" || return 1
-  [[ "$proc_start" == "${entry#*:}" && "$proc_state" != Z ]]
-}
-
-# The same process that was listed (same pid AND start time), not a newer one that took the pid.
-signal_listed_process() {
-  local entry=$1 proc_state proc_ppid proc_start
-  proc_fields "${entry%%:*}" || return 0
-  [[ "$proc_start" == "${entry#*:}" ]] || return 0
-  kill -TERM "${entry%%:*}" 2>/dev/null || true
-}
-
-# p7/sigterm: TERM again to every listed process that is still running, and to the processes that have joined the tree since the
-# list was made (added to stop_pids, so they are waited for too). Why a second TERM is needed: a child that bash has forked but
-# that has not yet exec'd its program (pg_dump, gpg, tar) still has this script's trap handler, and a TERM that reaches it then
-# is recorded inside that child and dropped at exec: the first TERM is lost and the program runs on. The next TERM reaches the
-# program itself. A process that ignores TERM on purpose is not forced (the wait below reports it, as before).
-resignal_tree() {
-  local entry known
-  local -a listed=("${stop_pids[@]}")
-  known=" ${stop_pids[*]} "
-  stop_pids=()
-  collect_descendants "$$"
-  local -a now=("${stop_pids[@]}")
-  stop_pids=("${listed[@]}")
-  for entry in "${now[@]}"; do
-    [[ "$known" == *" $entry "* ]] || stop_pids+=("$entry")
-  done
-  for entry in "${stop_pids[@]}"; do
-    if pid_is_running "$entry"; then signal_listed_process "$entry"; fi
-  done
-}
-
-stop_children() {
-  local seconds limit tenth pid entry running
-  seconds=$(stop_wait_seconds)
-  limit=$(( seconds * 10 ))
-  stop_pids=()
-  collect_descendants "$$"
-  if (( ${#stop_pids[@]} == 0 )); then
-    # Nothing was found. If /proc could not be read (hidepid, a restricted mount) there may still be children: the shell
-    # knows its own background jobs (the pipelines and the coproc): each was started in its own process group (set -m above),
-    # so one signal to that group reaches every member and every descendant of the job. Why this cannot hit anything else:
-    # `jobs -p` lists only this shell's own jobs, a job's group id is the pid of that job's leader (a live child of this
-    # script), and a pid is never both a live process and the id of another group. This script's group, its parent's and any other
-    # worker's groups have other ids, so they are never signalled, however the script was started (a terminal, cron, systemd).
-    # If the group is gone or was never made, the leader alone gets TERM.
-    for pid in $(jobs -p); do
-      [[ "$pid" =~ ^[0-9]+$ && "$pid" != "$$" ]] || continue
-      kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
-    done
-    return 0
-  fi
-  # The whole tree, listed before the first signal (a child that dies must not hide its own children).
-  for entry in "${stop_pids[@]}"; do signal_listed_process "$entry"; done
-  # A process of the tree holds the run lock (a copy of fd 9) until it has really ended. Exiting before that frees the
-  # lock late and lets the next run be refused with "another backup is already running". Wait for the tree, for a bounded time.
-  for (( tenth = 0; tenth <= limit; tenth += 1 )); do
-    running=
-    for entry in "${stop_pids[@]}"; do
-      if pid_is_running "$entry"; then running+="${entry%%:*} "; fi
-    done
-    [[ -n "$running" ]] || return 0
-    (( tenth < limit )) && sleep 0.1
-    # every half second, TERM again (a TERM that reached a child before its exec was lost, see resignal_tree)
-    if (( tenth < limit && tenth % 5 == 4 )); then resignal_tree; fi
-  done
-  echo "backup process tree (children and descendants) still running after ${seconds}s: ${running}; they were not handed the run lock, which is free once this script exits" >&2
-}
-
+# The stop itself (stop_tree: TERM to the whole tree and to the processes of this script's running jobs' groups, TERM again every
+# half second, the bounded wait, the tree and the groups read once more before it returns) and the recording of a signal while a
+# job is being started (defer_signals / resume_signals) are the shared functions of scripts/lib/stop-tree.sh (sourced at the top).
 on_signal() {
   local code=$1 signal=$2
   failure_reason="terminated by ${signal}"
-  stop_children
+  stop_tree
   exit "$code"
-}
-
-# p7/sigterm: a signal that arrives while a pipeline (`a | b &`) is being started is only recorded, and handled once the whole
-# pipeline has started. Why: bash runs a pending trap at the start of EACH element of a pipeline (bash 5.1 execute_cmd.c,
-# execute_command_internal: run_pending_traps), so a trap can run after `a` was forked and before `b` was. In that state every
-# SIMPLE command of the trap (an assignment, a command substitution, anything) ends with bash waiting for `a` (execute_cmd.c, the
-# `already_making_children && pipe_out == NO_PIPE` case: stop_pipeline + wait_for(last_made_pid)), while this shell still holds the
-# read end of the pipe and `b` (gpg) does not exist yet. `a` (pg_dump) blocks writing to that pipe for ever: the script never ends
-# and keeps the run lock (p7-stack4-accept Medium-1, reproduced by injecting SIGTERM at the dump leader's setpgid). So the trap
-# that records the signal is an ARITHMETIC command (( )), which is not a simple command: it runs no program, starts no process and
-# waits for nothing. The traps that were set are restored as they were (`trap -p`), then the recorded signal is sent again to this
-# shell, so the restored trap handles it exactly as it handles a signal that arrives just after the pipeline has started.
-defer_signals() {
-  deferred_signal=0
-  saved_signal_traps=$(trap -p TERM INT HUP)
-  trap '(( deferred_signal = deferred_signal ? deferred_signal : 15 ))' TERM
-  trap '(( deferred_signal = deferred_signal ? deferred_signal : 2 ))' INT
-  trap '(( deferred_signal = deferred_signal ? deferred_signal : 1 ))' HUP
-}
-
-# p7/sigterm2 Low-1: the saved traps are put back by `eval` alone, over the recording traps. A `trap - TERM INT HUP` first left a
-# short window in which a signal took bash's own action: the script died without on_signal (pg_dump and gpg, in their own groups,
-# ran on; cleanup ran with status 0, so no failure record and no alert). Now every moment has a trap. A signal that had no trap
-# before (none here: TERM, INT and HUP are all trapped above) gets its default back only after the eval.
-resume_signals() {
-  local name
-  eval "$saved_signal_traps"
-  for name in TERM INT HUP; do
-    [[ $'\n'"$saved_signal_traps"$'\n' == *" SIG${name}"$'\n'* ]] || trap - "$name"
-  done
-  if (( deferred_signal != 0 )); then
-    kill -s "$deferred_signal" "$$"
-  fi
 }
 
 close_snapshot() {
@@ -296,6 +154,7 @@ close_snapshot() {
   fi
   if [[ -n "$snapshot_pid" ]]; then
     wait "$snapshot_pid" 2>/dev/null
+    forget_job_group "$snapshot_pid"
     snapshot_pid=
   fi
 }
@@ -684,8 +543,10 @@ docs_gpg="$work/documents.tar.gpg"
 manifest="$work/MANIFEST.json"
 expected_rows_file="$work/expected-table-rows.json"
 # Each background job below is started with job control on, so it gets its OWN process group (its leader is a child of this
-# script, never this script's group): the /proc-less fallback in stop_children can then stop a whole job, pipeline members and
-# coproc descendants alike, with one signal to that group.
+# script, never this script's group): the /proc-less fallback in stop_tree can then stop a whole job, pipeline members and
+# coproc descendants alike, with one signal to that group. Each job's group is remembered while it runs (remember_job_group, and
+# forget_job_group once its `wait` has returned), so the stop also reaches a process of the job that has left the tree (its parent
+# ended at the TERM after forking it: p7-sigterm2-accept Low-1).
 set -m
 coproc SNAPSHOT {
   env PGHOST="$connection_host" PGPORT="$connection_port" PGDATABASE="$connection_database" \
@@ -695,6 +556,7 @@ coproc SNAPSHOT {
 }
 set +m
 snapshot_pid=$SNAPSHOT_PID
+remember_job_group "$snapshot_pid"
 snapshot_in=${SNAPSHOT[1]}
 snapshot_line=
 if ! IFS= read -r -t "${BACKUP_SNAPSHOT_TIMEOUT:-120}" -u "${SNAPSHOT[0]}" snapshot_line \
@@ -715,12 +577,14 @@ env PGHOST="$connection_host" PGPORT="$connection_port" \
     --output "$db_gpg" --encrypt 9>&- 8>&- &
 dump_pipeline_pid=$!
 set +m
+remember_job_group "$dump_pipeline_pid"
 resume_signals
 if ! wait "$dump_pipeline_pid"; then
-  stop_children
+  stop_tree
   failure_reason='pg_dump or database encryption failed'
   { echo "$failure_reason" >&2; exit 2; }
 fi
+forget_job_group "$dump_pipeline_pid"
 close_snapshot
 [[ -s "$db_gpg" ]] || { failure_reason='encrypted database segment is empty'; { echo "$failure_reason" >&2; exit 2; }; }
 
@@ -732,12 +596,14 @@ tar --create --directory="$DOCUMENT_STORAGE_DIR" --numeric-owner . 9>&- 8>&- \
     --output "$docs_gpg" --encrypt 9>&- 8>&- &
 docs_pipeline_pid=$!
 set +m
+remember_job_group "$docs_pipeline_pid"
 resume_signals
 if ! wait "$docs_pipeline_pid"; then
-  stop_children
+  stop_tree
   failure_reason='document archive or encryption failed'
   { echo "$failure_reason" >&2; exit 2; }
 fi
+forget_job_group "$docs_pipeline_pid"
 [[ -s "$docs_gpg" ]] || { failure_reason='encrypted document segment is empty'; { echo "$failure_reason" >&2; exit 2; }; }
 echo 'backup stage: manifest'
 db_sha=$(sha256sum "$db_gpg" | awk '{print $1}')
@@ -762,8 +628,7 @@ if ! gpg --no-options --homedir "$BACKUP_GPG_HOMEDIR" --agent-program "$keyring_
 fi
 
 # The restore proof uses the fresh bytes before publication. A failed copy or
-# failed restore therefore never reaches either success destination.
-script_dir=$(cd "$(dirname "$0")" && pwd)
+# failed restore therefore never reaches either success destination (script_dir: set at the top).
 restore_script=${BACKUP_RESTORE_SCRIPT:-$script_dir/restore-verification.sh}
 [[ -x "$restore_script" ]] || { failure_reason='restore verification script is missing'; { echo "$failure_reason" >&2; exit 2; }; }
 restore_report="$state_dir/restore-${timestamp}.json"
@@ -788,11 +653,13 @@ RESTORE_DATABASE_URL="$BACKUP_VERIFY_DATABASE_URL" \
   "$restore_script" 9>&- 8>&- &
 restore_job_pid=$!
 set +m
+remember_job_group "$restore_job_pid"
 resume_signals
 if ! wait "$restore_job_pid"; then
   failure_reason='isolated restore verification failed'
   { echo "$failure_reason" >&2; exit 2; }
 fi
+forget_job_group "$restore_job_pid"
 # fail-closed if schema-preflight verification did not produce a passing report
 if ! node --input-type=module - "$schema_report" 9>&- 8>&- <<'JS'
 import { readFile } from 'node:fs/promises';

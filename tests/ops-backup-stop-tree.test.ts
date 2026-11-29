@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { copyFile, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -9,25 +10,21 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
  * p7/queue: the process list the backup script stops on SIGTERM/SIGINT (`stop_pids`) must hold the real processes of the tree and
  * nothing else; a listed process is signalled only while it is still the same process (pid AND start time); a leftover that is
  * still running is recognised the same way; and when /proc cannot be read the script's own background jobs still get TERM.
- * The functions are cut out of the real script (SCRIPT may name another copy of it) and run in small harnesses with known children.
- * The start time the harnesses compare with is read here, from /proc, NOT with the script's own functions (so a wrong field
- * in those functions cannot agree with itself).
+ * p7/sigterm3 Low-1: backup-kanei.sh has no copy of these functions any more; it sources scripts/lib/stop-tree.sh (as
+ * run-restore-drill.sh and restore-verification.sh do), so the harnesses source that very file (STOP_TREE_LIB may name another
+ * copy of it) and run its functions with known children. The start time the harnesses compare with is read here, from /proc, NOT
+ * with the lib's own functions (so a wrong field in those functions cannot agree with itself).
  */
 const execFileAsync = promisify(execFile);
 let dir = '';
-
-const FUNCTIONS = ['stop_wait_seconds', 'proc_fields', 'collect_descendants', 'pid_is_running', 'signal_listed_process', 'stop_children'];
+const LIB = process.env.STOP_TREE_LIB ?? path.join(process.cwd(), 'scripts/lib/stop-tree.sh');
 
 function prelude(): string[] {
   return [
     '#!/bin/bash',
-    'src=${SCRIPT:?}',
     // a duration no other process on the machine uses (this harness's own pid in the fraction): only its own sleeps are counted
     'dur="20.$$"',
-    `for fn in ${FUNCTIONS.join(' ')}; do`,
-    '  body=$(awk -v name="$fn" \'$0 ~ "^" name "\\\\(\\\\) \\\\{" {on=1} on {print} on && /^\\}/ {exit}\' "$src")',
-    '  [[ -z "$body" ]] || eval "$body"',
-    'done',
+    '. "${STOP_TREE_LIB:?}"',
     // the 20th field after the "(comm) " part of /proc/<pid>/stat (the start time), read independently of the script
     'real_start() { awk \'{ n = split($0, parts, ") "); split(parts[n], f, " "); print f[20] }\' "/proc/$1/stat"; }',
     // true when the pid is gone or has ended (a zombie counts as ended), checked for up to 2 seconds
@@ -41,8 +38,8 @@ async function harness(name: string, lines: string[]): Promise<string> {
   return file;
 }
 
-async function run(file: string, script = path.join(process.cwd(), 'scripts/backup-kanei.sh')) {
-  const { stdout } = await execFileAsync('bash', [file], { env: { ...process.env, SCRIPT: script }, timeout: 30_000 });
+async function run(file: string, extra: Record<string, string> = {}) {
+  const { stdout } = await execFileAsync('bash', [file], { env: { ...process.env, STOP_TREE_LIB: LIB, ...extra }, timeout: 30_000 });
   return stdout;
 }
 
@@ -100,7 +97,7 @@ beforeAll(async () => {
     'proc_fields() { return 1; }',
     'sleep $dur >/dev/null 2>&1 & job=$!',
     'sleep 0.3',
-    'BACKUP_STOP_WAIT_SECONDS=0 stop_children',
+    'BACKUP_STOP_WAIT_SECONDS=0 stop_tree',
     'if gone_within_2s "$job"; then echo "job: stopped"; else echo "job: still running"; fi',
     'kill "$job" 2>/dev/null || true',
     'wait 2>/dev/null || true',
@@ -117,7 +114,7 @@ beforeAll(async () => {
     'sleep 0.5',
     'before=$(ps -eo args | grep -c "^sleep $dur" || true)',
     'echo "own sleeps before: $before"',
-    'BACKUP_STOP_WAIT_SECONDS=0 stop_children',
+    'BACKUP_STOP_WAIT_SECONDS=0 stop_tree',
     'for i in $(seq 1 20); do n=$(ps -eo pid,pgid,args | awk -v d="$dur" \'$3=="sleep" && $4==d {c++} END {print c+0}\'); [[ "$n" == "0" ]] && break; sleep 0.1; done',
     'echo "own sleeps left: $n"',
     '# this shell and a process of ours outside the jobs are still here',
@@ -176,7 +173,7 @@ describe('backup stop: waiting for the leftovers', () => {
     const bystander = spawn('sleep', ['25'], { stdio: 'ignore' });
     const plainTwenty = spawn('sleep', ['20'], { stdio: 'ignore' });
     try {
-      const { stdout } = await execFileAsync('bash', [groupsHarness], { env: { ...process.env, SCRIPT: path.join(process.cwd(), 'scripts/backup-kanei.sh'), BYSTANDER: String(bystander.pid) }, timeout: 30_000 });
+      const stdout = await run(groupsHarness, { BYSTANDER: String(bystander.pid) });
       expect(stdout).toContain('own sleeps left: 0');
       expect(stdout).toContain('shell: alive');
       expect(stdout).toContain('bystander: alive');
@@ -197,5 +194,36 @@ describe('backup stop: waiting for the leftovers', () => {
 
   it('with /proc unreadable, the script\'s own background jobs still get TERM', async () => {
     expect(await run(jobsHarness)).toContain('job: stopped');
+  });
+});
+
+describe('backup-kanei.sh without the shared stop functions (p7/sigterm3 Low-1)', () => {
+  // The script alone in a folder (scripts/lib/ not installed next to it), and a link to the real script from another folder (the
+  // lib is looked for next to the link, as for run-restore-drill.sh and restore-verification.sh): refused with a code that is not 0,
+  // before anything is touched (no backup root, no state, nothing in TMPDIR). It never runs without its stop.
+  it.each(['copy', 'symlink'] as const)('a %s of the script with no scripts/lib/ next to it is refused before any work', async (shape) => {
+    const solo = path.join(dir, `solo-${shape}`);
+    const work = path.join(solo, 'tmp');
+    await mkdir(work, { recursive: true, mode: 0o700 });
+    const script = path.join(solo, 'backup-kanei.sh');
+    const real = path.join(process.cwd(), 'scripts/backup-kanei.sh');
+    if (shape === 'copy') await copyFile(real, script);
+    else await symlink(real, script);
+    const env = {
+      PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: solo, LANG: 'C', TMPDIR: work,
+      DATABASE_URL: 'postgresql://kanei@127.0.0.1:1/kanei_stop_lib_missing', DOCUMENT_STORAGE_DIR: path.join(solo, 'documents'),
+      BACKUP_ROOT: path.join(solo, 'backup-root'), BACKUP_SECONDARY_ROOT: path.join(solo, 'secondary'),
+      BACKUP_GPG_PUBLIC_KEY: path.join(solo, 'recipient.asc'), BACKUP_GPG_HOMEDIR: path.join(solo, 'keyring'),
+      BACKUP_VERIFY_DATABASE_URL: 'postgresql://kanei@127.0.0.1:1/kanei_backup_verify_stop_lib_missing'
+    };
+    const began = Date.now();
+    const error = await execFileAsync('bash', [script], { env, timeout: 30_000 }).then(() => null, (value: { code?: number; stderr?: string }) => value);
+    expect(Date.now() - began).toBeLessThan(10_000);
+    expect(error, 'the script did not succeed').not.toBeNull();
+    expect(error!.code).toBe(2);
+    expect(error!.stderr).toContain(`refused: the shared stop functions are missing: ${path.join(solo, 'lib', 'stop-tree.sh')}`);
+    expect(existsSync(env.BACKUP_ROOT), 'no backup root was made').toBe(false);
+    expect(existsSync(env.BACKUP_SECONDARY_ROOT), 'no secondary destination was made').toBe(false);
+    expect(await readdir(work), 'nothing in TMPDIR').toEqual([]);
   });
 });

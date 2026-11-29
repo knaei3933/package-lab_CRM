@@ -41,7 +41,7 @@ NAS 上で Docker を使う場合でも、バックアップは host 側の syst
 
 ## 3. systemd unit の導入手順（承認後）
 
-1. リポジトリを `/opt/kanei-crm` に配置し、`scripts/` と `ops/` を同じツリーに置く。
+1. リポジトリを `/opt/kanei-crm` に配置し、`scripts/` と `ops/` を同じツリーに置く。`scripts/lib/`（止めの共通の関数 `stop-tree.sh`）も同じツリーに要る。`backup-kanei.sh`・`run-restore-drill.sh`・`restore-verification.sh` は、自分と同じフォルダの `lib/stop-tree.sh` を読む。無いと仕事を始める前に止まる（`backup-kanei.sh` は `refused: the shared stop functions are missing: <パス> …`・終了コード 2 で、状態・作業フォルダ・通知を何も作らない。drill と復元の確かめは終了コード 1）。スクリプトを 1 本だけ別の場所に写す・symlink で別のフォルダから起こす形では動かない。
 2. 操作ユーザーを作り、`DATABASE_URL` に対応する Postgres 接続、文書、一次/二次保存先、鍵 ring への最小権限を与える。
 3. `/etc/kanei/backup.env` を root 0600 で作る。
 3a. `/etc/kanei/backup.env` の `TMPDIR` のフォルダを、操作ユーザーのものとして先に作る（権限 0700）。例: `sudo install -d -m 0700 -o kanei-backup -g kanei-backup /var/lib/kanei/backup-tmp`。フォルダがない・書けないと、`TMPDIR is not a usable directory: <パス>`・終了コード 2 で止まる。パスは 60 文字以内にする（スキーマ preflight の tsx がソケットを作るため。超えると実行の最初に断る）。

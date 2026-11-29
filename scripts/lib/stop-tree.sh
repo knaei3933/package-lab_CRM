@@ -1,6 +1,8 @@
 # shellcheck shell=bash
 # p7/sigterm2 (Low-4, Low-5): how run-restore-drill.sh and restore-verification.sh stop on TERM, INT and HUP. Sourced, not run.
-# It is the form of backup-kanei.sh (whose functions stay in that script and are tested there):
+# p7/sigterm3 Low-1: backup-kanei.sh sources it too (its own copy of these functions is gone), so the three scripts stop the same way
+# and tests/ops-backup-stop-tree.test.ts tests these very functions. Each script finds it next to itself (scripts/lib/) and refuses
+# to start without it. The form:
 #   - the work is started as a background job in its own process group (set -m) and the script `wait`s for it: bash runs a trap
 #     at once during `wait`, while a FOREGROUND command (or pipeline) makes the trap wait until that command has ended (for a
 #     restore: until pg_restore is done, or for ever when the trap runs while a pipeline is being started, p7-stack4-accept M-1);
@@ -9,13 +11,16 @@
 #   - the trap sends TERM to the whole process tree (children and their descendants, read from /proc), sends it again every half
 #     second (a child forked but not yet exec'd drops the first one), waits up to BACKUP_STOP_WAIT_SECONDS (default 10, 0-3600)
 #     and then exits 143 / 130 / 129, so the EXIT trap (cleanup) runs only after the tree has stopped. A process that does not
-#     end at TERM is not killed: it is named on stderr and left (as in backup-kanei.sh).
-# The caller sets stop_tree_label (the first words of the stderr line) and calls install_stop_traps after its EXIT trap.
+#     end at TERM is not killed: it is named on stderr and left.
+# The caller sets stop_tree_label (the first words of the stderr line; stop_tree_left_text, the end of it, may be set too) and calls
+# install_stop_traps after its EXIT trap (backup-kanei.sh has traps of its own, which call stop_tree).
 
 stop_pids=()
-# The process groups of this script's job that is running now (remember_job_group). A process of the job whose parent ended between
+# The process groups of this script's jobs that are running now (remember_job_group). A process of a job whose parent ended between
 # the list and the TERM is adopted by init and no longer in the tree, but it is still in the job's group: it is found there.
 stop_groups=()
+# job pid -> the group remembered for it (forget_job_group <pid> forgets that one; backup-kanei.sh runs two jobs at once).
+declare -gA stop_job_group=()
 deferred_signal=0
 saved_signal_traps=
 
@@ -73,18 +78,35 @@ collect_descendants() {
   done
 }
 
-# Called with a pid of the job just started (set -m): remembers its process group (not this script's own group).
+# Called with a pid of the job just started (set -m): remembers its process group (not this script's own group), next to the groups
+# of the other jobs that are running.
 remember_job_group() {
-  local proc_state proc_ppid proc_pgrp proc_start own
+  local proc_state proc_ppid proc_pgrp proc_start own group
   proc_fields "$$" || return 0
   own=$proc_pgrp
   proc_fields "$1" || return 0
-  if [[ "$proc_pgrp" =~ ^[0-9]+$ && "$proc_pgrp" != "$own" ]]; then stop_groups=("$proc_pgrp"); fi
+  [[ "$proc_pgrp" =~ ^[0-9]+$ && "$proc_pgrp" != "$own" ]] || return 0
+  stop_job_group[$1]=$proc_pgrp
+  for group in "${stop_groups[@]}"; do [[ "$group" != "$proc_pgrp" ]] || return 0; done
+  stop_groups+=("$proc_pgrp")
 }
 
-# Called once the job has ended (its `wait` returned): its group id may be used again by another process later.
+# Called once a job has ended (its `wait` returned): its group id may be used again by another process later. With a pid, the group
+# of that job only (unless another running job shares it); without one, every remembered group.
 forget_job_group() {
-  stop_groups=()
+  local job group
+  local -a kept=()
+  if (( $# == 0 )); then
+    stop_groups=()
+    stop_job_group=()
+    return 0
+  fi
+  group=${stop_job_group[$1]-}
+  unset 'stop_job_group[$1]'
+  [[ -n "$group" ]] || return 0
+  for job in "${!stop_job_group[@]}"; do [[ "${stop_job_group[$job]}" != "$group" ]] || return 0; done
+  for job in "${stop_groups[@]}"; do [[ "$job" == "$group" ]] || kept+=("$job"); done
+  stop_groups=("${kept[@]}")
 }
 
 # The same process that was listed (pid AND start time) and not a zombie.
@@ -151,7 +173,7 @@ stop_tree() {
     (( tenth < limit )) && sleep 0.1
     if (( tenth < limit && tenth % 5 == 4 )); then resignal_tree; fi
   done
-  echo "${stop_tree_label:-process tree} (children and descendants) still running after ${seconds}s: ${running}; they were left running" >&2
+  echo "${stop_tree_label:-process tree} (children and descendants) still running after ${seconds}s: ${running}; ${stop_tree_left_text:-they were left running}" >&2
 }
 
 on_stop_signal() {
@@ -202,6 +224,6 @@ run_job() {
   resume_signals
   local status=0
   wait "$job_pid" || status=$?
-  forget_job_group
+  forget_job_group "$job_pid"
   return "$status"
 }

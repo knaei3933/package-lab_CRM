@@ -885,7 +885,11 @@ describe('backup and restore runtime operations', () => {
     const original = readFileSync(path.join(repo, 'scripts/backup-kanei.sh'), 'utf8');
     const deaf = original.replace("trap 'on_signal 143 SIGTERM' TERM", "trap '' TERM");
     expect(deaf).not.toBe(original);
-    const copy = path.join(root, 'backup-ignoring-term.sh');
+    // in a folder of its own, next to the shared stop functions it sources (p7/sigterm3 Low-1: it refuses to start without them)
+    const copyDir = path.join(root, 'backup-ignoring-term');
+    await mkdir(path.join(copyDir, 'lib'), { recursive: true, mode: 0o700 });
+    await copyFile(path.join(repo, 'scripts/lib/stop-tree.sh'), path.join(copyDir, 'lib', 'stop-tree.sh'));
+    const copy = path.join(copyDir, 'backup-ignoring-term.sh');
     await writeFile(copy, deaf, { mode: 0o700 });
     const stub = path.join(root, 'last-resort-dump.js');
     await writeSlowStopDump(stub, path.join(root, 'last-resort-started'));
@@ -1529,6 +1533,25 @@ describe('backup and restore runtime operations', () => {
         'exit 29'
       ]);
       const probe: Probe = { name: 'late-child', signal: 'SIGTERM', dump, afterFile: started };
+      await expectStoppedCleanly(probe, await runSignalProbe(probe));
+    }, 120_000);
+
+    // p7/sigterm3 Low-1 (p7-sigterm2-accept Low-1, evidence/grandchild-window.sh): the dump stand-in forks one more process AT the
+    // TERM and ends at once. That process was forked after the stop listed the tree, and its parent is gone: it is in no list of the
+    // tree (init adopted it). It is still in the dump pipeline's process group, which the shared stop (scripts/lib/stop-tree.sh,
+    // remember_job_group) reads once more before it returns. backup-kanei.sh's own former copy of the stop read the tree only and
+    // returned as soon as the listed processes had ended: that process was left running (5/5 in the model).
+    it('a process the dump forks at the TERM, as it ends, is stopped too (found in the pipeline\'s process group)', async () => {
+      const started = path.join(probeDir, 'fork-at-term-started');
+      const dump = await writeProbeFile('fork-at-term-dump.sh', [
+        '#!/bin/sh',
+        `if [ "$1" = "--version" ]; then exec ${JSON.stringify(realDump)} --version; fi`,
+        "trap 'sleep 30 >/dev/null 2>&1 & exit 143' TERM",
+        `: > ${JSON.stringify(started)}`,
+        // short foreground sleeps, so the trap runs within 50 ms of the TERM
+        'while :; do sleep 0.05; done'
+      ]);
+      const probe: Probe = { name: 'fork-at-term', signal: 'SIGTERM', dump, afterFile: started };
       await expectStoppedCleanly(probe, await runSignalProbe(probe));
     }, 120_000);
   });
