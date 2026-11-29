@@ -133,9 +133,9 @@ export function ChangeRequestFields({
               hint="この発注（デザインを指定した証跡はそのデザイン）に紐付けた承認証跡から選びます。"
             />
             <TextField name="impactSchedule" label="納期への影響" required width={260} hint="影響がなければ「なし」と入力" />
-            <TextField name="impactQuantity" label="影響数量（増減）" required width={180} hint="影響がなければ0（小数点以下3桁まで）" />
-            <TextField name="impactAmount" label="影響金額（円）" required width={200} hint="0以上。影響がなければ0（小数点以下2桁まで）" />
-            <TextField name="actualCost" label="実費（円）" required width={180} hint="実費がなければ0（小数点以下2桁まで）" />
+            <TextField name="impactQuantity" label="影響数量（増減）" required width={180} hint="影響がなければ0（小数点以下3桁まで）" changeNumber="impactQuantity" />
+            <TextField name="impactAmount" label="影響金額（円）" required width={200} hint="0以上。影響がなければ0（小数点以下2桁まで）" changeNumber="impactAmount" />
+            <TextField name="actualCost" label="実費（円）" required width={180} hint="実費がなければ0（小数点以下2桁まで）" changeNumber="actualCost" />
           </div>
         ) : null}
         <p style={noteStyle}>

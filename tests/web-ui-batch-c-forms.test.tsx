@@ -200,7 +200,8 @@ describe('submit gate (1-③)', () => {
 
 describe('fieldForActionMessage (1-①)', () => {
   const sources = {
-    actions: actionMessages('app/actions.ts'),
+    // p7/decide L-4: the change-request number refusals moved to lib/change-request-numbers (shared with the field check).
+    actions: [...actionMessages('app/actions.ts'), ...actionMessages('lib/change-request-numbers.ts')],
     'maker-po-actions': actionMessages('app/maker-po/actions.ts')
   } as const;
 

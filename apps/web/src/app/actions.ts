@@ -5,6 +5,8 @@ import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { FILM_UNITS, FILLING_UNITS, OFFICIAL_ARTIFACT_DOCUMENT_TYPES, isAcceptedQuantity } from '@kanei/core';
 import { readQuantityText } from '../lib/form-validation';
+import { CHANGE_NUMBER_RULES, readChangeNumberText } from '../lib/change-request-numbers';
+import type { ChangeNumberRule } from '../lib/change-request-numbers';
 import { callApi, PROJECT_COOKIE } from '../lib/api';
 import { isSettledRefusal, recordIdOf, refreshesListOn, refusalState } from '../lib/action-result';
 import { refuseIfProjectSwitched, writeProjectOf } from '../lib/project-guard';
@@ -712,46 +714,7 @@ const CHANGE_REQUEST_NOT_STORED_MESSAGE =
 // rule and its refusals are read back below in the same words.
 // ---------------------------------------------------------------------------
 
-interface ChangeNumberRule {
-  key: 'impactQuantity' | 'impactAmount' | 'actualCost';
-  scale: number;
-  maximum: number;
-  nonNegative: boolean;
-  missing: ActionState;
-  invalid: ActionState;
-  tooLarge: ActionState;
-}
-
-const CHANGE_NUMBER_RULES: readonly ChangeNumberRule[] = [
-  {
-    key: 'impactQuantity',
-    scale: 3,
-    maximum: 99_999_999_999.999,
-    nonNegative: true,
-    missing: { ok: false, message: '影響数量を入力してください（影響がなければ0）。' },
-    invalid: { ok: false, message: '影響数量は0以上の数で、小数点以下3桁まで入力してください。' },
-    tooLarge: { ok: false, message: '影響数量が上限（99,999,999,999.999）を超えています。' }
-  },
-  {
-    key: 'impactAmount',
-    scale: 2,
-    maximum: 999_999_999_999.99,
-    // p7/decide (owner decision 2026-11-29): 0 or more, like the other two (the API repeats it).
-    nonNegative: true,
-    missing: { ok: false, message: '影響金額を入力してください（影響がなければ0）。' },
-    invalid: { ok: false, message: '影響金額は0以上の数で、小数点以下2桁まで入力してください。' },
-    tooLarge: { ok: false, message: '影響金額が上限（999,999,999,999.99）を超えています。' }
-  },
-  {
-    key: 'actualCost',
-    scale: 2,
-    maximum: 999_999_999_999.99,
-    nonNegative: true,
-    missing: { ok: false, message: '実費を入力してください（実費がなければ0）。' },
-    invalid: { ok: false, message: '実費は0以上の数で、小数点以下2桁まで入力してください。' },
-    tooLarge: { ok: false, message: '実費が上限（999,999,999,999.99）を超えています。' }
-  }
-];
+// p7/decide L-4: the rules and sentences live in lib/change-request-numbers (shared with the field check).
 
 const CHANGE_ORGANIZATION_REFUSAL: ActionState = { ok: false, message: '変更を依頼した組織（顧客／セブン化学）を選んでください。' };
 const CHANGE_REASON_REFUSAL: ActionState = { ok: false, message: '変更理由を入力してください。' };
@@ -771,29 +734,8 @@ const PRINTED_CHANGE_REFUSAL: ActionState = {
   message: '印刷開始後の変更は代表者だけが登録できます。代表者に登録を依頼してください（版も状態も記録されていません）。'
 };
 
-/** Half-width digits, no separators: 「１，２００」 → 「1200」. */
-function normalizedNumberText(raw: string): string {
-  return raw
-    .replace(/[０-９]/g, (digit) => String.fromCharCode(digit.charCodeAt(0) - 0xfee0))
-    .replace(/[．]/g, '.')
-    .replace(/[－−]/g, '-')
-    .replace(/[,，\s]/g, '');
-}
-
 function readChangeNumber(formData: FormData, rule: ChangeNumberRule): number | ActionState {
-  const raw = normalizedNumberText(field(formData, rule.key));
-  if (raw.length === 0) return rule.missing;
-  if (!/^-?\d+(\.\d+)?$/.test(raw)) return rule.invalid;
-  const value = Number(raw);
-  if (!Number.isFinite(value) || (rule.nonNegative && value < 0)) return rule.invalid;
-  if (Math.abs(value) > rule.maximum) return rule.tooLarge;
-  // The digits as typed (review L4: String(1e-7) has no point to count), and as
-  // the API counts them on the number actually sent.
-  const typedDecimals = raw.split('.')[1]?.replace(/0+$/, '').length ?? 0;
-  const sentText = String(value);
-  const sentDecimals = Number.isInteger(value) ? 0 : (sentText.split('.')[1]?.length ?? 0);
-  if (typedDecimals > rule.scale || sentDecimals > rule.scale || /e/i.test(sentText)) return rule.invalid;
-  return value;
+  return readChangeNumberText(field(formData, rule.key), rule);
 }
 
 function readChangeRequest(formData: FormData): { request: Record<string, unknown> } | ActionState {

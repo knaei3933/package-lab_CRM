@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { prerenderToNodeStream } from 'react-dom/static';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -41,9 +42,10 @@ const { orderQuantityChange, QUANTITY_INVALID_MESSAGE } = await import('../apps/
 const { quantityFieldIssue, readQuantityText } = await import('../apps/web/src/lib/form-validation.js');
 const { DELIVERED_QUANTITY_MESSAGE, lineDeliveredQuantityMessage, lineQuantityMessage } = await import('../apps/web/src/lib/quantity-messages.js');
 const { fieldForActionMessage } = await import('../apps/web/src/lib/form-messages.js');
-const { normalizeQuantityInput } = await import('../apps/web/src/components/form-feedback.js');
+const { checkChangeNumberInput, normalizeQuantityInput } = await import('../apps/web/src/components/form-feedback.js');
+const { CHANGE_NUMBER_RULES, changeNumberIssue } = await import('../apps/web/src/lib/change-request-numbers.js');
 const { TextField } = await import('../apps/web/src/components/fields.js');
-const { LineInputs } = await import('../apps/web/src/components/OrderCreateForm.js');
+const { LineInputs, lineQuantityBlur } = await import('../apps/web/src/components/OrderCreateForm.js');
 const core = await import('@kanei/core/decimal-input');
 
 const ok = () => ({ ok: true, status: 201, error: null, code: null, data: { id: 'x-1', order: { id: 'ord-1' }, lines: [] } });
@@ -243,5 +245,78 @@ describe('3. change request 影響金額 is 0 or more', () => {
   it.each([['0', 0], ['12000', 12000], ['12.34', 12.34]])('impactAmount %j is sent as %s', async (typed, sent) => {
     await actions.registerArtworkRevisionAction(null, revision({ impactAmount: typed }));
     expect((posted()[0]![1] as { body: { changeRequest: Record<string, unknown> } }).body.changeRequest).toMatchObject({ impactAmount: sent });
+  });
+});
+
+describe('p7/decide L-4: the change-request numbers show the action\'s sentence before the send', () => {
+  function input(key: string, value: string) {
+    const rule = CHANGE_NUMBER_RULES.find((entry) => entry.key === key)!;
+    const setCustomValidity = vi.fn();
+    return {
+      value,
+      dataset: { changeNumber: key, changeNumberMessage: rule.invalid.message, changeNumberTooLargeMessage: rule.tooLarge.message },
+      setCustomValidity
+    } as unknown as HTMLInputElement & { setCustomValidity: ReturnType<typeof vi.fn> };
+  }
+
+  it.each([
+    ['impactAmount', '-0.01', 'invalid'], ['impactAmount', '－１５，０００', 'invalid'], ['impactAmount', '10.001', 'invalid'],
+    ['impactAmount', '1000000000000', 'tooLarge'], ['impactQuantity', '1.2345', 'invalid'], ['impactQuantity', '1e-7', 'invalid'],
+    ['impactQuantity', '100000000000', 'tooLarge'], ['actualCost', '-1', 'invalid'], ['actualCost', 'abc', 'invalid']
+  ] as const)('%s %j → the %s sentence of the action, before the send', async (key, typed, which) => {
+    const field = input(key, typed);
+    checkChangeNumberInput(field);
+    const rule = CHANGE_NUMBER_RULES.find((entry) => entry.key === key)!;
+    expect(field.setCustomValidity).toHaveBeenLastCalledWith(rule[which].message);
+    // The server action answers the same sentence for the same text.
+    const result = await actions.registerArtworkRevisionAction(null, form({
+      orderId: '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d', designKey: 'label', fileDocumentVersionId: '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e',
+      changeRequest: 'on', changeRequestedOrganization: 'customer', changeReason: '顧客の依頼', changeEvidenceDocumentVersionId: '0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c',
+      impactSchedule: 'なし', impactQuantity: '0', impactAmount: '0', actualCost: '0', lotMarking: 'LOT-1', [key]: typed
+    }));
+    expect(result).toEqual({ ok: false, message: rule[which].message });
+  });
+
+  it.each([['impactAmount', '0'], ['impactAmount', '１２，０００'], ['impactQuantity', '12.345'], ['actualCost', '12.34'], ['actualCost', '']])('%s %j → no custom error', (key, typed) => {
+    const field = input(key, typed);
+    checkChangeNumberInput(field);
+    expect(field.setCustomValidity).toHaveBeenLastCalledWith('');
+    expect(changeNumberIssue(typed, key as 'impactAmount')).toBe('');
+  });
+
+  it('the three fields carry their action\'s sentences', async () => {
+    for (const rule of CHANGE_NUMBER_RULES) {
+      const markup = await html(<TextField name={rule.key} label={rule.key} changeNumber={rule.key} />);
+      expect(markup).toContain(`data-change-number="${rule.key}"`);
+      expect(markup).toContain(`data-change-number-message="${rule.invalid.message}"`);
+      expect(markup).toContain(`data-change-number-too-large-message="${rule.tooLarge.message}"`);
+    }
+  });
+});
+
+describe('p7/decide L-5: a new-order line quantity sets the Japanese sentence on blur', () => {
+  function target(value: string) {
+    const setCustomValidity = vi.fn();
+    return { value, dataset: { quantityMessage: lineQuantityMessage(1) }, setCustomValidity } as unknown as HTMLInputElement & { setCustomValidity: ReturnType<typeof vi.fn> };
+  }
+
+  it.each(['1e-7', '0.0004', '12.3456', '0', 'abc'])('blur on %j sets 明細1の数量… as the custom error (not the browser pattern text)', (typed) => {
+    const input = target(typed);
+    lineQuantityBlur(input, typed, vi.fn());
+    expect(input.setCustomValidity).toHaveBeenLastCalledWith(lineQuantityMessage(1));
+  });
+
+  it('blur on １２．３４５０ normalizes the text, clears the custom error and updates the line', () => {
+    const input = target('１２．３４５０');
+    const onChange = vi.fn();
+    lineQuantityBlur(input, '１２．３４５０', onChange);
+    expect(input.value).toBe('12.3450');
+    expect(input.setCustomValidity).toHaveBeenLastCalledWith('');
+    expect(onChange).toHaveBeenCalledWith({ quantity: '12.3450' });
+  });
+
+  it('the line input wires its blur to lineQuantityBlur', () => {
+    const source = readFileSync(new URL('../apps/web/src/components/OrderCreateForm.tsx', import.meta.url), 'utf8');
+    expect(source).toContain('onBlur={(event) => lineQuantityBlur(event.currentTarget, line.quantity, onChange)}');
   });
 });

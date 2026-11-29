@@ -5,7 +5,9 @@ import type { ReactNode } from 'react';
 import type { ChangeEventHandler, FocusEvent } from 'react';
 import type { Choice } from '../lib/types';
 import { fieldRowStyle, inputStyle, noteStyle } from '../lib/ui';
-import { FieldError, normalizeDateTextInput, normalizeQuantityInput, useFieldFeedback } from './form-feedback';
+import { checkChangeNumberInput, FieldError, normalizeDateTextInput, normalizeQuantityInput, useFieldFeedback } from './form-feedback';
+import { changeNumberRule } from '../lib/change-request-numbers';
+import type { ChangeNumberKey } from '../lib/change-request-numbers';
 
 /**
  * Form fields shared by every screen. UI batch C: client components so each
@@ -88,7 +90,8 @@ export function TextField({
   spellCheck,
   autoCapitalize,
   inputMode,
-  quantityMessage
+  quantityMessage,
+  changeNumber
 }: FieldProps & {
   type?: 'text' | 'password' | 'datetime-local' | 'date' | 'number' | 'email';
   /** P4 N15: the on-screen keyboard of a figure field (an amount: decimal). */
@@ -109,9 +112,16 @@ export function TextField({
    * server action's own refusal) before anything is sent.
    */
   quantityMessage?: string | undefined;
+  /**
+   * p7/decide L-4: a change-request number (影響数量・影響金額・実費). The field
+   * carries its action's refusal sentences and shows them on blur and before the
+   * submit (form-feedback checkChangeNumberInput).
+   */
+  changeNumber?: ChangeNumberKey | undefined;
 }) {
   const feedback = useFieldFeedback(name, Boolean(hint));
   const max = width ?? 260;
+  const numberRule = changeNumber ? changeNumberRule(changeNumber) : null;
   return (
     <LabelWrapper label={label} required={required} hint={hint} width={max} {...feedback}>
       <input
@@ -125,13 +135,18 @@ export function TextField({
         autoComplete={autoComplete}
         spellCheck={spellCheck}
         autoCapitalize={autoCapitalize}
-        inputMode={quantityMessage ? inputMode ?? 'decimal' : inputMode}
-        onBlur={quantityMessage ? (event) => normalizeQuantityInput(event.currentTarget) : undefined}
+        inputMode={quantityMessage || numberRule ? inputMode ?? 'decimal' : inputMode}
+        onBlur={quantityMessage
+          ? (event) => normalizeQuantityInput(event.currentTarget)
+          : numberRule ? (event) => checkChangeNumberInput(event.currentTarget) : undefined}
         aria-describedby={feedback.describedBy}
         aria-invalid={feedback.invalid}
         data-feedback-label={label}
         data-quantity-text={quantityMessage ? '' : undefined}
         data-quantity-message={quantityMessage}
+        data-change-number={numberRule?.key}
+        data-change-number-message={numberRule?.invalid.message}
+        data-change-number-too-large-message={numberRule?.tooLarge.message}
         style={controlStyle(max)}
       />
     </LabelWrapper>

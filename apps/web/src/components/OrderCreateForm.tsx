@@ -9,6 +9,7 @@ import {
   FormErrorSummary,
   FormFeedbackContext,
   FormResult,
+  normalizeQuantityInput,
   resolverFromOptions,
   SubmitLock
 } from './form-feedback';
@@ -52,6 +53,16 @@ interface OrderCreateFormProps {
 }
 
 const SUBMIT_LABEL = '発注を作成する';
+
+/**
+ * p7/decide L-5: blur on a line quantity normalizes the text and sets the action's
+ * sentence as the custom error (like TextField), so 1e-7 never shows the
+ * browser's own English pattern text; the line state follows the normalized text.
+ */
+export function lineQuantityBlur(input: HTMLInputElement, current: string, onChange: (patch: Partial<LineRow>) => void): void {
+  normalizeQuantityInput(input);
+  if (input.value !== current) onChange({ quantity: input.value });
+}
 
 /**
  * The description / quantity / unit inputs of one line, with their field errors.
@@ -104,10 +115,7 @@ export function LineInputs({
           required
           pattern="\d+(\.\d+)?"
           onChange={(event) => onChange({ quantity: event.target.value })}
-          onBlur={(event) => {
-            const normalized = normalizeQuantityText(event.currentTarget.value);
-            if (normalized !== line.quantity) onChange({ quantity: normalized });
-          }}
+          onBlur={(event) => lineQuantityBlur(event.currentTarget, line.quantity, onChange)}
           aria-describedby={state.quantity.describedBy}
           aria-invalid={state.quantity.invalid}
           data-feedback-name={lineField(index, 'quantity')}

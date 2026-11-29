@@ -9,6 +9,7 @@ import { summaryFieldsFor, summaryValueText } from '../lib/confirm-summary';
 import type { SummaryCondition, SummaryControl } from '../lib/confirm-summary';
 import { DATE_TEXT_INVALID_MESSAGE, dateTextForDisplay, parseDateText } from '../lib/date-input';
 import { displayActionMessage, resolveActionFieldError } from '../lib/form-messages';
+import { changeNumberIssue } from '../lib/change-request-numbers';
 import {
   createSubmitGate,
   focusableIndexFor,
@@ -211,6 +212,22 @@ export function normalizeQuantityInput(input: HTMLInputElement): void {
   if (message) input.setCustomValidity(quantityFieldIssue(normalized, message));
 }
 
+/**
+ * p7/decide L-4: a change-request number (data-change-number = its key): the
+ * action's own sentence (data-change-number-message, or the too-large one) for
+ * a value its rule refuses, before the send. Empty is left to `required`.
+ */
+export function checkChangeNumberInput(input: HTMLInputElement): void {
+  const key = input.dataset.changeNumber;
+  if (key !== 'impactQuantity' && key !== 'impactAmount' && key !== 'actualCost') return;
+  const issue = changeNumberIssue(input.value, key);
+  input.setCustomValidity(
+    issue === 'tooLarge' ? input.dataset.changeNumberTooLargeMessage ?? ''
+      : issue === 'invalid' ? input.dataset.changeNumberMessage ?? ''
+        : ''
+  );
+}
+
 /** Normalizes the text inputs that have a canonical spelling, then plans the refusal (if any). */
 function checkForm(form: HTMLFormElement) {
   for (const element of Array.from(form.querySelectorAll<HTMLInputElement>('input[data-date-text]'))) {
@@ -218,6 +235,9 @@ function checkForm(form: HTMLFormElement) {
   }
   for (const element of Array.from(form.querySelectorAll<HTMLInputElement>('input[data-quantity-text]'))) {
     normalizeQuantityInput(element);
+  }
+  for (const element of Array.from(form.querySelectorAll<HTMLInputElement>('input[data-change-number]'))) {
+    checkChangeNumberInput(element);
   }
   const elements = Array.from(form.elements);
   const plan = planInvalidSubmit(elements.map(describeControl));
