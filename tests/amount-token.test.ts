@@ -68,9 +68,17 @@ describe('amountToken still catches the amount as a value', () => {
 
   it('known blind spots (written down, not caught): the amount touching a hex character', () => {
     // After the JSON escapes \b, \f and \u00XX, and glued to a word that ends or starts in a-f.
-    for (const text of [JSON.stringify({ note: '\b480000' }), JSON.stringify({ note: '\f480000' }), JSON.stringify({ note: '\u0001480000' }), 'quote480000.pdf', 'Fee480000', '480000e']) {
+    // p7-lowfix-accept2 L-A: %-encoded text (a URL, `filename*`) — every `%XX` ends in a hex character.
+    for (const text of [JSON.stringify({ note: '\b480000' }), JSON.stringify({ note: '\f480000' }), JSON.stringify({ note: '\u0001480000' }), 'quote480000.pdf', 'Fee480000', '480000e', '%E7%A9%8D480000']) {
       expect(text, text).not.toMatch(amountToken('480000'));
     }
+  });
+
+  it('%-encoded text (a URL, `filename*`) is checked after decodeURIComponent, where the amount is caught', () => {
+    const encoded = '%E7%A9%8D480000'; // encodeURIComponent('積480000')
+    expect(encoded).not.toMatch(amountToken('480000'));
+    expect(decodeURIComponent(encoded)).toBe('積480000');
+    expect(decodeURIComponent(encoded)).toMatch(amountToken('480000'));
   });
 
   it('a longer number is another amount, not this one', () => {

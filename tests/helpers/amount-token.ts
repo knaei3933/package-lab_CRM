@@ -13,6 +13,11 @@
  * blind spots (the amount touching a hex character): after the JSON escapes `\b`, `\f` and `\u00XX`, glued
  * to a word that ends or starts in a-f (`quote480000`, `Fee480000`, `480000e`), and inside a longer
  * number (`4800000` — another amount, rightly not matched).
+ *
+ * p7-lowfix-accept2 L-A: %-encoded text (a URL, an `href`, a `content-disposition` `filename*=UTF-8''…`) is
+ * a blind spot too: every `%XX` ends in a hex character, so an amount right after an encoded character
+ * (`見積480000` → `%E7%A9%8D480000`, `¥` → `%C2%A5`, a space → `%20`) is never matched. Check such text
+ * after `decodeURIComponent`, not as it is.
  */
 const HEX = '[0-9A-Fa-f]';
 
