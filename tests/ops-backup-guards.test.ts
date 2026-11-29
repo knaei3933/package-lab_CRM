@@ -347,10 +347,14 @@ describe('backup lock files', () => {
     const custody = readFileSync(path.join(process.cwd(), 'ops/BACKUP_KEY_CUSTODY.md'), 'utf8');
     const line = custody.split('\n').find(text => text.includes('`BACKUP_GPG_HOMEDIR` そのものの `gpg.conf`'));
     expect(line, 'the custody line about the keyring\'s own configuration').toBeDefined();
-    for (const words of ['`decryption failed: No secret key`', 'パスフレーズがあるだけでこの文が出る', '鍵束のまちがい（鍵が無い）とは読まない',
+    // fix9 L-1: a keyring without the recipient's secret key gives the very same stderr and rc, so the line no longer says it is
+    // not a wrong keyring; it tells how to tell the two apart, and that the English text is the one of LANG=C.
+    for (const words of ['`decryption failed: No secret key`', '受け手の秘密鍵が鍵束に無いとき（鍵束のまちがい）にも、秘密鍵にパスフレーズがあるときにも、同じに出る',
+      '`gpg --homedir "$RESTORE_GPG_HOMEDIR" --list-secret-keys`', 'あればパスフレーズ、無ければ鍵束のまちがい', '`LANG=C`', 'locale によっては訳された文が出る',
       '`pg_restore` の `input file is too short`', 'ダンプのこわれではない', '終わりの rc は 1 か 2', '`pipefail`']) {
       expect(line, `says ${words}`).toContain(words);
     }
+    expect(line, 'no longer says it is not a wrong keyring').not.toContain('とは読まない');
     const restore = readFileSync(path.join(path.dirname(script), 'restore-verification.sh'), 'utf8').split('\n');
     expect(restore, 'the restore proof runs with pipefail').toContain('set -euo pipefail');
     const database = restore.findIndex(text => /^gpg --no-options .*--pinentry-mode error .*--decrypt "\$BACKUP_DATABASE_GPG" \\$/.test(text));
