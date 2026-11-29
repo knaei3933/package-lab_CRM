@@ -409,6 +409,45 @@ describe('R1-9 controlled lot CHANGE_REVIEW (T-28)', () => {
     }
   });
 
+  // p7/decide (owner decision 2026-11-29): the impact amount is 0 or more, like
+  // the impact quantity and the actual cost; a quantity finer than 3 places is refused.
+  it('refuses a negative impactAmount (and a too-fine impactQuantity) with 422 and stores nothing', async () => {
+    const counts = async () => ({
+      revisions: (await pool.query('select count(*)::int as n from artwork_revisions')).rows[0].n,
+      audit: (await pool.query('select count(*)::int as n from audit_events')).rows[0].n,
+      order: (await pool.query('select status::text, updated_at::text from film_supply_orders where id = $1', [orderId])).rows[0]
+    });
+    const before = await counts();
+    const cases: Array<[Record<string, number>, string]> = [
+      [{ impactAmount: -0.01 }, 'CHANGE_REQUEST_NUMERIC_FIELD_INVALID'],
+      [{ impactAmount: -1 }, 'CHANGE_REQUEST_NUMERIC_FIELD_INVALID'],
+      [{ impactAmount: -15000 }, 'CHANGE_REQUEST_NUMERIC_FIELD_INVALID'],
+      [{ impactAmount: -1e-7 }, 'CHANGE_REQUEST_NUMERIC_FIELD_INVALID'],
+      [{ impactQuantity: 12.3456 }, 'CHANGE_REQUEST_DECIMAL_SCALE_INVALID'],
+      [{ impactQuantity: 0.0004 }, 'CHANGE_REQUEST_DECIMAL_SCALE_INVALID'],
+      [{ impactQuantity: -0.01 }, 'CHANGE_REQUEST_NUMERIC_FIELD_INVALID']
+    ];
+    for (const [override, code] of cases) {
+      const refused = await requestAs(adminToken, {
+        designKey,
+        fileDocumentVersionId: proofVersionId,
+        lotMarking: 'LOT-T28-NEW',
+        changeRequest: {
+          requestedOrganization: 'customer',
+          reason: 'p7/decide boundary',
+          evidenceDocumentVersionId: requestEvidenceVersionId,
+          impactSchedule: 'なし',
+          impactQuantity: 0,
+          impactAmount: 0,
+          actualCost: 0,
+          ...override
+        }
+      });
+      expect([JSON.stringify(override), refused.status, (refused.body as { code?: string }).code]).toEqual([JSON.stringify(override), 422, code]);
+    }
+    expect(await counts()).toEqual(before);
+  });
+
   it('records the complete lot change request and print-start approval', async () => {
     await db.update(filmSupplyOrders).set({ status: 'FILM_IN_PRODUCTION' }).where(eq(filmSupplyOrders.id, orderId));
     const approved = await requestAs(adminToken, {
@@ -457,5 +496,24 @@ describe('R1-9 controlled lot CHANGE_REVIEW (T-28)', () => {
       actualCost: '0.00',
       invalidatedApprovals: true
     });
+  });
+
+  it('p7/decide: exactly 3 / 2 places and a zero impact amount are still stored as written', async () => {
+    const accepted = await requestAs(adminToken, {
+      designKey,
+      fileDocumentVersionId: proofVersionId,
+      lotMarking: 'LOT-T28-DECIDE',
+      changeRequest: {
+        requestedOrganization: 'seven',
+        reason: 'p7/decide exact scale',
+        evidenceDocumentVersionId: requestEvidenceVersionId,
+        impactSchedule: 'なし',
+        impactQuantity: 12.345,
+        impactAmount: 0,
+        actualCost: 12.34
+      }
+    });
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(201);
+    expect(accepted.body).toMatchObject({ impactQuantity: '12.345', impactAmount: '0.00', actualCost: '12.34' });
   });
 });
