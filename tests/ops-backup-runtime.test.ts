@@ -1487,7 +1487,10 @@ describe('backup and restore runtime operations', () => {
       const started = path.join(probeDir, 'deaf-at-first-started');
       const probe: Probe = { name: 'deaf-at-first', signal: 'SIGTERM', dump: await deafAtFirstDump(started), afterFile: started };
       const result = await runSignalProbe(probe);
-      expect(result.elapsedMs, 'stopped well before the 10 s stop wait ends').toBeLessThan(8_000);
+      // p7/sigterm2 Low-3: the bound pins the half-second interval of the TERM sent again. The stand-in hears TERM from 1 s after it
+      // started; with a TERM every 0.5 s it is stopped by about 1.5 s (0.9-1.9 s on a loaded machine, 30 runs), with one every 5 s
+      // only after 5 s (p7-sigterm-accept mutant A5: 5.76 s, which the former bound of 8 s let pass).
+      expect(result.elapsedMs, 'stopped by a TERM sent again within half a second of the stand-in hearing it').toBeLessThan(3_000);
       await expectStoppedCleanly(probe, result);
     }, 120_000);
 
