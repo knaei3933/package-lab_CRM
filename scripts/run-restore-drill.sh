@@ -8,6 +8,7 @@
 # Optional:
 #   RESTORE_DB_ADMIN_DATABASE  maintenance database used to create/drop target
 #   TMPDIR                     drill work root
+#   BACKUP_DROPDB_TIMEOUT_SECONDS  limit of the EXIT cleanup's drop of the drill database (1-3600 whole seconds, default 60)
 # The target database name must be empty and use kanei_restore_drill_*.
 set -euo pipefail
 umask 077
@@ -23,6 +24,8 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=lib/stop-tree.sh
 . "$script_dir/lib/stop-tree.sh"
 stop_tree_label='restore drill process tree'
+# p7/sigterm4 Low-4: the limit of the EXIT cleanup's dropdb (as in backup-kanei.sh; 1-3600 whole seconds, default 60).
+dropdb_timeout_seconds=$(limit_seconds BACKUP_DROPDB_TIMEOUT_SECONDS 60)
 work_root=${TMPDIR:-/tmp}
 work=$(mktemp -d "$work_root/kanei-restore-drill-XXXXXX")
 chmod 0700 "$work"
@@ -71,7 +74,7 @@ cleanup() {
   trap '' TERM INT HUP
   set +e
   if [[ "$target_database_created" == true && -n "$target_database" ]]; then
-    run_bounded 60 'restore drill database cleanup (dropdb)' drop_drill_database \
+    run_bounded "$dropdb_timeout_seconds" 'restore drill database cleanup (dropdb)' drop_drill_database \
       || echo 'restore drill database cleanup failed; inspect PostgreSQL' >&2
   fi
   rm -rf -- "$work"

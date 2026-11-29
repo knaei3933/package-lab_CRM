@@ -409,3 +409,24 @@ describe('backup-kanei.sh without the shared stop functions (p7/sigterm3 Low-1)'
     expect(await readdir(work), 'nothing in TMPDIR').toEqual([]);
   });
 });
+
+describe('the limits of the bounded cleanup steps are operator settings, checked before use (p7/sigterm4 Low-4)', () => {
+  // limit_seconds reads BACKUP_DROPDB_TIMEOUT_SECONDS, BACKUP_ALERT_TIMEOUT_SECONDS and BACKUP_SNAPSHOT_CLOSE_TIMEOUT_SECONDS: whole
+  // seconds 1-3600 are taken as given (leading zeros as decimal), unset / empty gives the default, anything else the default and one
+  // line on stderr naming the variable.
+  it.each([
+    ['', '60', false], ['1', '1', false], ['3600', '3600', false], ['0045', '45', false], ['0008', '8', false],
+    ['0', '60', true], ['3601', '60', true], ['1.5', '60', true], ['10s', '60', true], ['-5', '60', true], ['abc', '60', true],
+    ['12345', '60', true], [' 7', '60', true], ['$(true)', '60', true]
+  ] as const)('limit_seconds with %j gives %s (warns: %s)', async (raw, expected, warns) => {
+    const file = await harness(`limit-${Buffer.from(raw).toString('hex') || 'empty'}`, [
+      'value=$(limit_seconds PROBE_LIMIT 60 2> "${0%.sh}.err")',
+      'echo "value=$value"',
+      'echo "stderr=$(cat "${0%.sh}.err")"'
+    ]);
+    const stdout = await run(file, { PROBE_LIMIT: raw });
+    expect(stdout).toContain(`value=${expected}\n`);
+    if (warns) expect(stdout).toContain('stderr=PROBE_LIMIT must be whole seconds from 1 to 3600 (digits only); using the default 60');
+    else expect(stdout).toContain('stderr=\n');
+  });
+});

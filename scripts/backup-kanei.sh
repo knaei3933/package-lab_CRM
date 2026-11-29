@@ -22,6 +22,11 @@
 #                                  checked against BACKUP_MIN_FREE_MB before any work folder is made
 #   BACKUP_PGCONNECT_TIMEOUT       libpq connect timeout in seconds; default: 10
 #   BACKUP_SNAPSHOT_TIMEOUT        seconds to wait for the exported snapshot; default: 120
+#   BACKUP_DROPDB_TIMEOUT_SECONDS  limit of the EXIT cleanup's drop of the verification database; default: 60
+#   BACKUP_ALERT_TIMEOUT_SECONDS   limit of each BACKUP_ALERT_CMD run (failure, refusal and success alerts); default: 30
+#   BACKUP_SNAPSHOT_CLOSE_TIMEOUT_SECONDS  limit of the wait for the snapshot holder to end (then TERM and 5 s more); default: 30
+#                                  These three: whole seconds 1-3600 (digits only); anything else is ignored, the default is
+#                                  used and one line says so on stderr. A step past its limit is named on stderr and left running.
 #   BACKUP_STOP_WAIT_SECONDS       on SIGTERM/SIGINT (or a failed stage) the script sends TERM to its whole process tree
 #                                  (children and their descendants) and waits up to this many whole seconds for that tree
 #                                  to end before it exits, so the run lock is free when the script is. Digits only, 0-3600;
@@ -56,6 +61,12 @@ fi
 . "$stop_tree_lib"
 stop_tree_label='backup process tree'
 stop_tree_left_text='they were not handed the run lock, which is free once this script exits'
+# p7/sigterm4 Low-4: the limits of the steps of the EXIT cleanup that wait on something outside (scripts/lib/stop-tree.sh
+# limit_seconds: 1-3600 whole seconds, otherwise the default and one line on stderr). See ops/BACKUP_RESTORE_OPERATIONS.md for
+# what they add up to under systemd (TimeoutStopSec).
+dropdb_timeout_seconds=$(limit_seconds BACKUP_DROPDB_TIMEOUT_SECONDS 60)
+alert_timeout_seconds=$(limit_seconds BACKUP_ALERT_TIMEOUT_SECONDS 30)
+snapshot_close_timeout_seconds=$(limit_seconds BACKUP_SNAPSHOT_CLOSE_TIMEOUT_SECONDS 30)
 
 require_env() {
   local name=$1
@@ -128,7 +139,7 @@ run_alert_command() {
 send_alert() {
   local subject=$1 body=$2
   [[ -n "${BACKUP_ALERT_CMD:-}" ]] || return 0
-  if run_bounded 30 'backup alert command' run_alert_command "$subject" "$body" 9>&- 8>&-; then
+  if run_bounded "$alert_timeout_seconds" 'backup alert command' run_alert_command "$subject" "$body" 9>&- 8>&-; then
     alert_sent=true
   else
     echo 'backup alert command failed; state and operator log still record the result' >&2
@@ -148,7 +159,7 @@ drop_verify_database() {
 # otherwise keep the run, and its lock, for ever). The child holds no lock fd (9>&- 8>&-), so one left running does not block the next run.
 cleanup_verify_database() {
   [[ -n "$verify_database" && "$verify_database_created" == true ]] || return 0
-  run_bounded 60 'isolated verification database cleanup (dropdb)' drop_verify_database 9>&- 8>&- \
+  run_bounded "$dropdb_timeout_seconds" 'isolated verification database cleanup (dropdb)' drop_verify_database 9>&- 8>&- \
     || echo 'isolated verification database cleanup failed; inspect PostgreSQL' >&2
 }
 
@@ -170,8 +181,9 @@ close_snapshot() {
   fi
   if [[ -n "$snapshot_pid" ]]; then
     # p7/sigterm3 Low-3: bounded. It ends once it has read the end of its stdin, but one stuck in a query (or connecting) would not:
-    # 30 s, then one TERM (the stop's signal) and 5 s more; still running then, it is named on stderr and left (no KILL).
-    if ! wait_bounded "$snapshot_pid" 30 && kill -0 "$snapshot_pid" 2>/dev/null; then
+    # 30 s (BACKUP_SNAPSHOT_CLOSE_TIMEOUT_SECONDS), then one TERM (the stop's signal) and 5 s more; still running then, it is named on
+    # stderr and left (no KILL).
+    if ! wait_bounded "$snapshot_pid" "$snapshot_close_timeout_seconds" && kill -0 "$snapshot_pid" 2>/dev/null; then
       kill -TERM "$snapshot_pid" 2>/dev/null || true
       if ! wait_bounded "$snapshot_pid" 5 && kill -0 "$snapshot_pid" 2>/dev/null; then
         echo "source snapshot holder still running 5s after TERM (pid ${snapshot_pid}); it was left running" >&2
