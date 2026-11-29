@@ -14,6 +14,7 @@ import {
   focusableIndexFor,
   formErrorSummary,
   normalizeQuantityText,
+  quantityFieldIssue,
   plainLabel,
   planInvalidSubmit,
   shouldResetAfterResult
@@ -204,6 +205,10 @@ export function normalizeDateTextInput(input: HTMLInputElement): void {
 export function normalizeQuantityInput(input: HTMLInputElement): void {
   const normalized = normalizeQuantityText(input.value);
   if (normalized !== input.value) input.value = normalized;
+  // p7/decide: the server action's own sentence (data-quantity-message) for a
+  // quantity the shared rule refuses (0, 12.3456, 0.0004, 1e-7), before the send.
+  const message = input.dataset.quantityMessage;
+  if (message) input.setCustomValidity(quantityFieldIssue(normalized, message));
 }
 
 /** Normalizes the text inputs that have a canonical spelling, then plans the refusal (if any). */

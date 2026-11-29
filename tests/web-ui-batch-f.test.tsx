@@ -339,12 +339,13 @@ describe('registerArtworkRevisionAction: change request facts (R1-9 / F2)', () =
     });
   });
 
-  it('reads full-width digits and separators; a decrease is a negative amount', async () => {
+  // p7/decide (owner decision 2026-11-29): 影響金額 is 0 or more, like the other two — no negative 減額.
+  it('reads full-width digits and separators', async () => {
     await registerArtworkRevisionAction(null, revisionForm({
-      ...COMPLETE, impactQuantity: '１，２００.５', impactAmount: '-15,000', actualCost: '３５００.５０'
+      ...COMPLETE, impactQuantity: '１，２００.５', impactAmount: '１５,０００', actualCost: '３５００.５０'
     }));
     expect((captured.bodies[0]!.body as { changeRequest: Record<string, unknown> }).changeRequest).toMatchObject({
-      impactQuantity: 1200.5, impactAmount: -15000, actualCost: 3500.5
+      impactQuantity: 1200.5, impactAmount: 15000, actualCost: 3500.5
     });
   });
 
@@ -361,9 +362,10 @@ describe('registerArtworkRevisionAction: change request facts (R1-9 / F2)', () =
     [{ impactQuantity: '0.0000001' }, '影響数量は0以上の数で、小数点以下3桁まで入力してください。', 'impactQuantity'],
     [{ actualCost: '0.0000001' }, '実費は0以上の数で、小数点以下2桁まで入力してください。', 'actualCost'],
     [{ impactQuantity: '100000000000' }, '影響数量が上限（99,999,999,999.999）を超えています。', 'impactQuantity'],
-    [{ impactAmount: '' }, '影響金額を入力してください（影響がなければ0、減額はマイナス）。', 'impactAmount'],
-    [{ impactAmount: '10.001' }, '影響金額は数で、小数点以下2桁まで入力してください（減額はマイナス）。', 'impactAmount'],
-    [{ impactAmount: '-1000000000000' }, '影響金額が上限（±999,999,999,999.99）を超えています。', 'impactAmount'],
+    [{ impactAmount: '' }, '影響金額を入力してください（影響がなければ0）。', 'impactAmount'],
+    [{ impactAmount: '10.001' }, '影響金額は0以上の数で、小数点以下2桁まで入力してください。', 'impactAmount'],
+    [{ impactAmount: '-15000' }, '影響金額は0以上の数で、小数点以下2桁まで入力してください。', 'impactAmount'],
+    [{ impactAmount: '1000000000000' }, '影響金額が上限（999,999,999,999.99）を超えています。', 'impactAmount'],
     [{ actualCost: '' }, '実費を入力してください（実費がなければ0）。', 'actualCost'],
     [{ actualCost: '-0.01' }, '実費は0以上の数で、小数点以下2桁まで入力してください。', 'actualCost'],
     [{ actualCost: '1000000000000' }, '実費が上限（999,999,999,999.99）を超えています。', 'actualCost'],

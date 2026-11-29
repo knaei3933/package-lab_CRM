@@ -7,6 +7,8 @@
  * form shell reads `element.validity` and passes it in. The server actions keep
  * validating every request; this only saves a round trip.
  */
+import { parseQuantityText } from '@kanei/core/decimal-input';
+import type { QuantityTextResult } from '@kanei/core/decimal-input';
 
 /** The subset of ValidityState the messages read (all flags optional for tests). */
 export interface ValidityLike {
@@ -143,6 +145,27 @@ export function normalizeQuantityText(text: string): string {
     .trim()
     .replace(FULL_WIDTH_DIGITS, (digit) => String.fromCharCode(digit.charCodeAt(0) - 0xfee0))
     .replace(/．/g, '.');
+}
+
+/**
+ * p7/decide: one quantity as a server action reads it — half-width, without
+ * thousands separators or spaces — judged by the shared rule (@kanei/core:
+ * > 0, at most 3 decimal places, never rounded). 'format' means the text is not
+ * a number at all; 'rule' means a number the rule refuses (0, 12.3456, 0.0004, 1e-7).
+ */
+export function readQuantityText(raw: string): QuantityTextResult {
+  return parseQuantityText(normalizeQuantityText(raw).replace(/[,，\s]/g, ''));
+}
+
+/**
+ * The browser-side check of a quantity input (data-quantity-text): the refusal
+ * sentence of its server action (data-quantity-message) for any text the
+ * action would refuse, so the same words show before anything is sent. Empty
+ * text is left to `required`; '' means no custom error.
+ */
+export function quantityFieldIssue(raw: string, message: string): string {
+  if (raw.trim().length === 0) return '';
+  return readQuantityText(raw).ok ? '' : message;
 }
 
 /** Where a picked file stands: being read, read into the hidden field, or unreadable. */

@@ -1,3 +1,4 @@
+import { parseQuantityText, QUANTITY_INVALID_MESSAGE_JA } from '@kanei/core/decimal-input';
 import { callApi } from './api';
 import { normalizeAmountText } from './amount';
 import { DELIVERY_DATE_FIELDS, readDeliveryDate } from './delivery-dates';
@@ -146,7 +147,7 @@ export function editsOrderTerms(role: string | null | undefined): boolean {
 
 export const NO_CHANGE_MESSAGE = '変更がありません。';
 export const QUANTITY_PAIR_MESSAGE = '数量と単位は一緒に入力してください。';
-export const QUANTITY_INVALID_MESSAGE = '数量は 0 より大きい数字で、小数は3桁まで入力してください（例 1000 / 12.5）。';
+export const QUANTITY_INVALID_MESSAGE = QUANTITY_INVALID_MESSAGE_JA;
 export const UNIT_INVALID_MESSAGE = '単位を選んでください。';
 export const AMOUNT_INVALID_MESSAGE = '金額は数字で、小数は2桁まで入力してください（例 312000 / 312000.50）。';
 export const CURRENCY_INVALID_MESSAGE = '通貨を選んでください（JPY・USD・CNY・KRW）。';
@@ -189,7 +190,8 @@ export function deliveryDatesChange(formData: FormData): { body: Partial<Record<
   return { body };
 }
 
-const QUANTITY = /^\d+(\.\d{1,3})?$/;
+/** numeric(14,3) of seven_po_order_facts.ordered_quantity: 11 integer digits (the API's limit). */
+const ORDER_FACTS_QUANTITY_MAX = 99_999_999_999.999;
 const AMOUNT = /^\d+(\.\d{1,2})?$/;
 
 /** The quantity pair of the PUT body: both set, or both null (cleared). */
@@ -200,9 +202,11 @@ export function orderQuantityChange(formData: FormData): { body: { orderedQuanti
   const unit = formText(formData, 'orderedUnit');
   if (quantity.length === 0 && unit.length === 0) return { body: { orderedQuantity: null, orderedUnit: null } };
   if (quantity.length === 0 || unit.length === 0) return { error: QUANTITY_PAIR_MESSAGE };
-  if (!QUANTITY.test(quantity) || Number(quantity) <= 0) return { error: QUANTITY_INVALID_MESSAGE };
+  // p7/decide: the API's rule (numeric(14,3)): > 0, at most 3 places after trailing zeros, never rounded.
+  const read = parseQuantityText(quantity, ORDER_FACTS_QUANTITY_MAX);
+  if (!read.ok) return { error: QUANTITY_INVALID_MESSAGE };
   if (!(ORDER_FACT_UNITS as readonly string[]).includes(unit)) return { error: UNIT_INVALID_MESSAGE };
-  return { body: { orderedQuantity: quantity, orderedUnit: unit } };
+  return { body: { orderedQuantity: read.text, orderedUnit: unit } };
 }
 
 /** The amount pair of the PUT body (admin only): an empty amount clears both. */

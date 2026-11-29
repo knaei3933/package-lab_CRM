@@ -5,7 +5,7 @@ import type { ReactNode } from 'react';
 import type { ChangeEventHandler, FocusEvent } from 'react';
 import type { Choice } from '../lib/types';
 import { fieldRowStyle, inputStyle, noteStyle } from '../lib/ui';
-import { FieldError, normalizeDateTextInput, useFieldFeedback } from './form-feedback';
+import { FieldError, normalizeDateTextInput, normalizeQuantityInput, useFieldFeedback } from './form-feedback';
 
 /**
  * Form fields shared by every screen. UI batch C: client components so each
@@ -87,7 +87,8 @@ export function TextField({
   autoComplete,
   spellCheck,
   autoCapitalize,
-  inputMode
+  inputMode,
+  quantityMessage
 }: FieldProps & {
   type?: 'text' | 'password' | 'datetime-local' | 'date' | 'number' | 'email';
   /** P4 N15: the on-screen keyboard of a figure field (an amount: decimal). */
@@ -102,6 +103,12 @@ export function TextField({
   autoComplete?: string | undefined;
   spellCheck?: boolean | undefined;
   autoCapitalize?: string | undefined;
+  /**
+   * p7/decide: a quantity field. The text is normalized on blur and before the
+   * submit, and a quantity the shared rule refuses shows this sentence (the
+   * server action's own refusal) before anything is sent.
+   */
+  quantityMessage?: string | undefined;
 }) {
   const feedback = useFieldFeedback(name, Boolean(hint));
   const max = width ?? 260;
@@ -118,10 +125,13 @@ export function TextField({
         autoComplete={autoComplete}
         spellCheck={spellCheck}
         autoCapitalize={autoCapitalize}
-        inputMode={inputMode}
+        inputMode={quantityMessage ? inputMode ?? 'decimal' : inputMode}
+        onBlur={quantityMessage ? (event) => normalizeQuantityInput(event.currentTarget) : undefined}
         aria-describedby={feedback.describedBy}
         aria-invalid={feedback.invalid}
         data-feedback-label={label}
+        data-quantity-text={quantityMessage ? '' : undefined}
+        data-quantity-message={quantityMessage}
         style={controlStyle(max)}
       />
     </LabelWrapper>

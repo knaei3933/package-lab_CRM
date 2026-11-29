@@ -17,7 +17,8 @@ import {
   ORDER_FACT_CURRENCY_CHOICES,
   orderAmountDisplay,
   orderFactUnitChoices,
-  plainNumberText
+  plainNumberText,
+  QUANTITY_INVALID_MESSAGE
 } from '../lib/order-terms';
 import { deliveryDateText } from '../lib/delivery-dates';
 import { formatTimestamp } from '../lib/vocabulary';
@@ -390,6 +391,7 @@ export function OrderTermsSection({
                     autoComplete="off"
                     defaultValue={plainNumberText(readFacts.orderedQuantity)}
                     hint="小数は3桁まで。例 1000 / 12.5。数量と単位を空にして保存すると記録を消します。"
+                    quantityMessage={QUANTITY_INVALID_MESSAGE}
                   />
                   <SelectField
                     name="orderedUnit"

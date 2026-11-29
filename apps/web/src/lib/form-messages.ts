@@ -74,7 +74,8 @@ export const ACTION_MESSAGE_FIELDS: readonly ActionMessageField[] = [
   },
   { message: 'の明細を1行以上入力してください。', match: 'suffix', field: lineField(0, 'description'), source: 'actions' },
   { message: 'の明細の説明が入力されていません。', match: 'suffix', field: lineField(0, 'description'), source: 'actions' },
-  { message: 'の明細の数量は正の数で入力してください。', match: 'suffix', field: lineField(0, 'quantity'), source: 'actions' },
+  // p7/decide: 「明細Nの数量は0より大きい数で、小数は3桁まで入力してください。」 (lib/quantity-messages).
+  { message: 'の数量は0より大きい数で、小数は3桁まで入力してください。', match: 'suffix', field: lineField(0, 'quantity'), source: 'actions' },
   { message: 'の明細の単位が正しくありません。', match: 'suffix', field: lineField(0, 'unit'), source: 'actions' },
   // UI batch E2: the API's DELIVERY_UNIT_MISMATCH (db4bd88), read back in Japanese by recordDeliveryAction.
   { message: '単位を明細と同じ単位に直して、もう一度記録してください。', match: 'suffix', field: 'unit', source: 'actions' },
@@ -134,14 +135,14 @@ export const ACTION_MESSAGE_FIELDS: readonly ActionMessageField[] = [
   { message: '影響数量を入力してください（影響がなければ0）。', match: 'exact', field: 'impactQuantity', source: 'actions' },
   { message: '影響数量は0以上の数で、小数点以下3桁まで入力してください。', match: 'exact', field: 'impactQuantity', source: 'actions' },
   { message: '影響数量が上限（99,999,999,999.999）を超えています。', match: 'exact', field: 'impactQuantity', source: 'actions' },
-  { message: '影響金額を入力してください（影響がなければ0、減額はマイナス）。', match: 'exact', field: 'impactAmount', source: 'actions' },
+  { message: '影響金額を入力してください（影響がなければ0）。', match: 'exact', field: 'impactAmount', source: 'actions' },
   {
-    message: '影響金額は数で、小数点以下2桁まで入力してください（減額はマイナス）。',
+    message: '影響金額は0以上の数で、小数点以下2桁まで入力してください。',
     match: 'exact',
     field: 'impactAmount',
     source: 'actions'
   },
-  { message: '影響金額が上限（±999,999,999,999.99）を超えています。', match: 'exact', field: 'impactAmount', source: 'actions' },
+  { message: '影響金額が上限（999,999,999,999.99）を超えています。', match: 'exact', field: 'impactAmount', source: 'actions' },
   { message: '実費を入力してください（実費がなければ0）。', match: 'exact', field: 'actualCost', source: 'actions' },
   { message: '実費は0以上の数で、小数点以下2桁まで入力してください。', match: 'exact', field: 'actualCost', source: 'actions' },
   { message: '実費が上限（999,999,999,999.99）を超えています。', match: 'exact', field: 'actualCost', source: 'actions' },
@@ -162,7 +163,7 @@ export const ACTION_MESSAGE_FIELDS: readonly ActionMessageField[] = [
   { message: '承認日時を入力してください。', match: 'exact', field: 'eventTime', source: 'actions' },
   { message: '発注を選択してください。', match: 'exact', field: 'orderId', source: 'actions' },
   { message: '納品する明細を選択してください。', match: 'exact', field: 'lineId', source: 'actions' },
-  { message: '納品数量は正の数で入力してください。', match: 'exact', field: 'deliveredQuantity', source: 'actions' },
+  { message: '納品数量は0より大きい数で、小数は3桁まで入力してください。', match: 'exact', field: 'deliveredQuantity', source: 'actions' },
   {
     message: '確認に使う受領証跡（確認済みの書類バージョン）を選択してください。',
     match: 'exact',

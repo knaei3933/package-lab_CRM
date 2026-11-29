@@ -28,6 +28,7 @@ import type { ApprovalGateView, DocumentView, FilmSupplyOrderView, SevenPurchase
 import { PAYMENT_TERMS_ANCHOR, projectPath } from '../lib/project-route';
 import { formatTimestamp, formatTimestampSeconds, sendApprovalGapText, unitLabel } from '../lib/vocabulary';
 import { formatQuantity } from '../lib/number-format';
+import { lineDeliveredQuantityMessage } from '../lib/quantity-messages';
 import { SevenPoChecklistForm, SevenPoRegisterForm } from './SevenPoForms';
 import { FocusOnAnchor } from './FocusOnAnchor';
 import { MANUAL_CHECK_KINDS, PendingVerificationSection } from './EvidenceVerificationSection';
@@ -274,7 +275,7 @@ export function StepPanelView(props: StepPanelProps) {
       return (
         <ActionForm action={recordDeliveryStepAction} submitLabel="納品を記録する" hint="明細ごとに受け取った数量を確かめます（初期値は発注数量）。">
           <OrderFields order={order} projectCode={projectCode} />
-          {order.lines.map((line) => (
+          {order.lines.map((line, index) => (
             <div key={line.id} className="p1-row">
               <input type="hidden" readOnly name="lineId" value={line.id} />
               <input type="hidden" readOnly name={`unit_${line.id}`} value={line.unit} />
@@ -284,6 +285,7 @@ export function StepPanelView(props: StepPanelProps) {
                 required
                 width={200}
                 defaultValue={formatQuantity(line.orderedQuantity).replace(/,/g, '')}
+                quantityMessage={lineDeliveredQuantityMessage(index + 1)}
               />
             </div>
           ))}

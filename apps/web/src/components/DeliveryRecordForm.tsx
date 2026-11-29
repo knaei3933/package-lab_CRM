@@ -22,6 +22,7 @@ import {
 } from '../lib/confirm-summary';
 import type { Choice } from '../lib/types';
 import { inputStyle, noteStyle } from '../lib/ui';
+import { DELIVERED_QUANTITY_MESSAGE } from '../lib/quantity-messages';
 
 /** UI batch E: a line choice carries its ordered unit, so the 単位 follows the line. */
 export interface DeliveryLineChoice extends Choice {
@@ -172,6 +173,7 @@ export function DeliveryRecordForm({ action, kind, orders, unitChoices, successH
                   aria-describedby={quantityFeedback.describedBy}
                   aria-invalid={quantityFeedback.invalid}
                   data-quantity-text=""
+                  data-quantity-message={DELIVERED_QUANTITY_MESSAGE}
                   data-feedback-label="納品数量"
                   data-feedback-format="正の数（例 1000、12.5）"
                   style={control(140)}

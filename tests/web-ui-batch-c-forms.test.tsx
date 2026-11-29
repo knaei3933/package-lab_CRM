@@ -265,8 +265,8 @@ describe('fieldForActionMessage (1-①)', () => {
     expect(fieldForActionMessage('検証者名を入力してください。')).toBeNull();
     expect(fieldForActionMessage('検証者名（verifierName）を入力してください。')).toBeNull();
     expect(fieldForActionMessage('根拠を入力してください（原本証跡のどこで識別子を確認したか）。')).toBe('reasonNote');
-    expect(fieldForActionMessage('納品数量は正の数で入力してください。')).toBe('deliveredQuantity');
-    expect(fieldForActionMessage('フィルム発注の明細の数量は正の数で入力してください。')).toBe('lines.0.quantity');
+    expect(fieldForActionMessage('納品数量は0より大きい数で、小数は3桁まで入力してください。')).toBe('deliveredQuantity');
+    expect(fieldForActionMessage('明細1の数量は0より大きい数で、小数は3桁まで入力してください。')).toBe('lines.0.quantity');
     expect(fieldForActionMessage('充填発注の明細の説明が入力されていません。')).toBe('lines.0.description');
     expect(fieldForActionMessage('ファイルを選択してください。')).toBe(FILE_FIELD);
     expect(fieldForActionMessage(sources['maker-po-actions'].find((m) => m.startsWith('送信証跡がありません。')) ?? '')).toBe(FILE_FIELD);

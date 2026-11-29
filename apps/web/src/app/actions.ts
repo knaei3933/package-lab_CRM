@@ -3,7 +3,8 @@
 import { revalidatePath } from 'next/cache';
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
-import { FILM_UNITS, FILLING_UNITS, OFFICIAL_ARTIFACT_DOCUMENT_TYPES } from '@kanei/core';
+import { FILM_UNITS, FILLING_UNITS, OFFICIAL_ARTIFACT_DOCUMENT_TYPES, isAcceptedQuantity } from '@kanei/core';
+import { readQuantityText } from '../lib/form-validation';
 import { callApi, PROJECT_COOKIE } from '../lib/api';
 import { isSettledRefusal, recordIdOf, refreshesListOn, refusalState } from '../lib/action-result';
 import { refuseIfProjectSwitched, writeProjectOf } from '../lib/project-guard';
@@ -43,13 +44,6 @@ function flag(formData: FormData, key: string): boolean {
 function optionalField(formData: FormData, key: string): string | undefined {
   const value = field(formData, key);
   return value.length > 0 ? value : undefined;
-}
-
-function numberField(formData: FormData, key: string): number | null {
-  const raw = field(formData, key);
-  if (raw.length === 0) return null;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) ? parsed : null;
 }
 
 const dateTimeField = offsetDateTimeField;
@@ -185,6 +179,14 @@ async function postCreate(
   return localized ? { ...localized, settled: isSettledRefusal(result) } : refusalState(result);
 }
 
+/** A line quantity as typed (text) or sent (number) under the shared rule; null when refused. */
+function lineQuantity(raw: unknown): number | null {
+  if (typeof raw === 'number') return isAcceptedQuantity(raw) ? raw : null;
+  if (typeof raw !== 'string') return null;
+  const read = readQuantityText(raw);
+  return read.ok ? read.value : null;
+}
+
 function parseLines(raw: string, units: readonly string[], label: string):
   { ok: true; lines: Array<{ lineNumber: number; description: string; orderedQuantity: number; unit: string }> }
   | { ok: false; message: string } {
@@ -204,13 +206,15 @@ function parseLines(raw: string, units: readonly string[], label: string):
     }
     const row = entry as Record<string, unknown>;
     const description = typeof row.description === 'string' ? row.description.trim() : '';
-    const quantity = typeof row.orderedQuantity === 'string' ? Number(row.orderedQuantity) : row.orderedQuantity;
+    const quantity = lineQuantity(row.orderedQuantity);
     const unit = typeof row.unit === 'string' ? row.unit : '';
     if (description.length === 0) {
       return { ok: false, message: `${label}の明細の説明が入力されていません。` };
     }
-    if (typeof quantity !== 'number' || !Number.isFinite(quantity) || quantity <= 0) {
-      return { ok: false, message: `${label}の明細の数量は正の数で入力してください。` };
+    if (quantity === null) {
+      // p7/decide: the same sentence the line's quantity field shows before the send
+      // (lib/quantity-messages lineQuantityMessage; kept verbatim here for the message table).
+      return { ok: false, message: `明細${lines.length + 1}の数量は0より大きい数で、小数は3桁まで入力してください。` };
     }
     if (!units.includes(unit)) {
       return { ok: false, message: `${label}の明細の単位が正しくありません。` };
@@ -732,10 +736,11 @@ const CHANGE_NUMBER_RULES: readonly ChangeNumberRule[] = [
     key: 'impactAmount',
     scale: 2,
     maximum: 999_999_999_999.99,
-    nonNegative: false,
-    missing: { ok: false, message: '影響金額を入力してください（影響がなければ0、減額はマイナス）。' },
-    invalid: { ok: false, message: '影響金額は数で、小数点以下2桁まで入力してください（減額はマイナス）。' },
-    tooLarge: { ok: false, message: '影響金額が上限（±999,999,999,999.99）を超えています。' }
+    // p7/decide (owner decision 2026-11-29): 0 or more, like the other two (the API repeats it).
+    nonNegative: true,
+    missing: { ok: false, message: '影響金額を入力してください（影響がなければ0）。' },
+    invalid: { ok: false, message: '影響金額は0以上の数で、小数点以下2桁まで入力してください。' },
+    tooLarge: { ok: false, message: '影響金額が上限（999,999,999,999.99）を超えています。' }
   },
   {
     key: 'actualCost',
@@ -902,11 +907,14 @@ export async function recordDeliveryAction(_prev: ActionState | null, formData: 
   const orderId = field(formData, 'orderId');
   const lineId = field(formData, 'lineId');
   const unit = field(formData, 'unit');
-  const quantity = numberField(formData, 'deliveredQuantity');
+  const quantityRead = readQuantityText(field(formData, 'deliveredQuantity'));
   if (kind !== 'film' && kind !== 'filling') return { ok: false, message: '納品種別が不正です。' };
   if (orderId.length === 0) return { ok: false, message: '発注を選択してください。' };
   if (lineId.length === 0) return { ok: false, message: '納品する明細を選択してください。' };
-  if (quantity === null || quantity <= 0) return { ok: false, message: '納品数量は正の数で入力してください。' };
+  // p7/decide: refused, never rounded — the same sentence the field shows before the send.
+  // (lib/quantity-messages DELIVERED_QUANTITY_MESSAGE; kept verbatim here for the message table).
+  if (!quantityRead.ok) return { ok: false, message: '納品数量は0より大きい数で、小数は3桁まで入力してください。' };
+  const quantity = quantityRead.value;
   const body: Record<string, unknown> = {
     [kind === 'film' ? 'filmSupplyOrderLineId' : 'fillingOrderLineId']: lineId,
     unit,

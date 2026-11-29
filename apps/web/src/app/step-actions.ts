@@ -2,7 +2,9 @@
 
 import { redirect } from 'next/navigation';
 import { revalidatePath } from 'next/cache';
-import { FILM_UNITS } from '@kanei/core';
+import { FILM_UNITS, isAcceptedQuantity } from '@kanei/core';
+import { readQuantityText } from '../lib/form-validation';
+import { lineDeliveredQuantityMessage, lineQuantityMessage } from '../lib/quantity-messages';
 import { refuseIfProjectSwitched, writeProjectOf } from '../lib/project-guard';
 import { offsetDateTimeField } from '../lib/datetime';
 import { isRouteCode, orderPath } from '../lib/project-route';
@@ -117,10 +119,16 @@ function parseLines(raw: string): Array<{ lineNumber: number; description: strin
   for (const entry of parsed) {
     const row = (typeof entry === 'object' && entry !== null ? entry : {}) as Record<string, unknown>;
     const description = typeof row.description === 'string' ? row.description.trim() : '';
-    const quantity = Number(typeof row.orderedQuantity === 'string' ? row.orderedQuantity : row.orderedQuantity);
+    const read = typeof row.orderedQuantity === 'string'
+      ? readQuantityText(row.orderedQuantity)
+      : typeof row.orderedQuantity === 'number' && isAcceptedQuantity(row.orderedQuantity)
+        ? { ok: true as const, value: row.orderedQuantity }
+        : { ok: false as const };
     const unit = typeof row.unit === 'string' ? row.unit : '';
     if (description.length === 0) return missing(`明細${lines.length + 1}の説明を入力してください。`);
-    if (!Number.isFinite(quantity) || quantity <= 0) return missing(`明細${lines.length + 1}の数量は正の数で入力してください。`);
+    // p7/decide: refused, never rounded — the same sentence the line's field shows.
+    if (!read.ok) return missing(lineQuantityMessage(lines.length + 1));
+    const quantity = read.value;
     if (!(FILM_UNITS as readonly string[]).includes(unit)) return missing(`明細${lines.length + 1}の単位を選んでください。`);
     lines.push({ lineNumber: lines.length + 1, description, orderedQuantity: quantity, unit });
   }
@@ -619,10 +627,10 @@ export async function recordDeliveryStepAction(_prev: ActionState | null, formDa
   const deliveredAt = offsetDateTimeField(formData, 'deliveredAt') || optional(formData, 'deliveredAt');
   const deliveries: Array<{ lineId: string; unit: string; quantity: number }> = [];
   for (const [index, lineId] of lineIds.entries()) {
-    const raw = field(formData, `quantity_${lineId}`).replace(/[,，\s]/g, '').replace(/[０-９]/g, (digit) => String.fromCharCode(digit.charCodeAt(0) - 0xfee0));
-    const quantity = Number(raw);
-    if (raw.length === 0 || !Number.isFinite(quantity) || quantity <= 0) return missing(`明細${index + 1}の納品数量は正の数で入力してください。`);
-    deliveries.push({ lineId, unit: field(formData, `unit_${lineId}`), quantity });
+    // p7/decide: refused, never rounded — the same sentence the field shows before the send.
+    const read = readQuantityText(field(formData, `quantity_${lineId}`));
+    if (!read.ok) return missing(lineDeliveredQuantityMessage(index + 1));
+    deliveries.push({ lineId, unit: field(formData, `unit_${lineId}`), quantity: read.value });
   }
   // P4 H14: the receipt evidence may come with the delivery (one submit): then the
   // delivered quantity is confirmed on it right away (or, for its own uploader, it waits

@@ -16,6 +16,7 @@ import type { ConfirmOptions } from './form-feedback';
 import { DateTextField } from './fields';
 import { lineField } from '../lib/form-messages';
 import { normalizeQuantityText } from '../lib/form-validation';
+import { lineQuantityMessage } from '../lib/quantity-messages';
 import type { Choice } from '../lib/types';
 import { inputStyle, noteStyle } from '../lib/ui';
 
@@ -111,6 +112,7 @@ export function LineInputs({
           aria-invalid={state.quantity.invalid}
           data-feedback-name={lineField(index, 'quantity')}
           data-quantity-text=""
+          data-quantity-message={lineQuantityMessage(index + 1)}
           data-feedback-format="正の数（例 1000、12.5）"
           style={{ ...inputStyle, width: '100%' }}
         />
