@@ -28,7 +28,9 @@
 #                                  default: 10. 0 = send TERM and do not wait. Anything else (1.5, 10s, abc, a negative or
 #                                  larger number) is ignored: the default 10 is used and one line says so on stderr. If part of
 #                                  the tree is still running when the time is up, that is written to stderr and the script exits.
-#   Signals: TERM (143), INT (130) and HUP (129, e.g. the terminal is closed) stop the whole process tree the same way. SIGKILL cannot be
+#   Signals: TERM (143), INT (130) and HUP (129, e.g. the terminal is closed) stop the whole process tree the same way, whenever they
+#   arrive: one that comes while the dump or document pipeline is being started is handled as soon as it has started, and TERM is sent
+#   again every half second of the stop wait (a child that got it before its exec did not see it). SIGKILL cannot be
 #   trapped: the jobs of this script run in their own process groups, so a SIGKILL sent to the script's group leaves pg_dump and gpg
 #   running. When it runs under systemd the cgroup (KillMode=control-group, the default) stops them; elsewhere stop the jobs too.
 # Exit codes: 2 = refused or failed before/during publication, 3 = backup published
@@ -188,6 +190,27 @@ signal_listed_process() {
   kill -TERM "${entry%%:*}" 2>/dev/null || true
 }
 
+# p7/sigterm: TERM again to every listed process that is still running, and to the processes that have joined the tree since the
+# list was made (added to stop_pids, so they are waited for too). Why a second TERM is needed: a child that bash has forked but
+# that has not yet exec'd its program (pg_dump, gpg, tar) still has this script's trap handler, and a TERM that reaches it then
+# is recorded inside that child and dropped at exec: the first TERM is lost and the program runs on. The next TERM reaches the
+# program itself. A process that ignores TERM on purpose is not forced (the wait below reports it, as before).
+resignal_tree() {
+  local entry known
+  local -a listed=("${stop_pids[@]}")
+  known=" ${stop_pids[*]} "
+  stop_pids=()
+  collect_descendants "$$"
+  local -a now=("${stop_pids[@]}")
+  stop_pids=("${listed[@]}")
+  for entry in "${now[@]}"; do
+    [[ "$known" == *" $entry "* ]] || stop_pids+=("$entry")
+  done
+  for entry in "${stop_pids[@]}"; do
+    if pid_is_running "$entry"; then signal_listed_process "$entry"; fi
+  done
+}
+
 stop_children() {
   local seconds limit tenth pid entry running
   seconds=$(stop_wait_seconds)
@@ -219,6 +242,8 @@ stop_children() {
     done
     [[ -n "$running" ]] || return 0
     (( tenth < limit )) && sleep 0.1
+    # every half second, TERM again (a TERM that reached a child before its exec was lost, see resignal_tree)
+    if (( tenth < limit && tenth % 5 == 4 )); then resignal_tree; fi
   done
   echo "backup process tree (children and descendants) still running after ${seconds}s: ${running}; they were not handed the run lock, which is free once this script exits" >&2
 }
@@ -228,6 +253,32 @@ on_signal() {
   failure_reason="terminated by ${signal}"
   stop_children
   exit "$code"
+}
+
+# p7/sigterm: a signal that arrives while a pipeline (`a | b &`) is being started is only recorded, and handled once the whole
+# pipeline has started. Why: bash runs a pending trap at the start of EACH element of a pipeline (bash 5.1 execute_cmd.c,
+# execute_command_internal: run_pending_traps), so a trap can run after `a` was forked and before `b` was. In that state every
+# SIMPLE command of the trap (an assignment, a command substitution, anything) ends with bash waiting for `a` (execute_cmd.c, the
+# `already_making_children && pipe_out == NO_PIPE` case: stop_pipeline + wait_for(last_made_pid)), while this shell still holds the
+# read end of the pipe and `b` (gpg) does not exist yet. `a` (pg_dump) blocks writing to that pipe for ever: the script never ends
+# and keeps the run lock (p7-stack4-accept Medium-1, reproduced by injecting SIGTERM at the dump leader's setpgid). So the trap
+# that records the signal is an ARITHMETIC command (( )), which is not a simple command: it runs no program, starts no process and
+# waits for nothing. The traps that were set are restored as they were (`trap -p`), then the recorded signal is sent again to this
+# shell, so the restored trap handles it exactly as it handles a signal that arrives just after the pipeline has started.
+defer_signals() {
+  deferred_signal=0
+  saved_signal_traps=$(trap -p TERM INT HUP)
+  trap '(( deferred_signal = deferred_signal ? deferred_signal : 15 ))' TERM
+  trap '(( deferred_signal = deferred_signal ? deferred_signal : 2 ))' INT
+  trap '(( deferred_signal = deferred_signal ? deferred_signal : 1 ))' HUP
+}
+
+resume_signals() {
+  trap - TERM INT HUP
+  eval "$saved_signal_traps"
+  if (( deferred_signal != 0 )); then
+    kill -s "$deferred_signal" "$$"
+  fi
 }
 
 close_snapshot() {
@@ -646,6 +697,8 @@ if ! IFS= read -r -t "${BACKUP_SNAPSHOT_TIMEOUT:-120}" -u "${SNAPSHOT[0]}" snaps
 fi
 snapshot_id=${snapshot_line#snapshot }
 echo 'backup stage: database dump and encryption'
+# A signal during the start of the pipeline is handled once both members exist (defer_signals above).
+defer_signals
 set -m
 env PGHOST="$connection_host" PGPORT="$connection_port" \
   PGUSER="$connection_user" PGPASSWORD="$connection_password" \
@@ -655,6 +708,7 @@ env PGHOST="$connection_host" PGPORT="$connection_port" \
     --output "$db_gpg" --encrypt 9>&- 8>&- &
 dump_pipeline_pid=$!
 set +m
+resume_signals
 if ! wait "$dump_pipeline_pid"; then
   stop_children
   failure_reason='pg_dump or database encryption failed'
@@ -664,12 +718,14 @@ close_snapshot
 [[ -s "$db_gpg" ]] || { failure_reason='encrypted database segment is empty'; { echo "$failure_reason" >&2; exit 2; }; }
 
 echo 'backup stage: document archive and encryption'
+defer_signals
 set -m
 tar --create --directory="$DOCUMENT_STORAGE_DIR" --numeric-owner . 9>&- 8>&- \
   | gpg --no-options --homedir "$BACKUP_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --batch --yes --trust-model always --no-encrypt-to --recipient-file "$BACKUP_GPG_PUBLIC_KEY" \
     --output "$docs_gpg" --encrypt 9>&- 8>&- &
 docs_pipeline_pid=$!
 set +m
+resume_signals
 if ! wait "$docs_pipeline_pid"; then
   stop_children
   failure_reason='document archive or encryption failed'
