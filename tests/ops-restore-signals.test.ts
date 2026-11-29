@@ -143,6 +143,7 @@ type Run = {
 
 function environmentFor(run: Run, runDir: string, token: string): NodeJS.ProcessEnv {
   const common = {
+    NODE_ENV: 'test' as const, // the type requires it; nothing else of the test runner's environment is passed on but PATH
     PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`, HOME: dir, LANG: 'C', TMPDIR: tmp, KANEI_PREFLIGHT_TMPDIR: tmp,
     FAKE_DIR: runDir, KANEI_SIGNAL_PROBE: token,
     RESTORE_CONFIRM_TOKEN: 'kanei-restore-confirm-20261119',
