@@ -410,6 +410,95 @@ describe('backup-kanei.sh without the shared stop functions (p7/sigterm3 Low-1)'
   });
 });
 
+describe('a cleanup step left running past its limit holds no run lock (p7/sigterm4 Medium-1)', () => {
+  // p7-sigterm3-accept Medium-1 (evidence/models/bk-bounds.sh): run_bounded starts a shell FUNCTION with `"$@" &`, a subshell. The
+  // `9>&- 8>&-` on the call makes bash keep a copy of the lock fds above 10 (close-on-exec) while the call runs, and a subshell that
+  // only forks (never execs) keeps that copy: the dropdb / alert left running past its limit kept the run lock after the script had
+  // ended. Here the very functions of backup-kanei.sh and run-restore-drill.sh (cut out of the scripts) run under run_bounded with a
+  // 1 s limit, a flock held on fd 9 as the backup holds its run lock, a dropdb and an alert command that sleep; the harness then
+  // closes its own fd 9 (as the script does when it exits). The lock must be free, no process may point at the lock file, and the
+  // pid named on stderr must be the step itself (the function exec'd it), not a shell around it.
+  it('backup: the left dropdb and alert hold no lock fd, the lock is free, the named pids are the steps themselves; drill: the named pid is the dropdb', async () => {
+    const backup = process.env.BACKUP_SCRIPT ?? path.join(process.cwd(), 'scripts/backup-kanei.sh');
+    const drill = process.env.DRILL_SCRIPT ?? path.join(process.cwd(), 'scripts/run-restore-drill.sh');
+    const bin = path.join(dir, 'bounded-bin');
+    await mkdir(bin, { recursive: true, mode: 0o700 });
+    // the stand-in dropdb: writes its pid to the file named by FAKE_PID_FILE, then sleeps (as one waiting on a DROP that does not end)
+    await writeFile(path.join(bin, 'dropdb'), ['#!/bin/sh', 'echo $$ >> "$FAKE_PID_FILE"', 'exec sleep "$FAKE_SLEEP"', ''].join('\n'), { mode: 0o700 });
+    const file = await harness('bounded-lock', [
+      'lock="${0%.sh}.lock"',
+      'pids="${0%.sh}.pids"',
+      ': > "$lock"; : > "$pids"',
+      'export FAKE_PID_FILE=$pids FAKE_SLEEP=$dur PATH="${FAKE_BIN:?}:$PATH"',
+      'exec 9<"$lock"',
+      'flock -n 9 && echo "lock: taken"',
+      'eval "$(awk \'/^drop_verify_database\\(\\) \\{/,/^\\}/\' "${BACKUP_SCRIPT:?}")"',
+      'eval "$(awk \'/^run_alert_command\\(\\) \\{/,/^\\}/\' "$BACKUP_SCRIPT")"',
+      'eval "$(awk \'/^drop_drill_database\\(\\) \\{/,/^\\}/\' "${DRILL_SCRIPT:?}")"',
+      'for f in drop_verify_database run_alert_command drop_drill_database; do declare -F "$f" >/dev/null && echo "function: $f"; done',
+      'verify_host=127.0.0.1 verify_port=1 verify_user=probe verify_password=probe verify_database=kanei_backup_verify_probe',
+      'target_host=127.0.0.1 target_port=1 target_user=probe target_has_password=false target_database=kanei_restore_drill_probe',
+      'BACKUP_ALERT_CMD=\'echo $$ >> "$FAKE_PID_FILE"; exec sleep "$FAKE_SLEEP"\'',
+      'export FAKE_PID_FILE FAKE_SLEEP',
+      '# the EXIT cleanup\'s form: signals ignored, each step bounded, the lock fds closed on the call',
+      'trap \'\' TERM INT HUP',
+      'run_bounded 1 "probe dropdb" drop_verify_database 9>&- 8>&- > "${0%.sh}.out" 2>> "${0%.sh}.err"',
+      'echo "dropdb rc=$?"',
+      'run_bounded 1 "probe alert" run_alert_command "subject" "body" 9>&- 8>&- >> "${0%.sh}.out" 2>> "${0%.sh}.err"',
+      'echo "alert rc=$?"',
+      '# the script ends: its own lock fd is closed',
+      'exec 9<&-',
+      'sleep 0.2',
+      'flock -n "$lock" true && echo "lock after: free" || echo "lock after: HELD"',
+      '# every fd of every process that points at the lock file (find -lname: one process, not one per fd)',
+      'echo "lock holders: $(find /proc/[0-9]*/fd -maxdepth 1 -lname "$lock" 2>/dev/null | wc -l)"',
+      'named=$(grep -o "(pid [0-9]*)" "${0%.sh}.err" | tr -dc "0-9 \\n" | tr "\\n" " ")',
+      'echo "named: $named"',
+      'echo "steps: $(tr "\\n" " " < "$pids")"',
+      'all="${0%.sh}.all"',
+      'cat "$pids" >> "$all"; echo "$named" >> "$all"',
+      '# the drill\'s dropdb (the drill holds no lock; the step must still be the dropdb itself)',
+      ': > "$pids"',
+      'run_bounded 1 "probe drill dropdb" drop_drill_database >> "${0%.sh}.out" 2> "${0%.sh}.drill.err"',
+      'echo "drill rc=$?"',
+      'drill_named=$(grep -o "(pid [0-9]*)" "${0%.sh}.drill.err" | tr -dc "0-9")',
+      'echo "drill named: $drill_named"',
+      'echo "drill step: $(tr -dc "0-9" < "$pids")"',
+      'cat "$pids" >> "$all"; echo "$drill_named" >> "$all"',
+      'true'
+    ]);
+    const all = `${file.replace(/\.sh$/, '')}.all`;
+    try {
+      const stdout = await run(file, { FAKE_BIN: bin, BACKUP_SCRIPT: backup, DRILL_SCRIPT: drill });
+      expect(stdout).toContain('lock: taken');
+      expect(stdout).toContain('function: drop_verify_database');
+      expect(stdout).toContain('function: run_alert_command');
+      expect(stdout).toContain('function: drop_drill_database');
+      expect(stdout).toContain('dropdb rc=124');
+      expect(stdout).toContain('alert rc=124');
+      expect(stdout, 'no process holds the run lock once the script has closed its own fd').toContain('lock holders: 0');
+      expect(stdout).toContain('lock after: free');
+      const named = /^named: (.*)$/m.exec(stdout)?.[1]?.trim().split(/\s+/).sort() ?? [];
+      const steps = /^steps: (.*)$/m.exec(stdout)?.[1]?.trim().split(/\s+/).sort() ?? [];
+      expect(named, 'two steps were named on stderr').toHaveLength(2);
+      expect(named, 'the pids named on stderr are the dropdb and the alert command themselves').toEqual(steps);
+      expect(stdout).toContain('drill rc=124');
+      const drillNamed = /^drill named: (\d*)$/m.exec(stdout)?.[1];
+      expect(drillNamed, 'the drill named its dropdb').toMatch(/^\d+$/);
+      expect(/^drill step: (\d*)$/m.exec(stdout)?.[1], 'the pid the drill named is the dropdb itself').toBe(drillNamed);
+    } finally {
+      // every process this harness left (the steps, and the shells around them before the fix) ignores TERM: KILL, by the pids it
+      // wrote down and named, and only while the command line is the stand-in's sleep or this harness's own shell
+      const leftPids = existsSync(all) ? (await readFile(all, 'utf8')).split(/\s+/).filter(Boolean) : [];
+      for (const pid of new Set(leftPids)) {
+        let commandLine = '';
+        try { commandLine = await readFile(`/proc/${pid}/cmdline`, 'utf8'); } catch { continue; }
+        if (commandLine.startsWith('sleep\0') || commandLine.includes(file)) { try { process.kill(Number(pid), 'SIGKILL'); } catch { /* gone */ } }
+      }
+    }
+  });
+});
+
 describe('the limits of the bounded cleanup steps are operator settings, checked before use (p7/sigterm4 Low-4)', () => {
   // limit_seconds reads BACKUP_DROPDB_TIMEOUT_SECONDS, BACKUP_ALERT_TIMEOUT_SECONDS and BACKUP_SNAPSHOT_CLOSE_TIMEOUT_SECONDS: whole
   // seconds 1-3600 are taken as given (leading zeros as decimal), unset / empty gives the default, anything else the default and one

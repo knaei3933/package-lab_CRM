@@ -57,10 +57,13 @@ NODE
   IFS=$'\t' read -r target_host target_port target_database target_user target_has_password target_password <<< "$parsed"
 }
 
+# p7/sigterm4 Medium-1: run only as run_bounded's child (a subshell) and ends by exec'ing dropdb, as in backup-kanei.sh: the process
+# left past the limit (and named on stderr) is the dropdb itself, not a shell of this script around it. Refused in the main shell.
 drop_drill_database() {
+  [[ "$BASHPID" != "$$" ]] || { echo 'drop_drill_database runs only under run_bounded' >&2; return 1; }
   admin_env_args=(env PGHOST="$target_host" PGPORT="$target_port")
   [[ "${target_has_password:-false}" == true ]] && admin_env_args+=(PGPASSWORD="$target_password")
-  env "${admin_env_args[@]}" PGUSER="$target_user" \
+  exec env "${admin_env_args[@]}" PGUSER="$target_user" \
     PGDATABASE="${RESTORE_DB_ADMIN_DATABASE:-postgres}" PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
     dropdb -w --force --if-exists "$target_database" >/dev/null 2>&1
 }

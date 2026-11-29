@@ -130,8 +130,14 @@ JS
   atomic_state "$state_dir/last-attempt.json" "$failure_tmp"
 }
 
+# p7/sigterm4 Medium-1: run only as run_bounded's child (a subshell), and it ends by exec'ing the alert command. The subshell holds
+# the copy of the run lock fd that bash keeps above fd 10 for the `9>&-` of the run_bounded call (close-on-exec): a subshell that
+# only forked and waited kept it, so an alert left past its limit held the run lock after the script had ended. With exec, the
+# process left is the alert command itself, and the copy is closed. The text goes in by a here-string (no helper process that
+# could hold the copy while it writes). Called in the script's own shell it would replace the script: refused.
 run_alert_command() {
-  printf '%s\n%s\n' "$1" "$2" | bash -c -- "$BACKUP_ALERT_CMD" 9>&- 8>&-
+  [[ "$BASHPID" != "$$" ]] || { echo 'run_alert_command runs only under run_bounded' >&2; return 1; }
+  exec bash -c -- "$BACKUP_ALERT_CMD" 9>&- 8>&- <<< "$1"$'\n'"$2"
 }
 
 # p7/sigterm3 Low-3: the alert command is bounded (30 s, run_bounded): it runs mostly in the EXIT cleanup, which ignores TERM (and so
@@ -146,8 +152,11 @@ send_alert() {
   fi
 }
 
+# p7/sigterm4 Medium-1: as run_alert_command, run only as run_bounded's child and ends by exec'ing dropdb (env execs it in turn), so a
+# dropdb left past its limit is the process named on stderr and holds no copy of the run lock fd.
 drop_verify_database() {
-  env PGHOST="$verify_host" PGPORT="$verify_port" \
+  [[ "$BASHPID" != "$$" ]] || { echo 'drop_verify_database runs only under run_bounded' >&2; return 1; }
+  exec env PGHOST="$verify_host" PGPORT="$verify_port" \
     PGUSER="$verify_user" PGDATABASE="${BACKUP_VERIFY_ADMIN_DATABASE:-postgres}" \
     PGPASSWORD="$verify_password" \
     PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
@@ -155,8 +164,10 @@ drop_verify_database() {
       >/dev/null 2>&1
 }
 
-# p7/sigterm3 Low-3: bounded (60 s, scripts/lib/stop-tree.sh run_bounded; the cleanup ignores TERM, so a dropdb that hangs would
-# otherwise keep the run, and its lock, for ever). The child holds no lock fd (9>&- 8>&-), so one left running does not block the next run.
+# p7/sigterm3 Low-3: bounded (60 s, BACKUP_DROPDB_TIMEOUT_SECONDS; scripts/lib/stop-tree.sh run_bounded; the cleanup ignores TERM, so a
+# dropdb that hangs would otherwise keep the run, and its lock, for ever). The process left past the limit is the dropdb itself
+# (drop_verify_database execs it, p7/sigterm4 Medium-1) and holds no lock fd (9>&- 8>&-, and no subshell that kept a copy), so it does
+# not block the next run's lock. It still holds the DROP of the verification database: see ops/BACKUP_RESTORE_OPERATIONS.md.
 cleanup_verify_database() {
   [[ -n "$verify_database" && "$verify_database_created" == true ]] || return 0
   run_bounded "$dropdb_timeout_seconds" 'isolated verification database cleanup (dropdb)' drop_verify_database 9>&- 8>&- \

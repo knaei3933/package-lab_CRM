@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, readlinkSync } from 'node:fs';
 import { cpus, loadavg, tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -176,6 +176,21 @@ async function reapOwnProcesses(): Promise<number[]> {
 /** True when nobody holds the backup run lock (the state folder's backup.lock) right now. */
 async function lockIsFree(): Promise<boolean> {
   return execFileAsync('flock', ['-n', path.join(state, 'backup.lock'), 'true'], { timeout: 10_000 }).then(() => true, () => false);
+}
+
+/** p7/sigterm4 Medium-1: the processes (pid:fd) with a file descriptor open on the run lock file right now (from /proc). */
+function lockHolders(): string[] {
+  const lock = path.join(state, 'backup.lock');
+  const found: string[] = [];
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) continue;
+    let fds: string[];
+    try { fds = readdirSync(`/proc/${entry}/fd`); } catch { continue; }
+    for (const fd of fds) {
+      try { if (readlinkSync(`/proc/${entry}/fd/${fd}`) === lock) found.push(`${entry}:${fd}`); } catch { /* closed meanwhile */ }
+    }
+  }
+  return found;
 }
 
 /** Waits (bounded) until the run lock is free; false when it is still held at the deadline. */
@@ -1274,8 +1289,9 @@ describe('backup and restore runtime operations', () => {
     type Probe = {
       name: string; signal: NodeJS.Signals; dump: string; inject?: number; afterFile?: string; env?: Record<string, string>;
       injectCall?: 'setpgid' | 'rt_sigaction'; traceSigaction?: boolean;
-      /** p7/sigterm3 Low-3: a second signal, sent once this file exists (during the EXIT cleanup) */
-      second?: { afterFile: string; signal: NodeJS.Signals };
+      /** p7/sigterm3 Low-3: a second signal, sent once this file exists (during the EXIT cleanup); p7/sigterm4 Low-3: or delayMs after
+       * the first signal (during the stop wait) */
+      second?: { afterFile?: string; delayMs?: number; signal: NodeJS.Signals };
     };
 
     async function runSignalProbe(probe: Probe) {
@@ -1307,9 +1323,14 @@ describe('backup and restore runtime operations', () => {
         signalledAt = Date.now();
         child.kill(probe.signal);
       }
-      if (probe.second) {
-        for (let tenth = 0; tenth < 300 && !existsSync(probe.second.afterFile) && child.exitCode === null; tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
-        expect(existsSync(probe.second.afterFile), `${probe.name}: the second signal's moment came`).toBe(true);
+      if (probe.second?.afterFile) {
+        const marker = probe.second.afterFile;
+        for (let tenth = 0; tenth < 300 && !existsSync(marker) && child.exitCode === null; tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
+        expect(existsSync(marker), `${probe.name}: the second signal's moment came`).toBe(true);
+        child.kill(probe.second.signal);
+      } else if (probe.second?.delayMs !== undefined) {
+        await new Promise(resolve => setTimeout(resolve, probe.second!.delayMs));
+        expect(child.exitCode, `${probe.name}: the script is still in its stop wait when the second signal is sent`).toBeNull();
         child.kill(probe.second.signal);
       }
       // An injected signal comes a few seconds after the start (at the dump), so that run gets 15 s more to get there.
@@ -1318,6 +1339,7 @@ describe('backup and restore runtime operations', () => {
       const endedAt = Date.now();
       // When the script has exited: one look. When it hung: the state at the deadline (shown in the failure message).
       const lockFreeAtExit = await lockIsFree();
+      const lockHoldersAtExit = lockHolders();
       const trace = probe.inject && existsSync(traceFile) ? await readFile(traceFile, 'utf8') : '';
       if (probe.inject) {
         const injected = new RegExp(`^(\\d+\\.\\d+) --- ${probe.signal} \\{si_signo=${probe.signal}, si_code=SI_KERNEL\\} ---$`, 'm').exec(trace);
@@ -1337,7 +1359,7 @@ describe('backup and restore runtime operations', () => {
       try { child.kill('SIGKILL'); } catch { /* gone */ }
       const { code, signal } = await exited;
       return {
-        hung, elapsedMs, lockFreeAtExit, leftPrograms, stderr, trace, primaryBefore, secondaryBefore, killedBy: signal,
+        hung, elapsedMs, lockFreeAtExit, lockHoldersAtExit, leftPrograms, stderr, trace, primaryBefore, secondaryBefore, killedBy: signal,
         code: signal ? 128 + ({ SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 } as Record<string, number>)[signal]! : code
       };
     }
@@ -1602,6 +1624,59 @@ describe('backup and restore runtime operations', () => {
       expect(result.killedBy, `${probe.name}: the script exited through its trap`).toBeNull();
       await expectStoppedCleanly(probe, result);
       expect(await failedAlertCount() - alerts, `${probe.name}: the failure alert was sent once`).toBe(1);
+    }, 120_000);
+
+    // p7/sigterm4 Medium-1 (p7-sigterm3-accept Medium-1): the EXIT cleanup's dropdb and alert command run under run_bounded, which
+    // starts the step function in a subshell; that subshell kept a copy of the run lock fd (bash saves fd 9 above 10 for the
+    // `9>&-` of the call) while it waited for the step. A step left running past its limit then kept the run lock after the script
+    // had exited: the next run was refused ("another backup is already running") until it ended. Each step function now ends with
+    // exec, so the process left is the step itself and it has no lock fd. Here both steps never end (they ignore TERM, inherited
+    // from the cleanup's `trap ''`) and their limits are 1 s.
+    it('a TERM during the restore proof, a cleanup dropdb and an alert that never end: both left past their 1 s limits, the run lock is free and held by no process at exit (p7/sigterm4 Medium-1)', async () => {
+      const started = path.join(probeDir, 'left-steps-restore-started');
+      const dropCalls = path.join(probeDir, 'left-steps-dropdb-calls');
+      const stepPids = path.join(probeDir, 'left-steps-pids');
+      for (const file of [dropCalls, stepPids]) await rm(file, { force: true });
+      const restore = await writeProbeFile('left-steps-restore.sh', ['#!/bin/sh', 'sleep 30 &', `: > ${JSON.stringify(started)}`, 'wait', 'exit 0']);
+      const realDropdb = (await execFileAsync('sh', ['-c', 'command -v dropdb'])).stdout.trim();
+      const folder = path.join(probeDir, 'left-steps-bin');
+      await mkdir(folder, { recursive: true, mode: 0o700 });
+      // the first dropdb (the reset before createdb) is the real one; the second (the cleanup's) writes its pid and sleeps
+      await writeFile(path.join(folder, 'dropdb'), [
+        '#!/bin/sh',
+        `echo call >> ${JSON.stringify(dropCalls)}`,
+        `if [ "$(wc -l < ${JSON.stringify(dropCalls)})" -ge 2 ]; then echo "dropdb $$" >> ${JSON.stringify(stepPids)}; exec sleep 300; fi`,
+        `exec ${JSON.stringify(realDropdb)} "$@"`
+      ].join('\n') + '\n', { mode: 0o700 });
+      const alert = await writeProbeFile('left-steps-alert.sh', ['#!/bin/sh', `echo "alert $$" >> ${JSON.stringify(stepPids)}`, 'exec sleep 300']);
+      const probe: Probe = {
+        name: 'left-steps', signal: 'SIGTERM', dump: realDump, afterFile: started,
+        env: {
+          BACKUP_RESTORE_SCRIPT: restore, PATH: `${folder}:${process.env.PATH ?? ''}`, BACKUP_ALERT_CMD: alert,
+          BACKUP_DROPDB_TIMEOUT_SECONDS: '1', BACKUP_ALERT_TIMEOUT_SECONDS: '1'
+        }
+      };
+      try {
+        const result = await runSignalProbe(probe);
+        expect(result.hung, `${probe.name}: the script ended by itself; left: ${result.leftPrograms.join(' ')}`).toBe(false);
+        expect(result.code, `${probe.name}: exit code`).toBe(143);
+        expect(result.lockHoldersAtExit, `${probe.name}: no process has the run lock file open when the script has exited`).toEqual([]);
+        expect(result.lockFreeAtExit, `${probe.name}: the run lock is free when the script has exited`).toBe(true);
+        const steps = existsSync(stepPids) ? (await readFile(stepPids, 'utf8')).split('\n').filter(Boolean) : [];
+        const dropPid = steps.find(line => line.startsWith('dropdb '))?.split(' ')[1];
+        const alertPid = steps.find(line => line.startsWith('alert '))?.split(' ')[1];
+        expect(dropPid, `${probe.name}: the cleanup's dropdb started`).toMatch(/^\d+$/);
+        expect(alertPid, `${probe.name}: the alert command started`).toMatch(/^\d+$/);
+        // the pid named on stderr is the step itself (exec'd by its function), not a shell around it
+        expect(result.stderr).toContain(`isolated verification database cleanup (dropdb) still running after 1s (pid ${dropPid}); it was left running`);
+        expect(result.stderr).toContain(`backup alert command still running after 1s (pid ${alertPid}); it was left running`);
+        expect(result.leftPrograms, `${probe.name}: what is left is the two steps only`).toEqual(['sleep', 'sleep']);
+        expect((await lastAttempt()).reason).toBe('terminated by SIGTERM');
+        expect((await readdir(root)).filter(name => /^kanei-backup-work-/.test(name)), `${probe.name}: no work folder`).toEqual([]);
+      } finally {
+        // the stand-in dropdb did not drop the verification database (runSignalProbe has KILLed the steps by the run's token)
+        await dropDatabase(verifyDb);
+      }
     }, 120_000);
   });
 

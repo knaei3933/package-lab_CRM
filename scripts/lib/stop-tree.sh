@@ -302,6 +302,11 @@ wait_bounded() {
 # run_bounded <seconds> <label> <command...>: the command as a child of its own, waited for at most <seconds>. Past that it is named
 # on stderr ("<label> still running after <seconds>s (pid <pid>); it was left running") and left as it is (no KILL, as for the stop
 # wait), and 124 is returned. Otherwise the command's status.
+# p7/sigterm4 Medium-1: a shell FUNCTION given as <command> runs in a subshell of the script (`"$@" &` forks and does not exec). That
+# subshell holds every fd the script has open at the call, including the copies bash keeps (above fd 10, close-on-exec) of the fds
+# closed by `N>&-` on the call: backup-kanei.sh's run lock. So when you pass a function, that function must END BY exec'ing its
+# command (`exec dropdb …`, `exec bash -c …`): the exec closes those copies, and the process left past the limit, the one named on
+# stderr, is the command itself. A function that forks and waits would keep the lock for as long as its command runs.
 run_bounded() {
   local seconds=$1 label=$2 pid status=0
   shift 2
