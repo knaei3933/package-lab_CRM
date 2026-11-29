@@ -1179,10 +1179,11 @@ describe('backup and restore runtime operations', () => {
       const real = await realPgDump();
       await writeFile(wrapper, [
         '#!/bin/sh',
+        // The trap comes first (p7/sigterm): a TERM during the lines before the sleep must end the wrapper too, not be lost on
+        // the way. The sleep is a background job so SIGTERM ends the wrapper and its sleep together.
+        `trap 'kill $pause 2>/dev/null; exit 143' TERM`,
         'if [ "$1" = "--version" ]; then exec ' + JSON.stringify(real) + ' --version; fi',
         beforeDump,
-        // The sleep is a background job so SIGTERM ends the wrapper and its sleep together.
-        `trap 'kill $pause 2>/dev/null; exit 143' TERM`,
         `sleep ${seconds} & pause=$!`,
         'wait $pause',
         'trap - TERM',
