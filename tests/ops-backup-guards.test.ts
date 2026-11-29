@@ -362,6 +362,30 @@ describe('backup lock files', () => {
     expect(restore[database + 1], 'is piped to pg_restore').toMatch(/^\s*\| "\$\{PG_RESTORE_CMD:-pg_restore\}" /);
   });
 
+  // fix9 L-2: from the drill the same refusal is followed by the drill's own line and rc 1 at either stage, and DRILL_REPORT is
+  // not written (the restore proof writes RESTORE_REPORT only at its very end, after the three decryptions).
+  it('says in BACKUP_KEY_CUSTODY.md what the drill adds to that refusal (its line, rc 1, no report), as the drill script does (fix9 L-2)', () => {
+    const custody = readFileSync(path.join(process.cwd(), 'ops/BACKUP_KEY_CUSTODY.md'), 'utf8');
+    const line = custody.split('\n').find(text => text.includes('`BACKUP_GPG_HOMEDIR` そのものの `gpg.conf`'));
+    expect(line, 'the custody line about the keyring\'s own configuration').toBeDefined();
+    const drillLine = 'restore drill failed; report remains for diagnosis';
+    for (const words of ['drill（`scripts/run-restore-drill.sh`）から呼ぶと', `\`${drillLine}\``, 'rc はどちらの段でも 1 になる',
+      '`DRILL_REPORT` のレポートは書かれていない']) {
+      expect(line, `says ${words}`).toContain(words);
+    }
+    const drill = readFileSync(path.join(path.dirname(script), 'run-restore-drill.sh'), 'utf8').split('\n');
+    const said = drill.findIndex(text => text.trim() === `echo '${drillLine}' >&2`);
+    expect(said, 'the drill writes that line').toBeGreaterThanOrEqual(0);
+    expect(drill[said + 1]?.trim(), 'and ends with rc 1 whatever the restore proof\'s rc was').toBe('exit 1');
+    expect(drill.slice(0, said).some(text => text.trim() === '"$script_dir/restore-verification.sh"; then'), 'right after the restore proof fails').toBe(true);
+    expect(drill.some(text => text.includes('RESTORE_REPORT="$DRILL_REPORT"')), 'the report is the restore proof\'s RESTORE_REPORT').toBe(true);
+    const proof = readFileSync(path.join(path.dirname(script), 'restore-verification.sh'), 'utf8').split('\n');
+    const lastDecryption = proof.findIndex(text => text.includes('--decrypt "$BACKUP_MANIFEST_GPG"'));
+    expect(lastDecryption, 'the manifest decryption (the last of the three)').toBeGreaterThanOrEqual(0);
+    const reportWriter = proof.findIndex(text => text.startsWith('node "$script_dir/restore-verification.mjs"'));
+    expect(reportWriter, 'the report is written by restore-verification.mjs').toBeGreaterThan(lastDecryption);
+  });
+
   // fix8 decision 1 (a): the strace tests below fail without strace, so CI installs it before the full vitest run.
   it('installs strace in CI before the vitest run, for the strace tests (fix8 decision 1)', () => {
     const steps = readFileSync(path.join(process.cwd(), '.github/workflows/ci.yml'), 'utf8').split('\n');
