@@ -222,4 +222,17 @@ describe('the systemd units wait for the whole bounded stop and cleanup (p7/sigt
     expect(operations).toContain('代表の承認のあと');
     expect(operations).not.toContain('`TimeoutStopSec`（既定 90 秒）のあとは');
   });
+
+  // p7/sigterm4 Low-5: every alert goes through send_alert (run_bounded with the alert limit): the success and the run-lock refusal
+  // alerts are bounded too, and the document says so.
+  it('every alert is bounded by the alert limit, and the operations document says it covers the success and refusal alerts', () => {
+    const operations = readFileSync('ops/BACKUP_RESTORE_OPERATIONS.md', 'utf8');
+    expect(backup).toContain('if run_bounded "$alert_timeout_seconds" \'backup alert command\' run_alert_command "$subject" "$body" 9>&- 8>&-; then');
+    // the only caller of the alert command is send_alert; the three alert kinds go through it
+    // code lines naming it: the definition, its refusal message, the send_alert call (comments not counted)
+    expect(backup.split('\n').filter(line => !/^\s*#/.test(line) && line.includes('run_alert_command'))).toHaveLength(3);
+    expect(backup).toMatch(/send_alert "KANEI backup completed \$\{timestamp\}"/);
+    expect(backup).toMatch(/refuse_run_lock\(\) \{[\s\S]*?send_alert "KANEI backup FAILED \$\{timestamp\}"/);
+    expect(operations).toContain('成功の通知（`KANEI backup completed …`）と run lock の断りの通知');
+  });
 });
