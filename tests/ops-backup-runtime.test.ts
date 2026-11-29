@@ -1627,6 +1627,44 @@ describe('backup and restore runtime operations', () => {
       expect(await failedAlertCount() - alerts, `${probe.name}: the failure alert was sent once`).toBe(1);
     }, 120_000);
 
+    // p7/sigterm4 Low-7 (p7-sigterm3-accept Low-7): the backup with the REAL restore-verification.sh (and the real lib), a TERM to the
+    // backup while the restore proof decrypts the database (a gpg stand-in for that one decryption only, which says it started and
+    // takes 30 s; every other gpg is the real one), and an rm first on PATH that writes its start, takes 1.5 s, runs the real rm and
+    // writes its end. The backup's stop sends TERM to its whole tree every half second, the restore proof's cleanup rm included: that
+    // rm must run to its end (it ignores TERM, from the restore cleanup's `trap ''`), and no kanei-restore-* work folder is left.
+    it('SIGTERM to the backup while the real restore proof decrypts: the restore cleanup\'s rm runs to its end, no kanei-restore-* is left (p7/sigterm4 Low-7)', async () => {
+      const started = path.join(probeDir, 'real-restore-decrypt-started');
+      const rmLog = path.join(probeDir, 'real-restore-rm-log');
+      await rm(rmLog, { force: true });
+      const realRm = (await execFileAsync('sh', ['-c', 'command -v rm'])).stdout.trim();
+      const folder = path.join(probeDir, 'real-restore-bin');
+      await mkdir(folder, { recursive: true, mode: 0o700 });
+      await writeFile(path.join(folder, 'gpg'), [
+        '#!/bin/sh',
+        'case " $* " in',
+        `  *" --decrypt "*database.dump.gpg" "*) trap 'kill $pause 2>/dev/null; exit 143' TERM; : > ${JSON.stringify(started)}; sleep 30 & pause=$!; wait $pause; exit 29 ;;`,
+        'esac',
+        `exec ${JSON.stringify(realGpg)} "$@"`
+      ].join('\n') + '\n', { mode: 0o700 });
+      await writeFile(path.join(folder, 'rm'), [
+        '#!/bin/sh',
+        'for last; do :; done',
+        'case "$last" in *kanei-restore-*) who=restore ;; *kanei-backup-work-*) who=backup ;; *) exec ' + JSON.stringify(realRm) + ' "$@" ;; esac',
+        `echo "start $who" >> ${JSON.stringify(rmLog)}`,
+        'sleep 1.5',
+        `${JSON.stringify(realRm)} "$@"`,
+        'status=$?',
+        `echo "end $who" >> ${JSON.stringify(rmLog)}`,
+        'exit "$status"'
+      ].join('\n') + '\n', { mode: 0o700 });
+      const probe: Probe = { name: 'real-restore-term', signal: 'SIGTERM', dump: realDump, afterFile: started, env: { PATH: `${folder}:${process.env.PATH ?? ''}` } };
+      const result = await runSignalProbe(probe);
+      const log = existsSync(rmLog) ? (await readFile(rmLog, 'utf8')).split('\n').filter(Boolean) : [];
+      expect(log, `${probe.name}: each rm ran from its start to its end (the restore proof's first, then the backup's work folder)`).toEqual(['start restore', 'end restore', 'start backup', 'end backup']);
+      expect((await readdir(root)).filter(name => /^kanei-restore-/.test(name)), `${probe.name}: no kanei-restore-* work folder is left`).toEqual([]);
+      await expectStoppedCleanly(probe, result);
+    }, 120_000);
+
     // p7/sigterm4 Low-3 (p7-sigterm3-accept Low-3, evidence/models/gap.sh): a second, other signal during the stop wait (before the
     // cleanup) ran its own trap inside the first: a stop wait of its own (the run took one wait longer) and that signal's code and
     // failure_reason. The stop now records the other signals only; the code and the reason are the first signal's. The restore proof
