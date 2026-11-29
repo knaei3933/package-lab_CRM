@@ -788,7 +788,8 @@ describe('R09 every refusal carries a stable code and safe Japanese text', () =>
     // (`| \`CODE\`` at the start of a line, the same pattern as tests/web-p0-error-dictionary.test.ts),
     // not by being named in another row's note. And the two sets are equal both ways.
     const documentedText = await readFile(path.resolve('docs/api/ERROR_CODES.md'), 'utf8');
-    const documented = new Set([...documentedText.matchAll(/^\| `([A-Z][A-Z0-9_]+)`/gm)].map((match) => match[1]!));
+    const rowHeads = [...documentedText.matchAll(/^\| `([A-Z][A-Z0-9_]+)`/gm)].map((match) => match[1]!);
+    const documented = new Set(rowHeads);
     const apiCodes = new Set(Object.keys(ERROR_MESSAGES_JA));
     const notDocumented = [...apiCodes].filter((code) => !documented.has(code)).sort();
     const notInApi = [...documented].filter((code) => !apiCodes.has(code)).sort();
@@ -796,7 +797,12 @@ describe('R09 every refusal carries a stable code and safe Japanese text', () =>
       { notDocumented, notInApi },
       `ERROR_MESSAGES_JA keys and the ERROR_CODES.md table codes differ — missing from the table: ${notDocumented.join(', ') || '(none)'}; in the table but not in ERROR_MESSAGES_JA: ${notInApi.join(', ') || '(none)'}`
     ).toEqual({ notDocumented: [], notInApi: [] });
-    expect(documented.size).toBe(apiCodes.size);
+    // p7-lowfix-accept1 L-1: a code has one table row. The one known exception is MAKER_PO_SNAPSHOT_CHANGED,
+    // whose second row documents the same code on `PATCH /api/maker-purchase-orders/:poId/amounts`.
+    const KNOWN_SECOND_ROWS = ['MAKER_PO_SNAPSHOT_CHANGED'];
+    const repeated = [...new Set(rowHeads.filter((code, index) => rowHeads.indexOf(code) !== index))].sort();
+    expect(repeated, `ERROR_CODES.md codes with more than one table row: ${repeated.join(', ')}`).toEqual(KNOWN_SECOND_ROWS);
+    expect(rowHeads.filter((code) => code === 'MAKER_PO_SNAPSHOT_CHANGED')).toHaveLength(2);
   });
 
   it('normalizes English core messages, enums, field names and internal URLs (unit)', () => {
