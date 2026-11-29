@@ -75,7 +75,8 @@ beforeEach(() => {
 });
 afterEach(() => { vi.unstubAllGlobals(); });
 
-const REFUSED_TEXT = ['12.3456', '0.0004', '1e-7', '0.0000001', '0', '0.000', '-0.01', '-1', 'abc'];
+// p7/decide L-1: 100000000000 is 12 integer digits — over numeric(14,3), refused with the same sentence.
+const REFUSED_TEXT = ['12.3456', '0.0004', '1e-7', '0.0000001', '0', '0.000', '-0.01', '-1', 'abc', '100000000000', '100,000,000,000'];
 
 describe('shared rule (@kanei/core decimal-input)', () => {
   it.each([
@@ -128,6 +129,11 @@ describe('2. quantity forms: refused before the send, with the field\'s own sent
     expect(writes()).toEqual([]);
   });
 
+  it('L-1: the column maximum 99999999999.999 goes through the delivery action', async () => {
+    await actions.recordDeliveryAction(null, form({ kind: 'film', orderId: 'ord-1', lineId: 'l-1', unit: 'rolls', deliveredQuantity: '99999999999.999' }));
+    expect((callApi.mock.calls[0]![1] as { body: Record<string, unknown> }).body).toMatchObject({ deliveredQuantity: 99_999_999_999.999 });
+  });
+
   it('recordDeliveryAction sends 12.3450 as 12.345', async () => {
     await actions.recordDeliveryAction(null, form({ kind: 'film', orderId: 'ord-1', lineId: 'l-1', unit: 'rolls', deliveredQuantity: '12.3450' }));
     expect((callApi.mock.calls[0]![1] as { body: Record<string, unknown> }).body).toMatchObject({ deliveredQuantity: 12.345 });
@@ -147,12 +153,12 @@ describe('2. quantity forms: refused before the send, with the field\'s own sent
     expect(writes()).toEqual([]);
   });
 
-  it.each(['12.3456', '0.0004', '1e-7', '0', '-5'])('order terms: %j → the 3-place sentence', (typed) => {
+  it.each(['12.3456', '0.0004', '1e-7', '0', '-5', '100000000000', '100,000,000,000'])('order terms: %j → the 3-place sentence', (typed) => {
     const data = form({ orderedQuantity: typed, orderedUnit: 'meters' });
     expect(orderQuantityChange(data)).toEqual({ error: QUANTITY_INVALID_MESSAGE });
   });
 
-  it.each([['12.3450', '12.345'], ['1,000', '1000'], ['12.5', '12.5'], ['1e3', '1000']])('order terms: %j is sent as %j', (typed, sent) => {
+  it.each([['12.3450', '12.345'], ['1,000', '1000'], ['12.5', '12.5'], ['1e3', '1000'], ['99,999,999,999.999', '99999999999.999']])('order terms: %j is sent as %j', (typed, sent) => {
     expect(orderQuantityChange(form({ orderedQuantity: typed, orderedUnit: 'meters' }))).toEqual({ body: { orderedQuantity: sent, orderedUnit: 'meters' } });
   });
 

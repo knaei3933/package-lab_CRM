@@ -12,8 +12,12 @@
 /** Decimal places every quantity column (numeric(14,3)) keeps. */
 export const QUANTITY_SCALE = 3;
 
-/** Largest accepted quantity (unchanged from the M1 rule in units.ts). */
-export const QUANTITY_MAX = 999_999_999_999.999;
+/**
+ * Largest accepted quantity: numeric(14,3) holds 11 integer digits (p7/decide L-1).
+ * The former 999,999,999,999.999 (12 digits) passed the route check and then
+ * failed in the database (22003 -> the generic DB_INPUT_REJECTED answer).
+ */
+export const QUANTITY_MAX = 99_999_999_999.999;
 
 /** The rule in the operator's words: used inside every quantity refusal. */
 export const QUANTITY_RULE_JA = `0より大きい数で、小数は${QUANTITY_SCALE}桁まで`;
@@ -57,8 +61,8 @@ export function decimalPlaces(value: number): number {
 }
 
 /** A JSON-number quantity the columns can hold exactly: finite, > 0, ≤ max, ≤ 3 places. */
-export function isAcceptedQuantity(value: number, maximum: number = QUANTITY_MAX): boolean {
-  return Number.isFinite(value) && value > 0 && value <= maximum && decimalPlaces(value) <= QUANTITY_SCALE;
+export function isAcceptedQuantity(value: number): boolean {
+  return Number.isFinite(value) && value > 0 && value <= QUANTITY_MAX && decimalPlaces(value) <= QUANTITY_SCALE;
 }
 
 export type QuantityTextResult =
@@ -70,11 +74,11 @@ export type QuantityTextResult =
  * number at all, 'rule' when it is a number the rule refuses. The accepted
  * text is canonical ("12.3450" → "12.345", "1e3" → "1000").
  */
-export function parseQuantityText(text: string, maximum: number = QUANTITY_MAX): QuantityTextResult {
+export function parseQuantityText(text: string): QuantityTextResult {
   const places = decimalTextPlaces(text);
   if (places === null) return { ok: false, reason: 'format' };
   const value = Number(text);
-  if (!Number.isFinite(value) || value <= 0 || value > maximum || places > QUANTITY_SCALE) {
+  if (!Number.isFinite(value) || value <= 0 || value > QUANTITY_MAX || places > QUANTITY_SCALE) {
     return { ok: false, reason: 'rule' };
   }
   const canonical = value.toFixed(QUANTITY_SCALE).replace(/\.?0+$/, '');

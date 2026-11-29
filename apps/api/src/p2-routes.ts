@@ -82,10 +82,9 @@ export function parseCalendarDate(value: unknown): { ok: true; value: string | n
  * the value it writes — trailing zeros are fine (12.3450 → 12.345), finer than
  * 3 places is refused (12.3456, 0.0004, 1e-7), never rounded.
  */
-const ORDER_FACTS_QUANTITY_MAX = 99_999_999_999.999;
 function orderFactsQuantity(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
-  const parsed = parseQuantityText(raw, ORDER_FACTS_QUANTITY_MAX);
+  const parsed = parseQuantityText(raw);
   return parsed.ok ? parsed.text : null;
 }
 const AMOUNT_PATTERN = /^\d{1,12}(\.\d{1,2})?$/;

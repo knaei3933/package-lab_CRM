@@ -280,3 +280,34 @@ describe('2. a quantity finer than 3 decimal places is refused, never rounded', 
     expect(row.q).toBe(stored);
   });
 });
+
+describe('2b. p7/decide L-1 / L-6: the largest quantity is the column\'s 11 integer digits', () => {
+  it.each(ENTRIES.map((entry) => [entry.name, entry] as const))('%s: 100000000000 and 999999999999.999 → 422 INVALID_QUANTITY (not the DB net), nothing stored', async (_name, entry) => {
+    const before = await snapshotAll();
+    for (const quantity of [100_000_000_000, 999_999_999_999.999]) {
+      const answer = await send(entry.role, entry.method, entry.url(), entry.body(quantity));
+      expect([quantity, answer.status, answer.json?.code], answer.text).toEqual([quantity, 422, 'INVALID_QUANTITY']);
+      expect(answer.json.error).toBe('数量は0より大きい数で、小数は3桁まで入力してください（例 1000 / 12.5）。');
+    }
+    expect(await snapshotAll()).toBe(before);
+  });
+
+  it.each(ENTRIES.map((entry) => [entry.name, entry] as const))('%s: 99999999999.999 (the column maximum) is stored as written', async (_name, entry) => {
+    const answer = await send(entry.role, entry.method, entry.url(), entry.body(99_999_999_999.999));
+    expect(answer.status, answer.text).toBe(201);
+    expect(entry.read(answer.json)).toBe('99999999999.999');
+  });
+
+  it('seven PO order facts: "100000000000" → 422 and nothing stored; "99999999999.999" is stored', async () => {
+    const before = await snapshotAll();
+    for (const typed of ['100000000000', '999999999999.999', '1e11']) {
+      const refused = await send('staff', 'PUT', `/api/seven-purchase-orders/${fx.sevenPoId}/order-facts`, { orderedQuantity: typed, orderedUnit: 'sheets' });
+      expect([typed, refused.status, refused.json?.code], refused.text).toEqual([typed, 422, 'SEVEN_PO_ORDER_FACTS_INVALID']);
+    }
+    expect(await snapshotAll()).toBe(before);
+    const saved = await send('staff', 'PUT', `/api/seven-purchase-orders/${fx.sevenPoId}/order-facts`, { orderedQuantity: '99999999999.999', orderedUnit: 'sheets' });
+    expect(saved.status, saved.text).toBe(200);
+    const row = (await pool.query('select ordered_quantity::text as q from seven_po_order_facts where seven_purchase_order_id = $1', [fx.sevenPoId])).rows[0];
+    expect(row.q).toBe('99999999999.999');
+  });
+});

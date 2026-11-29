@@ -69,7 +69,7 @@ export type QuantityValidation =
  * least 0.001. An exponent form is judged by its value (1e-7 has 7 places).
  */
 export function validateQuantity(value: unknown): QuantityValidation {
-  if (typeof value !== 'number' || !isAcceptedQuantity(value, MAX_QUANTITY)) {
+  if (typeof value !== 'number' || !isAcceptedQuantity(value)) {
     // The refusal names the rule, not the value sent (nothing typed is echoed back).
     return { ok: false, code: 'INVALID_QUANTITY', message: QUANTITY_INVALID_MESSAGE_JA };
   }

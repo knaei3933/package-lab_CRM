@@ -190,8 +190,6 @@ export function deliveryDatesChange(formData: FormData): { body: Partial<Record<
   return { body };
 }
 
-/** numeric(14,3) of seven_po_order_facts.ordered_quantity: 11 integer digits (the API's limit). */
-const ORDER_FACTS_QUANTITY_MAX = 99_999_999_999.999;
 const AMOUNT = /^\d+(\.\d{1,2})?$/;
 
 /** The quantity pair of the PUT body: both set, or both null (cleared). */
@@ -203,7 +201,7 @@ export function orderQuantityChange(formData: FormData): { body: { orderedQuanti
   if (quantity.length === 0 && unit.length === 0) return { body: { orderedQuantity: null, orderedUnit: null } };
   if (quantity.length === 0 || unit.length === 0) return { error: QUANTITY_PAIR_MESSAGE };
   // p7/decide: the API's rule (numeric(14,3)): > 0, at most 3 places after trailing zeros, never rounded.
-  const read = parseQuantityText(quantity, ORDER_FACTS_QUANTITY_MAX);
+  const read = parseQuantityText(quantity);
   if (!read.ok) return { error: QUANTITY_INVALID_MESSAGE };
   if (!(ORDER_FACT_UNITS as readonly string[]).includes(unit)) return { error: UNIT_INVALID_MESSAGE };
   return { body: { orderedQuantity: read.text, orderedUnit: unit } };
