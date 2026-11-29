@@ -801,8 +801,14 @@ describe('R09 every refusal carries a stable code and safe Japanese text', () =>
     // whose second row documents the same code on `PATCH /api/maker-purchase-orders/:poId/amounts`.
     const KNOWN_SECOND_ROWS = ['MAKER_PO_SNAPSHOT_CHANGED'];
     const repeated = [...new Set(rowHeads.filter((code, index) => rowHeads.indexOf(code) !== index))].sort();
-    expect(repeated, `ERROR_CODES.md codes with more than one table row: ${repeated.join(', ')}`).toEqual(KNOWN_SECOND_ROWS);
-    expect(rowHeads.filter((code) => code === 'MAKER_PO_SNAPSHOT_CHANGED')).toHaveLength(2);
+    // p7-lowfix-accept2 L-C: the message names each repeated code with its row count (`CODE×count`).
+    const rowCount = (code: string) => rowHeads.filter((head) => head === code).length;
+    const repeatedWithCounts = repeated.map((code) => `${code}×${rowCount(code)}`).join(', ') || '(none)';
+    expect(repeated, `ERROR_CODES.md codes with more than one table row: ${repeatedWithCounts}`).toEqual(KNOWN_SECOND_ROWS);
+    expect(
+      rowHeads.filter((code) => code === 'MAKER_PO_SNAPSHOT_CHANGED'),
+      `ERROR_CODES.md MAKER_PO_SNAPSHOT_CHANGED rows: ${rowCount('MAKER_PO_SNAPSHOT_CHANGED')} (expected 2); codes with more than one table row: ${repeatedWithCounts}`
+    ).toHaveLength(2);
   });
 
   it('normalizes English core messages, enums, field names and internal URLs (unit)', () => {
