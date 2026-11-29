@@ -1520,6 +1520,10 @@ describe('backup and restore runtime operations', () => {
       // p7/sigterm2 Low-3: the bound pins the half-second interval of the TERM sent again. The stand-in hears TERM from 1 s after it
       // started; with a TERM every 0.5 s it is stopped by about 1.5 s (0.9-1.9 s on a loaded machine, 30 runs), with one every 5 s
       // only after 5 s (p7-sigterm-accept mutant A5: 5.76 s, which the former bound of 8 s let pass).
+      // p7/sigterm3: elapsedMs runs from the TERM (sent once the stand-in has said it started) to the end of the script: the start of
+      // the run (lock, snapshot, keyring) is not in it, the 1 s the stand-in is deaf and the script's own cleanup are. It is printed,
+      // so a run on a loaded machine shows how near the bound it came (the test's own time, shown by vitest, includes the start).
+      console.info(`deaf-at-first: signal to end ${result.elapsedMs} ms (bound 3000 ms), load ${loadavg()[0]!.toFixed(2)}`);
       expect(result.elapsedMs, 'stopped by a TERM sent again within half a second of the stand-in hearing it').toBeLessThan(3_000);
       await expectStoppedCleanly(probe, result);
     }, 120_000);
