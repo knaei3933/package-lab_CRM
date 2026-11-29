@@ -1596,13 +1596,16 @@ describe('backup and restore runtime operations', () => {
     }
 
     // p7/sigterm item 4: the wrapper's TERM trap is its first line, so a TERM while it is still on the lines before its sleep (here:
-    // inside beforeDump) ends it through the trap (143) instead of the default action, and leaves no sleep of its own behind.
-    it('the sleeping pg_dump wrapper ends with 143 at a TERM before its sleep, and leaves no sleep of its own', async () => {
+    // inside beforeDump) ends it through the trap (143) instead of the default action.
+    // p7/sigterm2 Low-7: the TERM comes during beforeDump's `sleep 3` (3 s, not 1 s: a TERM that came only after the lines before the
+    // sleep had ended would reach a trap set later too, mutant M8), so the wrapper never gets to its own `sleep 25.<pid>`. The last
+    // assertion therefore only shows that this sleep was never started; that the trap stops a sleep that IS running is the next test.
+    it('the sleeping pg_dump wrapper ends with 143 at a TERM on the lines before its sleep (the trap is its first line), and never starts that sleep', async () => {
       const marker = path.join(root, 'sleeping-wrapper-before');
       await rm(marker, { force: true });
       const seconds = Number(`25.${process.pid}`); // a sleep no other process uses: only the wrapper's own is counted
       const duration = String(seconds);
-      const wrapper = await sleepingDump('sleeping-wrapper-check.sh', seconds, `: > ${JSON.stringify(marker)}; sleep 1`);
+      const wrapper = await sleepingDump('sleeping-wrapper-check.sh', seconds, `: > ${JSON.stringify(marker)}; sleep 3`);
       const child = spawn(wrapper, ['--format=custom'], { stdio: 'ignore' });
       const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => child.once('exit', (code, signal) => resolve({ code, signal })));
       for (let tenth = 0; tenth < 100 && !existsSync(marker); tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
@@ -1614,6 +1617,47 @@ describe('backup and restore runtime operations', () => {
       expect(result).toEqual({ code: 143, signal: null });
       await new Promise(resolve => setTimeout(resolve, 300));
       expect((await execFileAsync('ps', ['-eo', 'args'])).stdout.split('\n').filter(line => line === `sleep ${duration}`)).toEqual([]);
+    }, 60_000);
+
+    // p7/sigterm2 Low-7: the moment the test above does not reach. The TERM comes while the wrapper is in its own sleep (asserted:
+    // that sleep, a child of the wrapper, is running before the TERM is sent); the trap must end the wrapper with 143 AND stop that
+    // sleep (a trap that only exits would leave it running for 25 s more).
+    it('the sleeping pg_dump wrapper ends with 143 at a TERM during its own sleep, and stops that sleep (none of its own is left)', async () => {
+      const seconds = Number(`25.${process.pid}7`); // a sleep no other process uses (not the one of the test above)
+      const duration = String(seconds);
+      const wrapper = await sleepingDump('sleeping-wrapper-during.sh', seconds);
+      const child = spawn(wrapper, ['--format=custom'], { stdio: 'ignore' });
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => child.once('exit', (code, signal) => resolve({ code, signal })));
+      /** The wrapper's own sleep: program sleep, argument `duration`, parent the wrapper. */
+      const ownSleeps = () => readdirSync('/proc').filter(entry => /^\d+$/.test(entry)).filter(entry => {
+        try {
+          const args = readFileSync(`/proc/${entry}/cmdline`, 'utf8').split('\0');
+          const parent = readFileSync(`/proc/${entry}/stat`, 'utf8').split(') ')[1]?.split(' ')[1];
+          return path.basename(args[0] ?? '') === 'sleep' && args[1] === duration && parent === String(child.pid);
+        } catch { return false; }
+      }).map(Number);
+      let sleeps = ownSleeps();
+      for (let tenth = 0; tenth < 100 && sleeps.length === 0; tenth += 1) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+        sleeps = ownSleeps();
+      }
+      try {
+        expect(sleeps, 'the wrapper is in its own sleep when the TERM is sent').toHaveLength(1);
+        child.kill('SIGTERM');
+        const timer = setTimeout(() => child.kill('SIGKILL'), 10_000);
+        const result = await exited;
+        clearTimeout(timer);
+        expect(result).toEqual({ code: 143, signal: null });
+        for (let tenth = 0; tenth < 20 && processIsRunning(sleeps[0]!); tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
+        expect(processIsRunning(sleeps[0]!), 'the sleep the wrapper started was stopped by its trap').toBe(false);
+        expect((await execFileAsync('ps', ['-eo', 'args'])).stdout.split('\n').filter(line => line === `sleep ${duration}`)).toEqual([]);
+      } finally {
+        // a sleep left by a failing run: only a process that is still `sleep <duration>` (the pid not reused since)
+        for (const pid of sleeps) {
+          try { if (readFileSync(`/proc/${pid}/cmdline`, 'utf8') === `sleep\0${duration}\0`) process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+        }
+        try { child.kill('SIGKILL'); } catch { /* gone */ }
+      }
     }, 60_000);
 
     it('refuses a second run without touching the first run work folder or state', async () => {
