@@ -99,7 +99,7 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
   ORDER_CODE_REQUIRED: '発注コードを入力してください',
   DESCRIPTION_REQUIRED: '明細の内容を入力してください',
   INVALID_LINE_NUMBER: '明細の行番号は1以上の整数にしてください',
-  INVALID_QUANTITY: '数量は0より大きい数値で入力してください',
+  INVALID_QUANTITY: '数量は0より大きい数で、小数は3桁まで入力してください（例 1000 / 12.5）。',
   UNKNOWN_UNIT: '単位を一覧から選んでください',
   UNIT_DOMAIN_MISMATCH: 'この発注では使えない単位です。フィルムと充填の単位を確認してください',
   FILM_ORDER_LINE_REQUIRED: '明細を選んでください',
@@ -325,7 +325,7 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
 
   // ---- P2: delivery dates / seven PO facts / maker master / language / design data
   DELIVERY_DATE_INVALID: '日付は「年-月-日」（例: 2026-12-01）の実在する日付で入力してください。変更する日付を 1 つ以上送ってください',
-  SEVEN_PO_ORDER_FACTS_INVALID: 'セブン化学発注書の数量（単位と一緒に）または金額（通貨と一緒に）を正しく入力してください',
+  SEVEN_PO_ORDER_FACTS_INVALID: 'セブン化学発注書の数量（0より大きい数で、小数は3桁まで・単位と一緒に）または金額（小数は2桁まで・通貨と一緒に）を正しく入力してください',
   SEVEN_PO_AMOUNT_ADMIN_ONLY: 'セブン化学発注書の金額は代表者だけが入力できます',
   MAKER_ACCOUNT_INVALID: '製造先の名前（200 文字まで）を入力してください。取引先コードは 64 文字までです',
   MAKER_ACCOUNT_NOT_FOUND: '製造先が見つかりません',

@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./project-input": "./src/project-input.ts",
-    "./user-input": "./src/user-input.ts"
+    "./user-input": "./src/user-input.ts",
+    "./decimal-input": "./src/decimal-input.ts"
   }
 }

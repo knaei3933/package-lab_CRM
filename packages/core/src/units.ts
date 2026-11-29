@@ -6,6 +6,8 @@
  * the table it is written to. Mixing across the film/filling boundary is a
  * validation error (HTTP 422), never a silent conversion.
  */
+import { isAcceptedQuantity, QUANTITY_INVALID_MESSAGE_JA, QUANTITY_MAX } from './decimal-input.js';
+
 export const FILM_UNITS = ['rolls', 'meters', 'sheets'] as const;
 export const FILLING_UNITS = ['pods', 'pieces'] as const;
 export const MEASURE_UNITS = [...FILM_UNITS, ...FILLING_UNITS] as const;
@@ -52,7 +54,7 @@ export function validateUnit(value: unknown, domain: UnitDomain): UnitValidation
   return { ok: true, unit, domain: actual };
 }
 
-export const MAX_QUANTITY = 999_999_999_999.999;
+export const MAX_QUANTITY = QUANTITY_MAX;
 
 export type QuantityValidation =
   | { ok: true; quantity: number }
@@ -60,18 +62,16 @@ export type QuantityValidation =
 
 /**
  * Quantities are stored as numeric(14,3) and never re-derived from another row.
- * Zero, negative, non-finite, and round-to-zero (below 0.0005) quantities are rejected before persistence.
+ * Zero, negative, non-finite, and values finer than 3 decimal places are
+ * rejected before persistence (p7/decide, owner decision 2026-11-29: refuse,
+ * never round). The earlier round-to-zero rule (0.0004 → 0.000 fails the `> 0`
+ * CHECK) is part of this one: any positive value with at most 3 places is at
+ * least 0.001. An exponent form is judged by its value (1e-7 has 7 places).
  */
 export function validateQuantity(value: unknown): QuantityValidation {
-  // A value that rounds to 0.000 at the column's scale would be stored as zero and
-  // fail the `> 0` CHECK (23514), so it is refused here in the same 'not positive' way.
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > MAX_QUANTITY
-    || Number(value.toFixed(3)) <= 0) {
-    return {
-      ok: false,
-      code: 'INVALID_QUANTITY',
-      message: `quantity must be a positive number up to ${MAX_QUANTITY}; received ${String(value)}`
-    };
+  if (typeof value !== 'number' || !isAcceptedQuantity(value, MAX_QUANTITY)) {
+    // The refusal names the rule, not the value sent (nothing typed is echoed back).
+    return { ok: false, code: 'INVALID_QUANTITY', message: QUANTITY_INVALID_MESSAGE_JA };
   }
   return { ok: true, quantity: value };
 }

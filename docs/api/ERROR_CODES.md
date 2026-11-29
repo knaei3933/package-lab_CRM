@@ -126,7 +126,7 @@ Web はこの `code` で辞書を引いてください。表にないコード�
 | `ORDER_CODE_REQUIRED` | 422 | 発注コードを入力してください |  |
 | `DESCRIPTION_REQUIRED` | 422 | 明細の内容を入力してください |  |
 | `INVALID_LINE_NUMBER` | 422 | 明細の行番号は1以上の整数にしてください |  |
-| `INVALID_QUANTITY` | 422 | 数量は0より大きい数値で入力してください |  |
+| `INVALID_QUANTITY` | 422 | 数量は0より大きい数で、小数は3桁まで入力してください（例 1000 / 12.5）。 | p7/decide: 3桁より細かい小数（12.3456・0.0004・1e-7）は丸めずにことわる。末尾の0（12.3450）は受けとる |
 | `UNKNOWN_UNIT` | 422 | 単位を一覧から選んでください |  |
 | `UNIT_DOMAIN_MISMATCH` | 422 | この発注では使えない単位です。フィルムと充填の単位を確認してください |  |
 | `FILM_ORDER_LINE_REQUIRED` | 422 | 明細を選んでください |  |
@@ -178,7 +178,7 @@ Web はこの `code` で辞書を引いてください。表にないコード�
 | `CHANGE_REQUEST_IMPACT_SCHEDULE_REQUIRED` | 422 | 納期への影響を入力してください（ない場合は「なし」） |  |
 | `CHANGE_REQUEST_LOT_MARKING_REQUIRED` | 422 | ロット変更では新しいロット表示を入力してください |  |
 | `CHANGE_REQUEST_NUMERIC_FIELD_REQUIRED` | 422 | 数値の項目を入力してください（ゼロの場合も0と入力） |  |
-| `CHANGE_REQUEST_NUMERIC_FIELD_INVALID` | 422 | 数値の項目は0以上にしてください |  |
+| `CHANGE_REQUEST_NUMERIC_FIELD_INVALID` | 422 | 数値の項目は0以上にしてください | p7/decide: 影響数量・影響金額・実費の3項目とも（影響金額のマイナスもことわる） |
 | `CHANGE_REQUEST_NUMERIC_FIELD_TOO_LARGE` | 422 | 数値が大きすぎます |  |
 | `CHANGE_REQUEST_DECIMAL_SCALE_INVALID` | 422 | 小数点以下の桁数が多すぎます |  |
 
@@ -389,7 +389,7 @@ Web はこの `code` で辞書を引いてください。表にないコード�
 | code | HTTP | 意味（サーバー既定の日本語文） | 追加項目・画面での扱い |
 |---|---|---|---|
 | `DELIVERY_DATE_INVALID` | 422 | 日付は「年-月-日」（例: 2026-12-01）の実在する日付で入力してください。変更する日付を 1 つ以上送ってください | P2 R30: PATCH /api/film-supply-orders/:orderId/delivery-dates と発注作成の `requestedDeliveryDate`・`plannedDeliveryDate`（`YYYY-MM-DD` / null で消去） |
-| `SEVEN_PO_ORDER_FACTS_INVALID` | 422 | セブン化学発注書の数量（単位と一緒に）または金額（通貨と一緒に）を正しく入力してください | P2 R30: PUT /api/seven-purchase-orders/:poId/order-facts。数量は `orderedQuantity`+`orderedUnit`、金額は `totalAmount`+`currency` を組で（null の組で消去） |
+| `SEVEN_PO_ORDER_FACTS_INVALID` | 422 | セブン化学発注書の数量（0より大きい数で、小数は3桁まで・単位と一緒に）または金額（小数は2桁まで・通貨と一緒に）を正しく入力してください | P2 R30: PUT /api/seven-purchase-orders/:poId/order-facts。数量は `orderedQuantity`+`orderedUnit`、金額は `totalAmount`+`currency` を組で（null の組で消去） |
 | `SEVEN_PO_AMOUNT_ADMIN_ONLY` | 403 | セブン化学発注書の金額は代表者だけが入力できます | P2 R30: 担当者・閲覧・監査は金額を読まないので書かない。数量だけ送る |
 | `MAKER_ACCOUNT_INVALID` | 422 | 製造先の名前（200 文字まで）を入力してください。取引先コードは 64 文字までです | P2 R33: POST /api/maker-accounts（代表者のみ） |
 | `MAKER_ACCOUNT_NOT_FOUND` | 404 | 製造先が見つかりません | P2 R33: 製造先（取引先 役割 maker）が無い・無効 |

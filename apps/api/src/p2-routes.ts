@@ -20,6 +20,7 @@ import { uuidv7 } from '@kanei/db';
 import {
   canPerform,
   formatQuantityDisplay,
+  parseQuantityText,
   MEASURE_UNITS,
   validateMakerPoRecipientAddress,
   type MeasureUnit,
@@ -76,7 +77,17 @@ export function parseCalendarDate(value: unknown): { ok: true; value: string | n
   return { ok: true, value };
 }
 
-const QUANTITY_PATTERN = /^\d{1,11}(\.\d{1,3})?$/;
+/**
+ * numeric(14,3): at most 11 integer digits. p7/decide: the text is judged by
+ * the value it writes — trailing zeros are fine (12.3450 → 12.345), finer than
+ * 3 places is refused (12.3456, 0.0004, 1e-7), never rounded.
+ */
+const ORDER_FACTS_QUANTITY_MAX = 99_999_999_999.999;
+function orderFactsQuantity(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const parsed = parseQuantityText(raw, ORDER_FACTS_QUANTITY_MAX);
+  return parsed.ok ? parsed.text : null;
+}
 const AMOUNT_PATTERN = /^\d{1,12}(\.\d{1,2})?$/;
 const CURRENCY_PATTERN = /^[A-Z]{3}$/;
 
@@ -96,9 +107,9 @@ export function parseOrderFactsInput(body: unknown): { ok: true; value: OrderFac
   const has = (key: string) => Object.hasOwn(raw, key);
   if (has('orderedQuantity') || has('orderedUnit')) {
     if (raw.orderedQuantity === null && raw.orderedUnit === null) out.quantity = null;
-    else if (typeof raw.orderedQuantity === 'string' && QUANTITY_PATTERN.test(raw.orderedQuantity) && Number(raw.orderedQuantity) > 0
+    else if (orderFactsQuantity(raw.orderedQuantity) !== null
       && typeof raw.orderedUnit === 'string' && (MEASURE_UNITS as readonly string[]).includes(raw.orderedUnit)) {
-      out.quantity = { orderedQuantity: raw.orderedQuantity, orderedUnit: raw.orderedUnit as MeasureUnit };
+      out.quantity = { orderedQuantity: orderFactsQuantity(raw.orderedQuantity)!, orderedUnit: raw.orderedUnit as MeasureUnit };
     } else {
       return { ok: false, message: '数量は 0 より大きい数字（小数 3 桁まで）と単位を一緒に入力してください' };
     }
