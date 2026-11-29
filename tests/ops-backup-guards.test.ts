@@ -336,8 +336,26 @@ describe('backup lock files', () => {
     const reason = 'verification keyring cannot decrypt a test message encrypted to BACKUP_GPG_PUBLIC_KEY';
     expect(backup, 'the backup writes the reason the line names').toContain(`failure_reason='${reason}'`);
     expect(line, 'names the backup\'s reason as written').toContain(`\`${reason}\``);
-    expect(line, 'names what gpg says in the restore proof').toContain('`decryption failed`');
+    expect(line, 'names what gpg says in the restore proof').toContain('`decryption failed: No secret key`');
     expect(readFileSync(path.join(path.dirname(script), 'restore-verification.sh'), 'utf8')).toContain('--pinentry-mode error');
+  });
+
+  // fix8 L-A: with a passphrase key the restore proof on its own ends with gpg's "No secret key" (though the secret key is there)
+  // and, at the database stage, pg_restore's "input file is too short", rc 1 or 2. The custody line says so, so it is not read
+  // as a wrong keyring or a broken dump. The code it describes: set -euo pipefail, and the database decryption piped to pg_restore.
+  it('says in BACKUP_KEY_CUSTODY.md how the restore proof refuses a passphrase key (No secret key, pg_restore, rc 1 or 2), as the script does (fix8 L-A)', () => {
+    const custody = readFileSync(path.join(process.cwd(), 'ops/BACKUP_KEY_CUSTODY.md'), 'utf8');
+    const line = custody.split('\n').find(text => text.includes('`BACKUP_GPG_HOMEDIR` そのものの `gpg.conf`'));
+    expect(line, 'the custody line about the keyring\'s own configuration').toBeDefined();
+    for (const words of ['`decryption failed: No secret key`', 'パスフレーズがあるだけでこの文が出る', '鍵束のまちがい（鍵が無い）とは読まない',
+      '`pg_restore` の `input file is too short`', 'ダンプのこわれではない', '終わりの rc は 1 か 2', '`pipefail`']) {
+      expect(line, `says ${words}`).toContain(words);
+    }
+    const restore = readFileSync(path.join(path.dirname(script), 'restore-verification.sh'), 'utf8').split('\n');
+    expect(restore, 'the restore proof runs with pipefail').toContain('set -euo pipefail');
+    const database = restore.findIndex(text => /^gpg --no-options .*--pinentry-mode error .*--decrypt "\$BACKUP_DATABASE_GPG" \\$/.test(text));
+    expect(database, 'the database decryption').toBeGreaterThanOrEqual(0);
+    expect(restore[database + 1], 'is piped to pg_restore').toMatch(/^\s*\| "\$\{PG_RESTORE_CMD:-pg_restore\}" /);
   });
 
   it('says in BACKUP_KEY_CUSTODY.md that the keyring\'s gpg-agent.conf is not read either, and why, as the scripts do (fix6 Low-1)', () => {
