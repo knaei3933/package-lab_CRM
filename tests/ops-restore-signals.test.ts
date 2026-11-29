@@ -87,12 +87,17 @@ beforeAll(async () => {
   await writeExecutable(drillScript, [readFileSync(drillSource, 'utf8')]);
   const lib = path.join(path.dirname(drillSource), 'lib');
   if (existsSync(lib)) await cp(lib, path.join(dir, 'drill-scripts', 'lib'), { recursive: true });
+  // FAKE_RESTORE_DEAF=1: it does not hear TERM for its first second (as a child that bash has forked and that has not yet exec'd:
+  // the TERM is dropped), then ends at a TERM and stops its child. Only a TERM sent again reaches it.
   await writeExecutable(path.join(dir, 'drill-scripts', 'restore-verification.sh'), [
     '#!/bin/sh',
+    'deaf=${FAKE_RESTORE_DEAF:-}',
+    'if [ "$deaf" = 1 ]; then trap "" TERM; fi',
     'echo $$ > "$FAKE_DIR/restore.pid"',
-    'sleep 30 &',
-    'echo $! > "$FAKE_DIR/restore-child.pid"',
-    ': > "$FAKE_DIR/restore-started"',
+    'if [ "$deaf" = 1 ]; then : > "$FAKE_DIR/restore-started"; sleep 1; trap \'kill $child 2>/dev/null; exit 143\' TERM; fi',
+    'sleep 30 & child=$!',
+    'echo $child > "$FAKE_DIR/restore-child.pid"',
+    'if [ "$deaf" != 1 ]; then : > "$FAKE_DIR/restore-started"; fi',
     'wait',
     'exit 0'
   ]);
@@ -321,6 +326,16 @@ describe('run-restore-drill.sh stops on TERM, INT and HUP at any moment (p7/sigt
   it.each(['SIGTERM', 'SIGINT', 'SIGHUP'] as const)('%s while the restore proof runs: its code at once (not when the proof ends), the proof and its child stopped before the cleanup drops the database', async (signal) => {
     const run: Run = { name: `drill-during-${signal}`, target: 'drill', signal, afterFile: 'restore-started' };
     expectStoppedCleanly(run, await runAndSignal(run));
+  }, 60_000);
+
+  // The shared stop sends TERM again every half second (scripts/lib/stop-tree.sh resignal_tree), as backup-kanei.sh does. The stand-in
+  // hears TERM from 1 s after it started: with the half-second TERM it is stopped by about 1.5 s, without it only the 10 s stop wait
+  // ends (and it is left running).
+  it('a restore proof that misses the first TERM (as one forked by bash that has not yet exec\'d) is reached by the TERM sent again', async () => {
+    const run: Run = { name: 'drill-deaf-at-first', target: 'drill', signal: 'SIGTERM', afterFile: 'restore-started', env: { FAKE_RESTORE_DEAF: '1' } };
+    const result = await runAndSignal(run);
+    expect(result.elapsedMs, 'stopped by a TERM sent again within half a second of the stand-in hearing it').toBeLessThan(3_000);
+    expectStoppedCleanly(run, result);
   }, 60_000);
 });
 
