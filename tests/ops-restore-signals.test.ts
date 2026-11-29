@@ -323,3 +323,46 @@ describe('run-restore-drill.sh stops on TERM, INT and HUP at any moment (p7/sigt
     expectStoppedCleanly(run, await runAndSignal(run));
   }, 60_000);
 });
+
+describe('restore-verification.sh stops on TERM, INT and HUP at any moment (p7/sigterm2 Low-5)', () => {
+  const stuckDatabase = { FAKE_GPG_DATABASE: 'stuck', FAKE_PG_RESTORE: 'stuck' };
+
+  it('SIGTERM before the restore (while psql checks the target): 143, nothing left, the work folder removed', async () => {
+    const run: Run = { name: 'restore-before', target: 'restore', signal: 'SIGTERM', afterFile: 'psql-started', env: { FAKE_PSQL_SLEEP: '2' } };
+    expectStoppedCleanly(run, await runAndSignal(run));
+  }, 60_000);
+
+  it('SIGTERM while the database pipeline is being started (gpg forked, pg_restore not yet): 143, nothing left', async () => {
+    const run: Run = { name: 'restore-start', target: 'restore', signal: 'SIGTERM', inject: { call: 'setpgid', when: 1 }, env: stuckDatabase };
+    const result = await runAndSignal(run);
+    expectInjectedAtJobStart(run.name, result.trace, run.signal, 1);
+    expectStoppedCleanly(run, result);
+  }, 60_000);
+
+  describe('at the moment the traps are put back after the database pipeline has started', () => {
+    let baseline = '';
+    beforeAll(async () => {
+      const run: Run = { name: 'restore-resume-baseline', target: 'restore', signal: 'SIGTERM', inject: { call: 'setpgid', when: 2 }, traceSigaction: true, env: stuckDatabase };
+      const result = await runAndSignal(run);
+      expectStoppedCleanly(run, result);
+      baseline = result.trace;
+    }, 60_000);
+
+    it.each(['SIGTERM', 'SIGHUP'] as const)('%s there goes through the stop: its code, nothing left', async (signal) => {
+      const { run, result, when, missed } = await runAimedAtSigaction(baseline, signal, 2,
+        at => ({ name: `restore-resume-${signal}`, target: 'restore', signal, inject: { call: 'rt_sigaction', when: at }, env: stuckDatabase }));
+      expectInjectedAtSigaction(`${run.name} (missed runs: ${missed.join(', ') || 'none'})`, result.trace, signal, when, 2);
+      expectStoppedCleanly(run, result);
+    }, 60_000);
+  });
+
+  it.each(['SIGTERM', 'SIGINT', 'SIGHUP'] as const)('%s while the database is restored (gpg blocked writing to a pg_restore that does not read): its code at once, gpg and pg_restore stopped', async (signal) => {
+    const run: Run = { name: `restore-during-db-${signal}`, target: 'restore', signal, afterFile: 'gpg-database-started', env: stuckDatabase };
+    expectStoppedCleanly(run, await runAndSignal(run));
+  }, 60_000);
+
+  it('SIGTERM while the documents are restored (a gpg that is running, tar waiting for it): 143, gpg and tar stopped', async () => {
+    const run: Run = { name: 'restore-during-documents', target: 'restore', signal: 'SIGTERM', afterFile: 'gpg-documents-started', env: { FAKE_GPG_DOCUMENTS: 'busy' } };
+    expectStoppedCleanly(run, await runAndSignal(run));
+  }, 60_000);
+});

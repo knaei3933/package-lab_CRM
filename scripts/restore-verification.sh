@@ -31,6 +31,16 @@ chmod 0700 "$work"
 restore_status=0
 cleanup() { restore_status=$?; rm -rf "$work"; exit "$restore_status"; }
 trap cleanup EXIT
+# p7/sigterm2 Low-5: TERM, INT and HUP stop the whole process tree (gpg, pg_restore, tar and their children), then exit 143 / 130
+# / 129, so cleanup removes the work folder only after them. The two decrypting pipelines are background jobs this script waits
+# for: in the foreground, a trap waited for the pipeline (and for ever when it ran while the pipeline was being started: gpg blocks
+# writing to a pipe whose reader is not there yet). What is partly restored stays as before: the target database and
+# RESTORED_STORAGE_DIR belong to the caller (the drill and backup-kanei.sh drop or remove them).
+script_dir=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=lib/stop-tree.sh
+. "$script_dir/lib/stop-tree.sh"
+stop_tree_label='restore verification process tree'
+install_stop_traps
 parse_database_url="$work/connection.tsv"
 if ! node --input-type=module - "$parse_database_url" <<'NODE'
 import { writeFile } from 'node:fs/promises';
@@ -91,7 +101,6 @@ if ! stop_keyring_agent "$RESTORE_GPG_HOMEDIR"; then
   exit 2
 fi
 
-script_dir=$(cd "$(dirname "$0")" && pwd)
 schema_report=${RESTORE_SCHEMA_REPORT:-$work/schema-preflight.json}
 started=$(date +%s)
 # Export libpq fields; target name is passed as PGDATABASE, not a credential URL.
@@ -134,12 +143,26 @@ echo 'restore stage: empty target confirmed'
 # decrypted stream. No plaintext dump or document tar is written.
 # fix7 L-1: each decryption names --pinentry-mode error: run from a terminal (GPG_TTY or a ttyname) with a passphrase key, the
 # agent would otherwise draw its default pinentry there and wait; now it refuses at once and gpg says "decryption failed".
+# Each pipeline is a background job in its own process group (set -m), a signal during its start only recorded (defer_signals),
+# and its status (pipefail: the last member that failed, as before) ends the script as the foreground pipeline did under set -e.
 echo 'restore stage: database'
+defer_signals
+set -m
 gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --pinentry-mode error --batch --quiet --decrypt "$BACKUP_DATABASE_GPG" \
-  | "${PG_RESTORE_CMD:-pg_restore}" -w --dbname="$PGDATABASE" --no-owner --exit-on-error
+  | "${PG_RESTORE_CMD:-pg_restore}" -w --dbname="$PGDATABASE" --no-owner --exit-on-error &
+database_job_pid=$!
+set +m
+resume_signals
+wait "$database_job_pid" || exit "$?"
 echo 'restore stage: documents'
+defer_signals
+set -m
 gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --pinentry-mode error --batch --quiet --decrypt "$BACKUP_DOCUMENTS_GPG" \
-  | tar --extract --directory="$RESTORED_STORAGE_DIR"
+  | tar --extract --directory="$RESTORED_STORAGE_DIR" &
+documents_job_pid=$!
+set +m
+resume_signals
+wait "$documents_job_pid" || exit "$?"
 echo 'restore stage: schema preflight'
 expected_manifest="$work/expected-manifest.json"
 gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --pinentry-mode error --batch --quiet --output "$expected_manifest" \
