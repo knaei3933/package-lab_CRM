@@ -11,6 +11,7 @@
  * Runs only against kanei_crm_mvp_test (tests/setup.ts).
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { amountToken } from './helpers/amount-token.js';
 import { and, eq, sql } from 'drizzle-orm';
 import { mkdtemp } from 'node:fs/promises';
 import os from 'node:os';
@@ -454,7 +455,7 @@ describe('X3: the send evidence keeps its own file name and says its send check'
     for (const role of ['admin', 'staff', 'auditor'] as const) {
       const row = await evidenceRow(role, document.id);
       expect(row.versions.at(-1), role).toMatchObject({ originalFilename: 'd-send-002.eml', sendVerification: 'auto_verified' });
-      expect(JSON.stringify(row), role).not.toContain(PAPER_AMOUNT);
+      expect(JSON.stringify(row), role).not.toMatch(amountToken(PAPER_AMOUNT));
     }
     // The upload audit row names the file as uploaded (staff and auditor read originalFilename).
     const [uploadAudit] = await db.select().from(auditEvents).where(and(eq(auditEvents.entityId, version!.id), eq(auditEvents.action, 'DOCUMENT_VERSION_UPLOADED')));
@@ -590,7 +591,7 @@ describe('H10: the viewer reads the order code and the stage — nothing else of
       }
       expect(event).not.toHaveProperty('requestMetadata');
     }
-    expect(history.text).not.toContain(PAPER_AMOUNT);
+    expect(history.text).not.toMatch(amountToken(PAPER_AMOUNT));
     expect(history.text).not.toContain(CUSTOMER_MAIL);
     expect(history.text).not.toContain(SEVEN_MAIL);
     expect(history.text).not.toContain('合成フィルムP6');

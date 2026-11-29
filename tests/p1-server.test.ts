@@ -7,6 +7,7 @@
  * a permission case. Runs only against kanei_crm_mvp_test (tests/setup.ts).
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { amountToken, amountsOrPatterns } from './helpers/amount-token.js';
 import { and, asc, eq, sql } from 'drizzle-orm';
 import { mkdtemp } from 'node:fs/promises';
 import os from 'node:os';
@@ -553,7 +554,7 @@ describe('R24 representative approval card and 差し戻し', () => {
       const refused = await get(role, `/api/maker-purchase-orders/${paper.body.id}/approval-card`);
       expect(refused.status, role).toBe(403);
       expect(refused.body.code).toBe('CEO_ONLY');
-      expect(JSON.stringify(refused.body)).not.toContain('480000');
+      expect(JSON.stringify(refused.body)).not.toMatch(amountToken('480000'));
     }
     expect((await get('admin', `/api/maker-purchase-orders/${uuidv7()}/approval-card`)).status).toBe(404);
     expect((await get('admin', `/api/maker-purchase-orders/x/approval-card`)).body.code).toBe('INVALID_PATH_PARAMETER');
@@ -672,7 +673,7 @@ describe('R32 maker PO display numbers (computed, no migration)', () => {
     expect(single.body.displayNumber).toBe(numbers[0]);
     const viewer = await get('viewer', `/api/film-supply-orders/${orders[1]!.orderId}/maker-purchase-orders`);
     expect(viewer.body.displayNumbers[created[1]!.body.id]).toBe(numbers[1]);
-    expect(JSON.stringify(viewer.body)).not.toContain('480000');
+    expect(JSON.stringify(viewer.body)).not.toMatch(amountToken('480000'));
   });
 });
 
@@ -1105,7 +1106,7 @@ describe('P1 review additions', () => {
     expect(after.body.items.some((item: { key: string }) => item.key === `approval_evidence_verification:${pending.body.approvalEvent.id}`)).toBe(false);
     expect(after.body.blocked.some((item: { key: string }) => item.key === `payment_terms_undetermined:${undecided.orderId}`)).toBe(false);
     const refused = await get('staff', '/api/representative-queue');
-    expect(JSON.stringify(refused.body)).not.toMatch(/480000|totalAmount/);
+    expect(JSON.stringify(refused.body)).not.toMatch(amountsOrPatterns(['480000'], /totalAmount/));
   });
 
   it('P-4: admin self document verification, independent admin verification, rejected self, viewer refused, staff audit row', async () => {

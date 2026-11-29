@@ -8,6 +8,7 @@
  * Runs only against kanei_crm_mvp_test (tests/setup.ts).
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { amountsOrPatterns } from './helpers/amount-token.js';
 import { and, eq, sql } from 'drizzle-orm';
 import { mkdtemp } from 'node:fs/promises';
 import os from 'node:os';
@@ -537,7 +538,7 @@ describe('R3: 監査履歴 — each decision says what it rests on (basis), neve
     const ceo = events.find((event) => event.action === 'MAKER_PO_CEO_APPROVED' && event.basis?.makerPurchaseOrder?.id === paper.body.id);
     expect(ceo?.basis).toEqual({ evidenceDocumentVersionId: null, makerPurchaseOrder: { id: paper.body.id, displayNumber: expect.stringMatching(/^MPO-\d{4}-\d{4,}$/) } });
     const text = JSON.stringify(events);
-    expect(text).not.toMatch(/480000|480,000|totalAmount|snapshotSha256/);
+    expect(text).not.toMatch(amountsOrPatterns(['480000', '480,000'], /totalAmount|snapshotSha256/));
   });
 
   it('the final acceptance cites the acceptance evidence nested in its stored event; up to 20 action codes are read (納品の確認 included)', async () => {

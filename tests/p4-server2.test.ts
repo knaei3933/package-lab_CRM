@@ -11,6 +11,7 @@
  * Runs only against kanei_crm_mvp_test (tests/setup.ts).
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { amountsOrPatterns } from './helpers/amount-token.js';
 import { eq, sql } from 'drizzle-orm';
 import {
   accounts,
@@ -440,7 +441,7 @@ describe('(2) representative queue `blocked`: a 未定 order from its creation o
       const keys = allKeys(row);
       expect(keys.filter((name) => /amount|price|total|currency|display/i.test(name)), row.key).toEqual([]);
     }
-    expect(JSON.stringify(answer.body.blocked)).not.toMatch(/480000|JPY|円/);
+    expect(JSON.stringify(answer.body.blocked)).not.toMatch(amountsOrPatterns(['480000'], /JPY|円/));
     expect((await get(null, '/api/representative-queue')).status).toBe(401);
     for (const role of ['staff', 'viewer', 'auditor'] as const) {
       const refused = await get(role, '/api/representative-queue');
@@ -706,7 +707,7 @@ describe('(4) approval card: each evidence carries the server\'s sender verdict 
       const refused = await get(role, `/api/maker-purchase-orders/${paperId}/approval-card`);
       expect(refused.status, role).toBe(403);
       expect(refused.body.code, role).toBe('CEO_ONLY');
-      expect(refused.text, role).not.toMatch(/evil-s2|senderDomainCheck|480000/);
+      expect(refused.text, role).not.toMatch(amountsOrPatterns(['480000'], /evil-s2|senderDomainCheck/));
     }
   });
 
@@ -1585,7 +1586,7 @@ describe('(9) p4-web3 review M-1: the approval gate\'s pending manual verificati
       expect(gate.text, role).not.toMatch(/evil-s2|fromAddress|senderVerdict/);
     }
     const { gate } = await gateItem('admin', order.orderId, eventId);
-    expect(gate.text).not.toMatch(/totalAmount|"amounts"|480000/);
+    expect(gate.text).not.toMatch(amountsOrPatterns(['480000'], /totalAmount|"amounts"/));
   });
 });
 

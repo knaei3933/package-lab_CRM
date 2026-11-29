@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { amountToken } from '../helpers/amount-token.js';
 import { and, eq, sql } from 'drizzle-orm';
 import { mkdtemp } from 'node:fs/promises';
 import os from 'node:os';
@@ -492,7 +493,7 @@ describe('M8 FIX 1: maker PO responses are shaped by the reader role', () => {
     // No amounts, no costs, no snapshot body, no digest of a body staff cannot read.
     expect(staffBody.purchaseOrder.snapshot).toBeUndefined();
     expect(staffBody.purchaseOrder.snapshotSha256).toBeUndefined();
-    expect(JSON.stringify(staffBody.purchaseOrder)).not.toContain('480000');
+    expect(JSON.stringify(staffBody.purchaseOrder)).not.toMatch(amountToken('480000'));
     expect(JSON.stringify(staffBody)).not.toContain('staff@kanei.example');
     const staffEvent = staffBody.events[0] as Record<string, unknown>;
     expect(staffEvent).toMatchObject({ eventType: 'SEND_EVIDENCE_REGISTERED', verificationStatus: 'VERIFIED' });
@@ -511,7 +512,7 @@ describe('M8 FIX 1: maker PO responses are shaped by the reader role', () => {
       status: 'MAKER_PO_SENT_MANUALLY'
     });
     expect(viewerBody.purchaseOrder.createdAt).toBeTruthy();
-    expect(JSON.stringify(viewerBody)).not.toContain('480000');
+    expect(JSON.stringify(viewerBody)).not.toMatch(amountToken('480000'));
     expect(viewerBody.purchaseOrder.snapshot).toBeUndefined();
     expect(viewerBody.purchaseOrder.snapshotSha256).toBeUndefined();
     expect(viewerBody.purchaseOrder.recipientAddress).toBeUndefined();
@@ -543,12 +544,12 @@ describe('M8 FIX 1: maker PO responses are shaped by the reader role', () => {
     const staffRow = staffRows.find((row) => row.id === poId);
     expect(staffRow).toMatchObject({ status: 'MAKER_PO_SENT_MANUALLY', orderCode: 'FSO-M8-LIST' });
     expect(staffRow?.snapshot).toBeUndefined();
-    expect(JSON.stringify(staffRows)).not.toContain('480000');
+    expect(JSON.stringify(staffRows)).not.toMatch(amountToken('480000'));
 
     const viewerList = await getAs(viewerToken, `/api/film-supply-orders/${orderId}/maker-purchase-orders`);
     expect(viewerList.status).toBe(200);
     const viewerRows = (viewerList.body as { makerPurchaseOrders: Array<Record<string, unknown>> }).makerPurchaseOrders;
-    expect(JSON.stringify(viewerRows)).not.toContain('480000');
+    expect(JSON.stringify(viewerRows)).not.toMatch(amountToken('480000'));
     expect(viewerRows.find((row) => row.id === poId)?.snapshot).toBeUndefined();
   });
 });
@@ -632,7 +633,7 @@ describe('M8 FIX 2: the maker PO role matrix at every endpoint', () => {
     expect(staffSendBody.status).toBe('MAKER_PO_SENT_MANUALLY');
     // The staff answer is the work view, not the frozen paper.
     expect(staffSendBody.purchaseOrder.snapshot).toBeUndefined();
-    expect(JSON.stringify(staffSendBody)).not.toContain('480000');
+    expect(JSON.stringify(staffSendBody)).not.toMatch(amountToken('480000'));
   });
 
   it('staff records a provisional acceptance that is flagged and never finalizes; viewer is refused', async () => {

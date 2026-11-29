@@ -10,6 +10,7 @@
  * is covered by tests/p2-idempotency-store.test.ts.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { amountToken } from './helpers/amount-token.js';
 import { and, eq, sql } from 'drizzle-orm';
 import { mkdtemp, readFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -537,14 +538,14 @@ describe('R30 セブン化学発注書 quantity and amount', () => {
       const read = await get(role, url(poId));
       expect(read.status).toBe(200);
       expect(keysOf(read.body)).toEqual(QUANTITY_KEYS);
-      expect(read.text).not.toContain('987654');
+      expect(read.text).not.toMatch(amountToken('987654'));
       expect(read.body.orderedQuantity).toBe('1000.000');
     });
 
     it.each(['viewer', 'staffOut', 'auditorOut'] as const)('refuses %s with 403', async (role) => {
       const read = await get(role, url(poId));
       expect(read.status).toBe(403);
-      expect(read.text).not.toContain('987654');
+      expect(read.text).not.toMatch(amountToken('987654'));
     });
 
     it('answers the null shape before anything is recorded', async () => {
@@ -567,7 +568,7 @@ describe('R30 セブン化学発注書 quantity and amount', () => {
       expect(history.status).toBe(200);
       const row = history.body.events.find((event: { action: string; entityId: string }) => event.action === 'SEVEN_PO_ORDER_FACTS_UPDATED' && event.entityId === poId);
       expect(row).toBeTruthy();
-      expect(history.text).not.toContain('987654');
+      expect(history.text).not.toMatch(amountToken('987654'));
       expect(allKeys(history.body).has('totalAmount')).toBe(false);
     });
 
@@ -1107,8 +1108,8 @@ describe('P-2 auditor role and the unchanged viewer answers', () => {
     it.each(readPaths)('answers the assigned auditor 200 on %s with no amount', async (_name, path) => {
       const read = await get('auditor', path());
       expect(read.status, JSON.stringify(read.body)).toBe(200);
-      expect(read.text).not.toContain('987654');
-      expect(read.text).not.toContain(PAPER_AMOUNT);
+      expect(read.text).not.toMatch(amountToken('987654'));
+      expect(read.text).not.toMatch(amountToken(PAPER_AMOUNT));
     });
 
     it.each(readPaths)('refuses the unassigned auditor 403 on %s', async (_name, path) => {
@@ -1260,8 +1261,8 @@ describe('P-2 auditor role and the unchanged viewer answers', () => {
       const history = await get('auditor', `/api/projects/${ids.projectA}/audit-history?limit=500&order=desc`);
       const keys = allKeys(history.body.events.map((event: any) => ({ b: event.beforeState, a: event.afterState, r: event.requestMetadata })));
       for (const key of FORBIDDEN_KEYS) expect(keys.has(key), key).toBe(false);
-      expect(history.text).not.toContain('987654');
-      expect(history.text).not.toContain(PAPER_AMOUNT);
+      expect(history.text).not.toMatch(amountToken('987654'));
+      expect(history.text).not.toMatch(amountToken(PAPER_AMOUNT));
       expect(history.text).not.toContain(PAPER_RECIPIENT);
       expect(history.text).not.toContain(NOTE);
       for (const identifier of identifiersUsed) expect(history.text).not.toContain(identifier);
@@ -1302,7 +1303,7 @@ describe('P-2 auditor role and the unchanged viewer answers', () => {
           if (state) for (const key of Object.keys(state)) expect(['status', 'readinessState', 'isReady', 'paymentTerms', ...(orderRow ? ['code'] : [])]).toContain(key);
         }
       }
-      expect(history.text).not.toContain('987654');
+      expect(history.text).not.toMatch(amountToken('987654'));
       expect(history.text).not.toContain(PAPER_RECIPIENT);
     });
 
@@ -1310,8 +1311,8 @@ describe('P-2 auditor role and the unchanged viewer answers', () => {
       const history = await get('staff', `/api/projects/${ids.projectA}/audit-history?limit=500&order=desc`);
       const keys = allKeys(history.body.events.map((event: any) => ({ b: event.beforeState, a: event.afterState })));
       for (const key of ['snapshot', 'snapshotSha256', 'totalAmount', 'currency', 'amounts']) expect(keys.has(key), key).toBe(false);
-      expect(history.text).not.toContain('987654');
-      expect(history.text).not.toContain(PAPER_AMOUNT);
+      expect(history.text).not.toMatch(amountToken('987654'));
+      expect(history.text).not.toMatch(amountToken(PAPER_AMOUNT));
     });
   });
 
@@ -1347,7 +1348,7 @@ describe('P-2 auditor role and the unchanged viewer answers', () => {
       const read = await get('staff', `/api/maker-purchase-orders/${world.paperId}`);
       expect(keysOf(read.body.purchaseOrder)).toEqual(STAFF_PO_KEYS);
       expect(read.body.purchaseOrder.recipientAddress).toBe(PAPER_RECIPIENT);
-      expect(read.text).not.toContain(PAPER_AMOUNT);
+      expect(read.text).not.toMatch(amountToken(PAPER_AMOUNT));
     });
 
     it('answers admin the stored row with snapshot and digest', async () => {
@@ -1441,7 +1442,7 @@ describe('P-2 auditor role and the unchanged viewer answers', () => {
     ])('still answers the viewer the %s', async (_name, path) => {
       const read = await get('viewer', path());
       expect(read.status).toBe(200);
-      expect(read.text).not.toContain('987654');
+      expect(read.text).not.toMatch(amountToken('987654'));
     });
   });
 });

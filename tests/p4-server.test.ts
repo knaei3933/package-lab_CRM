@@ -11,6 +11,7 @@
  * Runs only against kanei_crm_mvp_test (tests/setup.ts).
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { amountToken, amountsOrPatterns } from './helpers/amount-token.js';
 import { and, eq, sql } from 'drizzle-orm';
 import { createHash } from 'node:crypto';
 import { mkdtemp } from 'node:fs/promises';
@@ -403,7 +404,7 @@ describe('N8: an Idempotency-Key answer is scoped to (user, role)', () => {
       expect(demoted.headers.get('idempotent-replayed')).toBeNull();
       expect(demoted.status).toBe(403);
       expect(demoted.body.code).toBe('CEO_ONLY');
-      expect(demoted.text).not.toContain('777000');
+      expect(demoted.text).not.toMatch(amountToken('777000'));
     } finally {
       await db.update(users).set({ role: 'admin' }).where(eq(users.id, ids.flip));
     }
@@ -727,7 +728,7 @@ describe('H14: a delivery the uploader may not confirm waits in the representati
         documentAction: { method: 'POST', path: `/api/documents/${doc.document.id}/verify` }
       }
     });
-    expect(JSON.stringify(waiting)).not.toMatch(/totalAmount|480000/);
+    expect(JSON.stringify(waiting)).not.toMatch(amountsOrPatterns(['480000'], /totalAmount/));
 
     expect((await post('admin', `/api/documents/${doc.document.id}/verify`, { verificationStatus: 'verified' })).status).toBe(200);
     const self = await post('staff', `/api/film-deliveries/${delivery.body.id}/confirmation`, { evidenceDocumentVersionId: doc.version.id });

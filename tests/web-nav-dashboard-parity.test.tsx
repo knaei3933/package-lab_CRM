@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { prerenderToNodeStream } from 'react-dom/static';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { amountToken, amountsOrPatterns } from './helpers/amount-token.js';
 import { sql } from 'drizzle-orm';
 import {
   accounts,
@@ -255,7 +256,8 @@ afterAll(async () => {
   await pool.end();
 });
 
-const AMOUNT = /480,?000|¥|金額/;
+// p7/lowfix: the amount as a token of its own (the page carries ids), ¥ and 金額 as before.
+const AMOUNT = amountsOrPatterns(['480000', '480,000'], /¥|金額/);
 
 describe('the API itself: amounts reach the representative only', () => {
   it('the maker PO list answers admin with the amount and staff / viewer without it', async () => {
@@ -264,7 +266,7 @@ describe('the API itself: amounts reach the representative only', () => {
     for (const role of ['staff', 'viewer'] as const) {
       const answer = await get(role, url);
       expect(answer.status, role).toBe(200);
-      expect(JSON.stringify(answer.body), role).not.toContain('480000');
+      expect(JSON.stringify(answer.body), role).not.toMatch(amountToken('480000'));
     }
   });
 });
