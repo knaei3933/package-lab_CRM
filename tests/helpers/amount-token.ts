@@ -3,25 +3,30 @@
  *
  * A plain `not.toContain('480000')` on an API answer fails at random: the answer is full of uuids
  * (`01a224cf-e7c6-7426-a867-2dd480000ad2` was seen) and sha256 digests, and their hex digits can hold the
- * amount's digits. The amount as a value is never glued to letters or digits on both sides — it stands
- * as a JSON string or number (`"480000"`, `:480000,`), or next to a currency sign or unit (`¥480000`,
- * `480000円`) — while every hex run of an id or digest is at least 8 characters long, so the amount
- * inside one always has a letter, a digit or `_` next to it. `amountToken` matches the amount only as
- * its own token, so it ignores ids and digests and still catches the amount as a value.
+ * amount's digits. Every hex run of an id or digest is at least 8 characters long, so the amount inside
+ * one always has a hex character (`0-9`, `a-f`, `A-F`) next to it. `amountToken` matches the amount only
+ * when no hex character touches it, so it ignores ids and digests.
+ *
+ * p7-lowfix-accept1 M-1: only hex characters count as "touching" — not every letter, digit or `_`. A real
+ * leak can sit right after a JSON escape (`\n480000`, `\t480000` for a line break or tab in a note), after
+ * `_` (`見積_480000円.pdf`), or glued to a non-hex letter (`JPY480000`); all of those are caught. Known
+ * blind spots (the amount touching a hex character): after the JSON escapes `\b`, `\f` and `\u00XX`, glued
+ * to a word that ends or starts in a-f (`quote480000`, `Fee480000`, `480000e`), and inside a longer
+ * number (`4800000` — another amount, rightly not matched).
  */
-const WORD = '[0-9A-Za-z_]';
+const HEX = '[0-9A-Fa-f]';
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** The amount (taken literally) as a token of its own: not part of a longer run of letters, digits or `_`. */
+/** The amount (taken literally) as a token of its own: no hex character directly before or after it. */
 export function amountToken(amount: string): RegExp {
   if (!/^[0-9][0-9,.]*[0-9]$/.test(amount)) throw new Error(`amountToken: not an amount: ${JSON.stringify(amount)}`);
-  // A uuid's 8-character group (`"12345678-…`) is a hex run with no word character on one side: an
+  // A uuid's 8-character group (`"12345678-…`) is a hex run with no hex character on one side: an
   // amount of 8 plain digits or more could be a whole group, so such an amount needs another check.
   if (/^[0-9]+$/.test(amount) && amount.length >= 8) throw new Error(`amountToken: ${amount} can be a whole uuid group`);
-  return new RegExp(`(?<!${WORD})${escapeRegExp(amount)}(?!${WORD})`);
+  return new RegExp(`(?<!${HEX})${escapeRegExp(amount)}(?!${HEX})`);
 }
 
 /** One pattern for several literal amounts and any extra plain patterns (e.g. `totalAmount`, `¥`). */

@@ -44,7 +44,14 @@ describe('amountToken still catches the amount as a value', () => {
     ['next to a currency sign', '<td>¥480000</td>'],
     ['next to a unit', '<td>480000円</td>'],
     ['inside a sentence', '金額 480000 を確認してください'],
-    ['at the very start and end of the text', '480000']
+    ['at the very start and end of the text', '480000'],
+    // p7-lowfix-accept1 M-1: the shapes the first boundary ([0-9A-Za-z_]) missed (mutants A3, A4, A5, A7).
+    ['after a line break in a note (JSON `\\n`)', JSON.stringify({ afterState: { note: '請求額:\n480000円' } })],
+    ['after a tab in a note (JSON `\\t`)', JSON.stringify({ afterState: { note: '\t480000' } })],
+    ['glued to a non-hex currency code', JSON.stringify({ afterState: { note: 'JPY480000' } })],
+    ['after `_` in a file name', JSON.stringify({ afterState: { fileName: '見積_480000円.pdf' } })],
+    // p7-lowfix-accept1 L-3: a negative amount (mutant H3, `-` counted as touching).
+    ['a negative JSON number', JSON.stringify({ d: -480000 })]
   ] as const;
 
   it.each(leaks)('%s', (_shape, text) => {
@@ -57,6 +64,13 @@ describe('amountToken still catches the amount as a value', () => {
     expect('480a000').not.toMatch(amountToken('480,000'));
     expect('300x000').not.toMatch(amountToken('300.000'));
     expect('300.000').toMatch(amountToken('300.000'));
+  });
+
+  it('known blind spots (written down, not caught): the amount touching a hex character', () => {
+    // After the JSON escapes \b, \f and \u00XX, and glued to a word that ends or starts in a-f.
+    for (const text of [JSON.stringify({ note: '\b480000' }), JSON.stringify({ note: '\f480000' }), JSON.stringify({ note: '\u0001480000' }), 'quote480000.pdf', 'Fee480000', '480000e']) {
+      expect(text, text).not.toMatch(amountToken('480000'));
+    }
   });
 
   it('a longer number is another amount, not this one', () => {
