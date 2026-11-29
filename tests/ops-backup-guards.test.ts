@@ -114,6 +114,13 @@ async function foreignOwnerStat(c: Case, fd: string) {
   return fakeBin;
 }
 
+// p7-ops2-accept10 Low-1: line readers for the CI strace test (no YAML reader is added). A YAML line comment starts at
+// a `#` after a space or tab; a key may be quoted (`'if':`, `"if":`), which GitHub reads as the bare key.
+const yamlWithoutComment = (text: string) => text.replace(/\s#.*$/, '');
+const installsStrace = (text: string) => /^\s*(- )?run: .*\bapt-get install -y strace\b/.test(yamlWithoutComment(text));
+const stepIfKey = (text: string) => /^\s*(- )?['"]?if['"]?\s*:/.test(text);
+const jobIfKey = (text: string) => /^ {4}['"]?if['"]?\s*:/.test(text);
+
 const LOCKS = [
   ['the run lock in the state folder', (c: Case) => path.join(c.state, 'backup.lock')],
   ['the TMPDIR lock', (c: Case) => path.join(c.tmp, '.kanei-backup-tmp.lock')]
@@ -393,6 +400,9 @@ describe('backup lock files', () => {
   // fix9 L-3 (i): the order of lines in the file was not enough (accept9 O3: the step moved to another job before `verify`;
   // O6: the step given `if: ${{ false }}`). The job that runs vitest is cut out of the file (no YAML reader is added), and in
   // that job's steps the strace step must come before the vitest step and carry no `if:` (neither the step nor the job).
+  // p7-ops2-accept10 Low-1: the install is looked for in the `run:` value without its YAML line comment (` #` and after;
+  // accept10 Cv1 `run: echo skip # sudo apt-get install -y strace`), and a quoted key (`'if':`, `"if":`) is an `if:` too
+  // (accept10 Ciiq `'if': false`; GitHub reads it as `if`).
   it('installs strace in CI before the vitest run, for the strace tests (fix8 decision 1)', () => {
     const lines = readFileSync(path.join(process.cwd(), '.github/workflows/ci.yml'), 'utf8').split('\n');
     const code = (text: string) => !/^\s*#/.test(text);
@@ -405,18 +415,36 @@ describe('backup lock files', () => {
     const job = vitestJobs[0]!;
     const stepsAt = job.lines.findIndex(text => /^ {4}steps:\s*$/.test(text));
     expect(stepsAt, 'that job has steps').toBeGreaterThan(0);
-    expect(job.lines.slice(1, stepsAt).filter(text => code(text) && /^ {4}if:/.test(text)), 'the job itself has no if:').toEqual([]);
+    expect(job.lines.slice(1, stepsAt).filter(text => code(text) && jobIfKey(text)), 'the job itself has no if:').toEqual([]);
     const stepLines = job.lines.slice(stepsAt + 1);
     const stepHeads = stepLines.map((text, index) => ({ text, index })).filter(({ text }) => /^ {6}- /.test(text));
     const steps = stepHeads.map(({ index }, at) => stepLines.slice(index, stepHeads[at + 1]?.index ?? stepLines.length).filter(code));
-    const install = steps.findIndex(step => step.some(text => /^\s*(- )?run: .*\bapt-get install -y strace\b/.test(text)));
+    const install = steps.findIndex(step => step.some(installsStrace));
     const vitest = steps.findIndex(step => step.some(text => /^\s*- run: npx vitest run\b/.test(text)));
     expect(install, `a step of the ${job.name} job that runs apt-get install -y strace`).toBeGreaterThanOrEqual(0);
     expect(vitest, 'the vitest step').toBeGreaterThanOrEqual(0);
     expect(install, 'strace is installed before vitest runs, in the same job').toBeLessThan(vitest);
-    expect(steps[install]!.filter(text => /^\s*(- )?if:/.test(text)), 'the strace step has no if: (it is never skipped)').toEqual([]);
+    expect(steps[install]!.filter(stepIfKey), 'the strace step has no if: (it is never skipped)').toEqual([]);
     expect(readFileSync(path.join(process.cwd(), 'tests/ops-backup-guards.test.ts'), 'utf8'), 'the strace tests still fail (not skip) without strace')
       .toContain('strace is required for this test');
+  });
+
+  // p7-ops2-accept10 Low-1: the two readers above, on fixed lines (so a looser reader fails here even while ci.yml is right).
+  it('reads a YAML line comment as no command and a quoted if key as if, in the CI strace test (p7-ops2-accept10 Low-1)', () => {
+    expect(installsStrace('        run: sudo apt-get update && sudo apt-get install -y strace'), 'the real install line').toBe(true);
+    expect(installsStrace('      - run: sudo apt-get install -y strace # for the strace tests'), 'a comment after the command').toBe(true);
+    expect(installsStrace('        run: echo skip # sudo apt-get install -y strace'), 'the install only in the line comment (Cv1)').toBe(false);
+    expect(installsStrace('        run: echo skip\t# sudo apt-get install -y strace'), 'the comment after a tab').toBe(false);
+    for (const line of ['        if: false', "        'if': false", '        "if": false', "        'if' : false", '      - if: ${{ false }}']) {
+      expect(stepIfKey(line), line).toBe(true);
+    }
+    for (const line of ['        iff: false', '        name: run if needed', "        'ifx': false"]) {
+      expect(stepIfKey(line), line).toBe(false);
+    }
+    for (const line of ['    if: false', "    'if': false", '    "if": false']) {
+      expect(jobIfKey(line), line).toBe(true);
+    }
+    expect(jobIfKey('      if: false'), 'a deeper key is not the job\'s own').toBe(false);
   });
 
   it('says in BACKUP_KEY_CUSTODY.md that the keyring\'s gpg-agent.conf is not read either, and why, as the scripts do (fix6 Low-1)', () => {
