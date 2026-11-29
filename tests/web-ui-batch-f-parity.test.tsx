@@ -204,7 +204,8 @@ const FACTS = {
   changeReason: '顧客依頼：成分表示の修正',
   impactSchedule: '納期 2日遅延',
   impactQuantity: '0',
-  impactAmount: '-1500',
+  // p7/decide (owner decision 2026-11-29): the impact amount is 0 or more.
+  impactAmount: '1500',
   actualCost: '0',
   lotMarking: 'LOT-UF-B'
 };
@@ -318,7 +319,7 @@ describe('R1-9 / F2: the controlled change request through the revision form', (
       changeEvidenceDocumentVersionId: chain.changeEvidenceVersionId,
       impactSchedule: '納期 2日遅延',
       impactQuantity: '0.000',
-      impactAmount: '-1500.00',
+      impactAmount: '1500.00',
       actualCost: '0.00',
       lotMarking: 'LOT-UF-B',
       createdByUserId: userIds.staff,
