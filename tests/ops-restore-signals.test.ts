@@ -580,7 +580,7 @@ describe('a signal at the very entry of the EXIT cleanup still runs the whole cl
   // before the cleanup sets TERM to SIG_IGN, and the first after), in the real drill (a stand-in restore proof that passes: exit 0),
   // the real restore-verification.sh (RESTORED_STORAGE_DIR missing: exit 2) and the real backup-kanei.sh (a preflight TMPDIR that is
   // too long: exit 2). Whatever n, the cleanup must run to its last step.
-  type Shape = { target: Target; env: Record<string, string>; code: number; script?: string };
+  type Shape = { target: Target; env: Record<string, string>; code: number };
   const shapes: Record<'drill' | 'restore' | 'backup', Shape> = {
     drill: { target: 'drill', env: { FAKE_RESTORE_QUICK: 'pass' }, code: 0 },
     restore: { target: 'restore', env: { RESTORED_STORAGE_DIR: path.join(tmpdir(), `kanei-missing-${process.pid}-restored`) }, code: 2 },
@@ -622,8 +622,7 @@ describe('a signal at the very entry of the EXIT cleanup still runs the whole cl
   it.each(['drill', 'restore', 'backup'] as const)('%s: a TERM at each rt_sigprocmask around the cleanup entry, the cleanup runs to its end every time', async (which) => {
     const shape = shapes[which];
     const make = (name: string, when: number): Run => ({
-      name, target: shape.target, signal: 'SIGTERM', inject: { call: 'rt_sigprocmask', when }, pathPrefix: sweepBin, env: shape.env,
-      script: shape.script
+      name, target: shape.target, signal: 'SIGTERM', inject: { call: 'rt_sigprocmask', when }, pathPrefix: sweepBin, env: shape.env
     });
     // the baseline: an injection that never comes (no run has that many calls), so the trace shows the plain run
     const baselineRun = make(`entry-${which}-baseline`, 65_535);
