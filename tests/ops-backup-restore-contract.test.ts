@@ -40,7 +40,7 @@ describe('backup/restore operational contract', () => {
     expect(backup).toMatch(/\nset -m\nenv PGHOST=[\s\S]*?--output "\$db_gpg" --encrypt 9>&- 8>&- &\ndump_pipeline_pid=\$!\nset \+m\n/);
     expect(backup).toMatch(/\nset -m\ntar --create[\s\S]*?--output "\$docs_gpg" --encrypt 9>&- 8>&- &\ndocs_pipeline_pid=\$!\nset \+m\n/);
     // whole lines, so a commented-out trap does not pass
-    for (const line of ["trap cleanup EXIT", "trap 'on_signal 143 SIGTERM' TERM", "trap 'on_signal 130 SIGINT' INT", "trap 'on_signal 129 SIGHUP' HUP"]) {
+    for (const line of ["trap 'cleanup_once $?' EXIT", "trap 'on_signal 143 SIGTERM' TERM", "trap 'on_signal 130 SIGINT' INT", "trap 'on_signal 129 SIGHUP' HUP"]) {
       // a whole statement on its own line: trailing blanks or a trailing comment are allowed, a leading '#' is not
       expect(onItsOwnLine(backup, line), line).toBe(true);
     }
@@ -84,7 +84,7 @@ describe('backup/restore operational contract', () => {
 
   it('writes no restore credential file and keeps the work directory trapped', () => {
     expect(restore).toContain('work=$(mktemp -d "${TMPDIR:-/tmp}/kanei-restore-XXXXXX")');
-    expect(restore).toContain('trap cleanup EXIT');
+    expect(onItsOwnLine(restore, "trap 'cleanup_once $?' EXIT")).toBe(true);
     expect(restore).not.toContain('mkfifo');
     expect(restore).not.toMatch(/pgpass(?!word|file)/i);
     expect(drill).not.toMatch(/pgpass(?!word)|PGPASSFILE/i);

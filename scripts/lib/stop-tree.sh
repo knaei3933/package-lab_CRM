@@ -319,10 +319,27 @@ run_bounded() {
   return "$status"
 }
 
+# p7/sigterm4 Low-2: the EXIT cleanup, run once, whichever way the script ends. Each script defines `cleanup <status>` (its steps,
+# ending with `exit <status>`) and sets `trap 'cleanup_once $?' EXIT`; the signal traps call cleanup_once too, after the stop.
+# Before, the signal trap ended with `exit <code>`: a signal that came after the script's own `exit` and before the EXIT trap had
+# reached its `trap ''` ran that trap first (bash runs a pending trap before the first command of the EXIT trap), and its `exit`
+# inside the EXIT trap ended the script there: no line of the cleanup ran (p7-sigterm3-accept Low-2). Now the signal trap does not
+# exit; it runs the cleanup itself, which then ends the script, so the cleanup runs to its end whenever the signal comes. The first
+# step ignores TERM, INT and HUP (inherited by what the cleanup starts), as before; a second call (the EXIT trap after the cleanup's
+# own exit) only ends the script with that status.
+stop_cleanup_ran=0
+cleanup_once() {
+  trap '' TERM INT HUP
+  if (( stop_cleanup_ran != 0 )); then exit "$1"; fi
+  stop_cleanup_ran=1
+  cleanup "$1"
+  exit "$1"
+}
+
 on_stop_signal() {
   local code=$1
   stop_tree
-  exit "$code"
+  cleanup_once "$code"
 }
 
 install_stop_traps() {

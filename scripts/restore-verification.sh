@@ -26,28 +26,31 @@ if (( ${#preflight_tmp} > 60 )); then
   echo 'TMPDIR is too long for the schema preflight tool (unix socket limit); use a shorter existing directory in TMPDIR or KANEI_PREFLIGHT_TMPDIR' >&2
   exit 2
 fi
+# p7/sigterm2 Low-5: TERM, INT and HUP stop the whole process tree (gpg, pg_restore, tar and their children), then exit 143 / 130
+# / 129, so cleanup removes the work folder only after them. The two decrypting pipelines are background jobs this script waits
+# for: in the foreground, a trap waited for the pipeline (and for ever when it ran while the pipeline was being started: gpg blocks
+# writing to a pipe whose reader is not there yet). What is partly restored stays as before: the target database and
+# RESTORED_STORAGE_DIR belong to the caller (the drill and backup-kanei.sh drop or remove them).
+# p7/sigterm4 Low-2: the shared functions are sourced before the work folder is made and the EXIT trap is set (the trap calls
+# cleanup_once, which they define; a missing lib now stops the script before it has made anything).
+script_dir=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=lib/stop-tree.sh
+. "$script_dir/lib/stop-tree.sh"
+stop_tree_label='restore verification process tree'
 work=$(mktemp -d "${TMPDIR:-/tmp}/kanei-restore-XXXXXX")
 chmod 0700 "$work"
 restore_status=0
 # p7/sigterm3 Low-2: the cleanup ignores TERM, INT and HUP from its first step on (`trap ''`, which the rm inherits): the stop of a
 # caller (the drill or backup-kanei.sh sends TERM to its whole tree every half second) or a second signal no longer kills the rm half
 # way, which left kanei-restore-XXXXXX behind. The exit code is the one decided before the cleanup; the rm is local and ends.
+# p7/sigterm4 Low-2: run once by cleanup_once (scripts/lib/stop-tree.sh) with the status, from the EXIT trap and from the stop traps;
+# cleanup_once's first step is the `trap '' TERM INT HUP`.
 cleanup() {
-  restore_status=$?
-  trap '' TERM INT HUP
+  restore_status=$1
   rm -rf "$work"
   exit "$restore_status"
 }
-trap cleanup EXIT
-# p7/sigterm2 Low-5: TERM, INT and HUP stop the whole process tree (gpg, pg_restore, tar and their children), then exit 143 / 130
-# / 129, so cleanup removes the work folder only after them. The two decrypting pipelines are background jobs this script waits
-# for: in the foreground, a trap waited for the pipeline (and for ever when it ran while the pipeline was being started: gpg blocks
-# writing to a pipe whose reader is not there yet). What is partly restored stays as before: the target database and
-# RESTORED_STORAGE_DIR belong to the caller (the drill and backup-kanei.sh drop or remove them).
-script_dir=$(cd "$(dirname "$0")" && pwd)
-# shellcheck source=lib/stop-tree.sh
-. "$script_dir/lib/stop-tree.sh"
-stop_tree_label='restore verification process tree'
+trap 'cleanup_once $?' EXIT
 install_stop_traps
 parse_database_url="$work/connection.tsv"
 if ! node --input-type=module - "$parse_database_url" <<'NODE'

@@ -166,13 +166,14 @@ async function stracePath(): Promise<string> {
   try { return execFileSync('sh', ['-c', 'command -v strace'], { encoding: 'utf8' }).trim(); } catch { throw new Error('strace is required for this test'); }
 }
 
-type Target = 'drill' | 'restore';
+type Target = 'drill' | 'restore' | 'backup';
+const backupScript = process.env.BACKUP_SCRIPT ?? path.join(repo, 'scripts/backup-kanei.sh');
 type Run = {
   name: string; target: Target; signal: NodeJS.Signals; env?: Record<string, string>;
   /** the signal is sent to the script once this file (in the run's folder) exists */
   afterFile?: string;
   /** or injected by strace at the when-th call of the script's own process */
-  inject?: { call: 'setpgid' | 'rt_sigaction'; when: number };
+  inject?: { call: 'setpgid' | 'rt_sigaction' | 'rt_sigprocmask'; when: number };
   traceSigaction?: boolean;
   /** p7/sigterm3: another copy of the script to run (the nested drill), a folder first on PATH, a second signal once this file
    * exists, and the exit code the script must end with when it is not the first signal's */
@@ -192,6 +193,18 @@ function environmentFor(run: Run, runDir: string, token: string): NodeJS.Process
     BACKUP_MANIFEST_GPG: path.join(input, 'manifest.json.gpg'), RESTORE_GPG_HOMEDIR: path.join(dir, 'keyring'),
     RESTORE_SOURCE_STORAGE_DIR: path.join(dir, 'source')
   };
+  if (run.target === 'backup') {
+    // p7/sigterm4 Low-2: the backup ends at once with 2 (a preflight TMPDIR longer than 60 characters, checked after the traps are
+    // set and before any database work), so its EXIT cleanup runs: the failure record, the alert, the keyring agent stop.
+    return {
+      ...common, DATABASE_URL: 'postgresql://probe@127.0.0.1:1/kanei_signal_probe', DOCUMENT_STORAGE_DIR: path.join(dir, 'source'),
+      BACKUP_ROOT: path.join(runDir, 'primary'), BACKUP_SECONDARY_ROOT: path.join(runDir, 'secondary'), BACKUP_STATE_DIR: path.join(runDir, 'state'),
+      BACKUP_GPG_PUBLIC_KEY: path.join(input, 'manifest.json.gpg'), BACKUP_GPG_HOMEDIR: path.join(dir, 'keyring'),
+      BACKUP_VERIFY_DATABASE_URL: 'postgresql://probe@127.0.0.1:1/kanei_backup_verify_signal_probe',
+      BACKUP_ALERT_CMD: `cat >> ${JSON.stringify(path.join(runDir, 'alerts'))}`, KANEI_PREFLIGHT_TMPDIR: `/${'x'.repeat(70)}`,
+      ...(run.env ?? {})
+    };
+  }
   if (run.target === 'drill') {
     return { ...common, RESTORE_DATABASE_URL: 'postgresql://drill@127.0.0.1:1/kanei_restore_drill_signals', DRILL_REPORT: path.join(runDir, 'report', 'drill.json'), ...(run.env ?? {}) };
   }
@@ -207,11 +220,13 @@ async function runAndSignal(run: Run) {
   const runDir = path.join(dir, 'runs', run.name);
   await rm(runDir, { recursive: true, force: true });
   await mkdir(path.join(runDir, 'restored'), { recursive: true, mode: 0o700 });
-  const script = run.script ?? (run.target === 'drill' ? drillScript : restoreScript);
+  const script = run.script ?? (run.target === 'drill' ? drillScript : run.target === 'backup' ? backupScript : restoreScript);
   const traceFile = path.join(runDir, 'strace.txt');
   const command = run.inject ? await stracePath() : script;
+  const traced = run.inject?.call === 'rt_sigprocmask' ? 'trace=rt_sigprocmask,rt_sigaction'
+    : run.traceSigaction || run.inject?.call === 'rt_sigaction' ? 'trace=setpgid,rt_sigaction' : 'trace=setpgid';
   const args = run.inject
-    ? ['-ttt', '-o', traceFile, '-s', '16', '-e', run.traceSigaction || run.inject.call === 'rt_sigaction' ? 'trace=setpgid,rt_sigaction' : 'trace=setpgid',
+    ? ['-ttt', '-o', traceFile, '-s', '16', '-e', traced,
       '-e', `inject=${run.inject.call}:signal=${run.signal}:when=${run.inject.when}`, script]
     : [];
   const workBefore = (await readdir(tmp)).sort();
@@ -492,4 +507,81 @@ describe('a signal during the EXIT cleanup does not cut it short (p7/sigterm3 Lo
     expect(result.rmLog, `${run.name}: the rm ran from its start to its end`).toEqual(['start restore', 'end restore']);
     expectStoppedCleanly(run, result);
   }, 60_000);
+});
+
+describe('a signal at the very entry of the EXIT cleanup still runs the whole cleanup (p7/sigterm4 Low-2)', () => {
+  // p7-sigterm3-accept Low-2 (evidence/models/gap3-sweep.sh): when a script ends (`exit`, or the end of the file) and a TERM, INT or
+  // HUP comes before the EXIT trap has reached its `trap ''`, bash runs the signal's trap first; its `exit 143` inside the EXIT trap
+  // ended the script there and no line of the cleanup ran (the model: TERM at the 11th rt_sigprocmask, rc 143, nothing of the
+  // cleanup). The signal traps and the EXIT trap now call one cleanup that runs once (cleanup_once). Here strace injects a TERM at
+  // the n-th rt_sigprocmask of the script's own process, for every n around the cleanup's entry (the last rt_sigprocmask calls
+  // before the cleanup sets TERM to SIG_IGN, and the first after), in the real drill (a stand-in restore proof that passes: exit 0),
+  // the real restore-verification.sh (RESTORED_STORAGE_DIR missing: exit 2) and the real backup-kanei.sh (a preflight TMPDIR that is
+  // too long: exit 2). Whatever n, the cleanup must run to its last step.
+  type Shape = { target: Target; env: Record<string, string>; code: number; script?: string };
+  const shapes: Record<'drill' | 'restore' | 'backup', Shape> = {
+    drill: { target: 'drill', env: { FAKE_RESTORE_QUICK: 'pass' }, code: 0 },
+    restore: { target: 'restore', env: { RESTORED_STORAGE_DIR: path.join(tmpdir(), `kanei-missing-${process.pid}-restored`) }, code: 2 },
+    backup: { target: 'backup', env: {}, code: 2 }
+  };
+  let sweepBin = '';
+
+  beforeAll(async () => {
+    // the logging rm (as rmBin) and a gpgconf that writes down its call (the backup cleanup's last step)
+    sweepBin = path.join(dir, 'sweep-bin');
+    await mkdir(sweepBin, { recursive: true, mode: 0o700 });
+    await cp(path.join(rmBin, 'rm'), path.join(sweepBin, 'rm'));
+    await writeExecutable(path.join(sweepBin, 'gpgconf'), ['#!/bin/sh', 'echo "gpgconf $*" >> "$FAKE_DIR/calls"', 'exit 0']);
+  });
+
+  /** The number of rt_sigprocmask calls before the cleanup's `trap ''` (the last rt_sigaction setting SIGTERM to SIG_IGN). */
+  function masksBeforeIgnore(trace: string): number | null {
+    const lines = trace.split('\n');
+    let ignoreAt = -1;
+    lines.forEach((line, index) => { if (/^\d+\.\d+ rt_sigaction\(SIGTERM, \{sa_handler=SIG_IGN/.test(line)) ignoreAt = index; });
+    if (ignoreAt < 0) return null;
+    return lines.slice(0, ignoreAt).filter(line => /^\d+\.\d+ rt_sigprocmask\(/.test(line)).length;
+  }
+
+  function cleanupRanToTheEnd(name: string, runName: string, shape: Shape, result: Awaited<ReturnType<typeof runAndSignal>>) {
+    if (shape.target === 'drill') {
+      expect(result.rmLog, `${name}: the drill cleanup's rm ran to its end`).toEqual(['start drill', 'end drill']);
+      expect(result.calls.filter(line => line.startsWith('dropdb ')), `${name}: the reset and the cleanup's dropdb`).toHaveLength(2);
+    } else if (shape.target === 'restore') {
+      expect(result.rmLog, `${name}: the restore cleanup's rm ran to its end`).toEqual(['start restore', 'end restore']);
+    } else {
+      expect(result.markers.has('alerts'), `${name}: the failure alert was sent`).toBe(true);
+      expect(existsSync(path.join(dir, 'runs', runName, 'state', 'last-attempt.json')), `${name}: the failure was recorded`).toBe(true);
+      expect(result.calls.filter(line => line.startsWith('gpgconf ')), `${name}: the cleanup's last step (the keyring agent stop) ran`).toHaveLength(1);
+    }
+    expect(result.newWorkFolders, `${name}: no work folder is left`).toEqual([]);
+  }
+
+  it.each(['drill', 'restore', 'backup'] as const)('%s: a TERM at each rt_sigprocmask around the cleanup entry, the cleanup runs to its end every time', async (which) => {
+    const shape = shapes[which];
+    const make = (name: string, when: number): Run => ({
+      name, target: shape.target, signal: 'SIGTERM', inject: { call: 'rt_sigprocmask', when }, pathPrefix: sweepBin, env: shape.env,
+      script: shape.script
+    });
+    // the baseline: an injection that never comes (no run has that many calls), so the trace shows the plain run
+    const baselineRun = make(`entry-${which}-baseline`, 65_535);
+    const baseline = await runAndSignal(baselineRun);
+    expect(baseline.hung, 'the baseline ended').toBe(false);
+    expect(baseline.code, 'the baseline ends with its own code').toBe(shape.code);
+    cleanupRanToTheEnd(baselineRun.name, baselineRun.name, shape, baseline);
+    const ignoreAt = masksBeforeIgnore(baseline.trace);
+    expect(ignoreAt, 'the baseline trace shows the cleanup setting TERM to SIG_IGN').not.toBeNull();
+    const outcomes: string[] = [];
+    for (let when = Math.max(1, ignoreAt! - 6); when <= ignoreAt! + 2; when += 1) {
+      const name = `entry-${which}-${when}`;
+      const result = await runAndSignal(make(name, when));
+      const injected = /--- SIGTERM \{si_signo=SIGTERM, si_code=SI_KERNEL\} ---/.test(result.trace);
+      outcomes.push(`when=${when} injected=${injected} code=${result.code} rm=[${result.rmLog.join('|')}] calls=${result.calls.length}`);
+      expect(result.hung, `${name}: the script ended by itself (${outcomes.join('; ')})`).toBe(false);
+      expect(result.killedBy, `${name}: not killed by the signal`).toBeNull();
+      expect([shape.code, 143], `${name}: its own code, or 143 when the TERM came before the cleanup`).toContain(result.code);
+      cleanupRanToTheEnd(`${name} (${outcomes.at(-1)})`, name, shape, result);
+    }
+    console.info(`cleanup entry sweep ${which} (TERM set to SIG_IGN after rt_sigprocmask ${ignoreAt}): ${outcomes.join('; ')}`);
+  }, 180_000);
 });

@@ -177,11 +177,13 @@ cleanup_verify_database() {
 # The stop itself (stop_tree: TERM to the whole tree and to the processes of this script's running jobs' groups, TERM again every
 # half second, the bounded wait, the tree and the groups read once more before it returns) and the recording of a signal while a
 # job is being started (defer_signals / resume_signals) are the shared functions of scripts/lib/stop-tree.sh (sourced at the top).
+# p7/sigterm4 Low-2: no `exit` here: the cleanup is run at once (cleanup_once, scripts/lib/stop-tree.sh), so a signal that comes as
+# the script ends, before the EXIT trap has reached its first step, still gets the whole cleanup.
 on_signal() {
   local code=$1 signal=$2
   failure_reason="terminated by ${signal}"
   stop_tree
-  exit "$code"
+  cleanup_once "$code"
 }
 
 close_snapshot() {
@@ -210,9 +212,10 @@ close_snapshot() {
 # cleanup: the removal of the work folder and the alert were skipped and the exit code changed. The code is the one decided before
 # the cleanup (2, 3, 143 / 130 / 129); failure_reason keeps the first signal. The steps that wait on something outside are bounded:
 # the snapshot holder 30 s (+5 s after a TERM), the verification database drop 60 s, the alert command 30 s, the keyring agent stop 10 s.
+# p7/sigterm4 Low-2: run by cleanup_once (scripts/lib/stop-tree.sh) with the status: from the EXIT trap and from the signal traps,
+# once. cleanup_once's first step is the `trap '' TERM INT HUP`.
 cleanup() {
-  cleanup_status=$?
-  trap '' TERM INT HUP
+  cleanup_status=$1
   set +e
   # A run refused because another run owns the shared TMPDIR changes nothing: no state, no artifacts, no alert.
   [[ "$refused_quietly" == true ]] && exit "$cleanup_status"
@@ -313,7 +316,7 @@ if ! flock -n 9; then
   exit 2
 fi
 
-trap cleanup EXIT
+trap 'cleanup_once $?' EXIT
 trap 'on_signal 143 SIGTERM' TERM
 trap 'on_signal 130 SIGINT' INT
 trap 'on_signal 129 SIGHUP' HUP

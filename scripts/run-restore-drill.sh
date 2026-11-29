@@ -72,9 +72,10 @@ drop_drill_database() {
 # signal during the dropdb ran the stop trap once the dropdb was over, which exited 143 / 129 inside the cleanup: the rm of the work
 # folder (the restored documents) was skipped and the exit code was no longer the run's. The code is the one decided before the
 # cleanup (0, 1, or 143 / 130 / 129). The dropdb is bounded (60 s, run_bounded: past that it is named on stderr and left running).
+# p7/sigterm4 Low-2: run once by cleanup_once (scripts/lib/stop-tree.sh) with the status, from the EXIT trap and from the stop traps;
+# cleanup_once's first step is the `trap '' TERM INT HUP`.
 cleanup() {
-  cleanup_status=$?
-  trap '' TERM INT HUP
+  cleanup_status=$1
   set +e
   if [[ "$target_database_created" == true && -n "$target_database" ]]; then
     run_bounded "$dropdb_timeout_seconds" 'restore drill database cleanup (dropdb)' drop_drill_database \
@@ -83,7 +84,7 @@ cleanup() {
   rm -rf -- "$work"
   exit "$cleanup_status"
 }
-trap cleanup EXIT
+trap 'cleanup_once $?' EXIT
 # The trap stops the tree and then exits 143 / 130 / 129, so cleanup runs only after the restore proof has stopped (before, a TERM
 # or INT waited for the foreground restore proof to end, and HUP had no trap: the database was dropped while the proof ran on).
 install_stop_traps
