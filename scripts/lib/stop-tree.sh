@@ -336,7 +336,21 @@ cleanup_once() {
   exit "$1"
 }
 
+# p7/sigterm4 Low-3: the first step of a stop trap. From here on TERM, INT and HUP are only recorded (stop_late_signal, an arithmetic
+# command as in defer_signals: it starts and waits for nothing), so the code and failure_reason stay the first signal's and the stop
+# wait is not run a second time inside the first (p7-sigterm3-accept Low-3: TERM, then HUP 0.5 s later, ended 129 after two stop
+# waits). The same signal as the first is set too (bash does not run a trap inside itself, so that changes nothing). The stop itself
+# still sends TERM again to the tree every half second. Left open: a second signal in the moment between the first signal's trap
+# starting and this step (bash runs a pending trap between two commands of a trap) still runs its own trap.
+stop_late_signal=0
+record_late_signals() {
+  trap '(( stop_late_signal = stop_late_signal ? stop_late_signal : 15 ))' TERM
+  trap '(( stop_late_signal = stop_late_signal ? stop_late_signal : 2 ))' INT
+  trap '(( stop_late_signal = stop_late_signal ? stop_late_signal : 1 ))' HUP
+}
+
 on_stop_signal() {
+  record_late_signals
   local code=$1
   stop_tree
   cleanup_once "$code"

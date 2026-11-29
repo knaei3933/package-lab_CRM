@@ -1314,7 +1314,8 @@ describe('backup and restore runtime operations', () => {
         stdio: ['ignore', 'pipe', 'pipe']
       });
       child.stdout.on('data', () => undefined);
-      child.stderr.on('data', chunk => { stderr += String(chunk); });
+      let stopLineAt = 0; // p7/sigterm4 Low-3: when the stop wait's "still running after" line came
+      child.stderr.on('data', chunk => { stderr += String(chunk); if (!stopLineAt && stderr.includes('still running after')) stopLineAt = Date.now(); });
       const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => child.once('exit', (code, signal) => resolve({ code, signal })));
       let signalledAt = Date.now();
       if (probe.afterFile) {
@@ -1359,7 +1360,7 @@ describe('backup and restore runtime operations', () => {
       try { child.kill('SIGKILL'); } catch { /* gone */ }
       const { code, signal } = await exited;
       return {
-        hung, elapsedMs, lockFreeAtExit, lockHoldersAtExit, leftPrograms, stderr, trace, primaryBefore, secondaryBefore, killedBy: signal,
+        hung, elapsedMs, stopLineMs: stopLineAt ? stopLineAt - signalledAt : null, lockFreeAtExit, lockHoldersAtExit, leftPrograms, stderr, trace, primaryBefore, secondaryBefore, killedBy: signal,
         code: signal ? 128 + ({ SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 } as Record<string, number>)[signal]! : code
       };
     }
@@ -1624,6 +1625,44 @@ describe('backup and restore runtime operations', () => {
       expect(result.killedBy, `${probe.name}: the script exited through its trap`).toBeNull();
       await expectStoppedCleanly(probe, result);
       expect(await failedAlertCount() - alerts, `${probe.name}: the failure alert was sent once`).toBe(1);
+    }, 120_000);
+
+    // p7/sigterm4 Low-3 (p7-sigterm3-accept Low-3, evidence/models/gap.sh): a second, other signal during the stop wait (before the
+    // cleanup) ran its own trap inside the first: a stop wait of its own (the run took one wait longer) and that signal's code and
+    // failure_reason. The stop now records the other signals only; the code and the reason are the first signal's. The restore proof
+    // stand-in does not hear TERM, so the stop waits its full BACKUP_STOP_WAIT_SECONDS (2 s) and says so once on stderr.
+    // The stop wait's line: ~2.16 s after the first signal with one wait, 2.70 s before for a second signal 0.5 s later (its own
+    // wait); the 1.5 s row pins the time against 3 s (the 2 s wait + 1 s).
+    it.each([
+      ['SIGTERM', 'SIGHUP', 143, 500], ['SIGHUP', 'SIGTERM', 129, 500], ['SIGINT', 'SIGTERM', 130, 500], ['SIGTERM', 'SIGHUP', 143, 1500]
+    ] as const)('%s during the restore proof and %s later, in the stop wait: the first signal\'s code (%s) and reason, one stop wait (second after %s ms, p7/sigterm4 Low-3)', async (first, second, code, delayMs) => {
+      const started = path.join(probeDir, `two-signals-${first}-${delayMs}-started`);
+      const restore = await writeProbeFile(`two-signals-${first}-${delayMs}-restore.sh`, [
+        '#!/bin/sh',
+        "trap '' TERM",
+        'sleep 30 &',
+        `: > ${JSON.stringify(started)}`,
+        'wait',
+        'exit 0'
+      ]);
+      const probe: Probe = {
+        name: `two-signals-${first}-${delayMs}`, signal: first, dump: realDump, afterFile: started, second: { delayMs, signal: second },
+        env: { BACKUP_RESTORE_SCRIPT: restore, BACKUP_STOP_WAIT_SECONDS: '2' }
+      };
+      const result = await runSignalProbe(probe);
+      expect(result.hung, `${probe.name}: the script ended by itself`).toBe(false);
+      expect(result.killedBy, `${probe.name}: the script exited through its trap`).toBeNull();
+      console.info(`${probe.name}: signal to the stop wait's line ${result.stopLineMs} ms, to the end ${result.elapsedMs} ms, load ${loadavg()[0]!.toFixed(2)}`);
+      expect(result.code, `${probe.name}: the first signal's code`).toBe(code);
+      expect((await lastAttempt()).reason, `${probe.name}: the first signal's reason`).toBe(`terminated by ${first}`);
+      const waits = result.stderr.match(/backup process tree \(children and descendants\) still running after 2s/g) ?? [];
+      expect(waits, `${probe.name}: one stop wait, not one more for the second signal`).toHaveLength(1);
+      expect(result.stopLineMs, `${probe.name}: the stop wait ended 2 s after the first signal (+1 s), not 2 s after the second`).toBeLessThan(3_000);
+      expect(result.elapsedMs, `${probe.name}: from the first signal to the end: one stop wait and the cleanup`).toBeLessThan(4_500);
+      expect(result.lockFreeAtExit, `${probe.name}: the run lock is free`).toBe(true);
+      expect((await readdir(root)).filter(name => /^kanei-backup-work-/.test(name)), `${probe.name}: no work folder`).toEqual([]);
+      for (let tenth = 0; tenth < 100 && await databaseExists(verifyDb); tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
+      expect(await databaseExists(verifyDb), `${probe.name}: the verification database is gone`).toBe(false);
     }, 120_000);
 
     // p7/sigterm4 Medium-1 (p7-sigterm3-accept Medium-1): the EXIT cleanup's dropdb and alert command run under run_bounded, which

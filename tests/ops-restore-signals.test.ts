@@ -2,7 +2,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { loadavg, tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -124,6 +124,8 @@ beforeAll(async () => {
     '  printf "%s\\n" \'{"passed":true,"target":"kanei_restore_drill_signals","row_count_mismatches":[],"database":{"tables":0},"documents":{"checked":0},"schema_preflight":{"ok":true},"rpo_seconds":0,"rto_seconds":0}\' > "$RESTORE_REPORT"',
     '  exit 0',
     'fi',
+    // p7/sigterm4 Low-3: FAKE_RESTORE_DEAF=always: it never hears TERM (nor does its sleep), so the stop waits its whole time
+    'if [ "${FAKE_RESTORE_DEAF:-}" = always ]; then trap "" TERM; echo $$ > "$FAKE_DIR/restore.pid"; : > "$FAKE_DIR/restore-started"; sleep 30; exit 0; fi',
     'deaf=${FAKE_RESTORE_DEAF:-}',
     'if [ "$deaf" = 1 ]; then trap "" TERM; fi',
     // FAKE_RESTORE_SPAWN_ON_TERM=1: at TERM it starts one more child and ends at once (a child forked after the stop listed the tree)
@@ -179,7 +181,7 @@ type Run = {
    * exists, and the exit code the script must end with when it is not the first signal's */
   script?: string;
   pathPrefix?: string;
-  second?: { afterFile: string; signal: NodeJS.Signals };
+  second?: { afterFile?: string; delayMs?: number; signal: NodeJS.Signals };
   expectCode?: number;
 };
 
@@ -233,7 +235,9 @@ async function runAndSignal(run: Run) {
   let stderr = '';
   const child = spawn(command, args, { cwd: repo, env: environmentFor(run, runDir, token), stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout.on('data', () => undefined);
-  child.stderr.on('data', chunk => { stderr += String(chunk); });
+  // p7/sigterm4 Low-3: when the stop wait's "still running after" line came (ms since the epoch), to time the stop wait itself
+  let stopLineAt = 0;
+  child.stderr.on('data', chunk => { stderr += String(chunk); if (!stopLineAt && stderr.includes('still running after')) stopLineAt = Date.now(); });
   let leftAtExit: string[] = [];
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => child.once('exit', (code, signal) => {
     // what of the run is still there at the very moment the script has ended (no grace: the stop waits for the tree)
@@ -248,10 +252,15 @@ async function runAndSignal(run: Run) {
     signalledAt = Date.now();
     child.kill(run.signal);
   }
-  if (run.second) {
+  if (run.second?.afterFile) {
     const marker = path.join(runDir, run.second.afterFile);
     for (let tenth = 0; tenth < 300 && !existsSync(marker) && child.exitCode === null; tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
     expect(existsSync(marker), `${run.name}: the second signal's moment came (${run.second.afterFile})`).toBe(true);
+    child.kill(run.second.signal);
+  } else if (run.second?.delayMs !== undefined) {
+    // p7/sigterm4 Low-3: the second signal a fixed time after the first (during the stop wait)
+    await new Promise(resolve => setTimeout(resolve, run.second!.delayMs));
+    expect(child.exitCode, `${run.name}: the script is still in its stop wait when the second signal is sent`).toBeNull();
     child.kill(run.second.signal);
   }
   const outcome = await Promise.race([exited, new Promise<null>(resolve => setTimeout(() => resolve(null), HUNG_AFTER_MS))]);
@@ -272,7 +281,8 @@ async function runAndSignal(run: Run) {
   const markers = new Set(await readdir(runDir));
   return {
     rmLog, markers,
-    hung: outcome === null, hungLeft, elapsedMs: endedAt - signalledAt, leftAtExit, stderr, trace, calls, killedBy: signal,
+    hung: outcome === null, hungLeft, elapsedMs: endedAt - signalledAt, stopLineMs: stopLineAt ? stopLineAt - signalledAt : null,
+    leftAtExit, stderr, trace, calls, killedBy: signal,
     code: signal ? 128 + ({ SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 } as Record<string, number>)[signal]! : code,
     newWorkFolders: workAfter.filter(name => !workBefore.includes(name))
   };
@@ -506,6 +516,35 @@ describe('a signal during the EXIT cleanup does not cut it short (p7/sigterm3 Lo
     const result = await runAndSignal(run);
     expect(result.rmLog, `${run.name}: the rm ran from its start to its end`).toEqual(['start restore', 'end restore']);
     expectStoppedCleanly(run, result);
+  }, 60_000);
+});
+
+describe('another signal during the stop wait keeps the first signal\'s code and adds no stop wait (p7/sigterm4 Low-3)', () => {
+  // p7-sigterm3-accept Low-3 (evidence/models/gap-drive.sh: TERM, then HUP 0.5 s later: rc 129, 4.5 s): the second signal's trap ran
+  // inside the first one's stop, with a stop wait of its own, and its code ended the run. The stop now records the other signals
+  // only. The stand-in restore proof never hears TERM, so the drill's stop waits its whole BACKUP_STOP_WAIT_SECONDS (2 s), names it
+  // on stderr once and then runs the cleanup (the drill database dropped, the work folder removed).
+  // The stop wait's stderr line comes about 2.1-2.4 s after the first signal with one wait; before, the second signal's own stop wait
+  // ended it, at the delay + 2 s (2.67 s for 0.5 s: too near to tell apart on a loaded machine, so the 1.5 s row pins the time: 3.7 s
+  // before, against the bound of 3 s = the 2 s wait + 1 s).
+  it.each([
+    ['SIGTERM', 'SIGHUP', 143, 500], ['SIGHUP', 'SIGTERM', 129, 500], ['SIGTERM', 'SIGINT', 143, 500], ['SIGTERM', 'SIGHUP', 143, 1500]
+  ] as const)('%s while the restore proof runs and %s later: exit %s, one stop wait, the cleanup ran (second signal after %s ms)', async (first, second, code, delayMs) => {
+    const run: Run = {
+      name: `stop-wait-second-${first}-${second}-${delayMs}`, target: 'drill', signal: first, afterFile: 'restore-started',
+      second: { delayMs, signal: second }, env: { FAKE_RESTORE_DEAF: 'always', BACKUP_STOP_WAIT_SECONDS: '2' }
+    };
+    const result = await runAndSignal(run);
+    expect(result.hung, `${run.name}: the script ended by itself`).toBe(false);
+    expect(result.killedBy, `${run.name}: the script exited through its trap`).toBeNull();
+    console.info(`${run.name}: signal to the stop wait's line ${result.stopLineMs} ms, to the end ${result.elapsedMs} ms, load ${loadavg()[0]!.toFixed(2)}`);
+    expect(result.code, `${run.name}: the first signal's code`).toBe(code);
+    const waits = result.stderr.match(/restore drill process tree \(children and descendants\) still running after 2s/g) ?? [];
+    expect(waits, `${run.name}: one stop wait, not one more for the second signal`).toHaveLength(1);
+    expect(result.stopLineMs, `${run.name}: the stop wait ended 2 s after the first signal (+1 s), not 2 s after the second`).toBeLessThan(3_000);
+    expect(result.elapsedMs, `${run.name}: from the first signal to the end: one stop wait and the cleanup`).toBeLessThan(3_500);
+    expect(result.calls.filter(line => line.startsWith('dropdb ')), `${run.name}: the reset and the cleanup's dropdb`).toHaveLength(2);
+    expect(result.newWorkFolders, `${run.name}: the work folder was removed`).toEqual([]);
   }, 60_000);
 });
 

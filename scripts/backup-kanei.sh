@@ -179,7 +179,10 @@ cleanup_verify_database() {
 # job is being started (defer_signals / resume_signals) are the shared functions of scripts/lib/stop-tree.sh (sourced at the top).
 # p7/sigterm4 Low-2: no `exit` here: the cleanup is run at once (cleanup_once, scripts/lib/stop-tree.sh), so a signal that comes as
 # the script ends, before the EXIT trap has reached its first step, still gets the whole cleanup.
+# p7/sigterm4 Low-3: the first step records the other signals only (record_late_signals): the code and failure_reason stay the first
+# signal's, and a second signal during the stop wait no longer runs a stop of its own inside this one.
 on_signal() {
+  record_late_signals
   local code=$1 signal=$2
   failure_reason="terminated by ${signal}"
   stop_tree
