@@ -1263,7 +1263,14 @@ describe('backup and restore runtime operations', () => {
       return `${folder}:${process.env.PATH ?? ''}`;
     }
 
-    type Probe = { name: string; signal: NodeJS.Signals; dump: string; inject?: number; afterFile?: string; env?: Record<string, string> };
+    /**
+     * inject: the signal goes in at the inject-th call of injectCall (default setpgid) of the script's own process. traceSigaction: the
+     * trace also lists rt_sigaction (where bash sets a signal's handler: `trap`), so the moment a trap is put back can be found.
+     */
+    type Probe = {
+      name: string; signal: NodeJS.Signals; dump: string; inject?: number; afterFile?: string; env?: Record<string, string>;
+      injectCall?: 'setpgid' | 'rt_sigaction'; traceSigaction?: boolean;
+    };
 
     async function runSignalProbe(probe: Probe) {
       expect(await waitLockFree(40_000)).toBe(true); // start from a free lock, whatever the test before left
@@ -1275,7 +1282,8 @@ describe('backup and restore runtime operations', () => {
       const script = path.join(repo, 'scripts/backup-kanei.sh');
       const command = probe.inject ? await stracePath() : script;
       const args = probe.inject
-        ? ['-ttt', '-o', traceFile, '-e', 'trace=setpgid', '-e', `inject=setpgid:signal=${probe.signal}:when=${probe.inject}`, script]
+        ? ['-ttt', '-o', traceFile, '-e', probe.traceSigaction || probe.injectCall === 'rt_sigaction' ? 'trace=setpgid,rt_sigaction' : 'trace=setpgid',
+          '-s', '16', '-e', `inject=${probe.injectCall ?? 'setpgid'}:signal=${probe.signal}:when=${probe.inject}`, script]
         : [];
       let stderr = '';
       const child = spawn(command, args, {
@@ -1299,8 +1307,7 @@ describe('backup and restore runtime operations', () => {
       const endedAt = Date.now();
       // When the script has exited: one look. When it hung: the state at the deadline (shown in the failure message).
       const lockFreeAtExit = await lockIsFree();
-      const trace = probe.inject && existsSync(traceFile) ? await readFile(traceFile, 'utf8') : '';
-      if (probe.inject) {
+      const trace = probe.inject && existsSync(traceFile) ? await readFile(traceFile, 'utf8') : '';      if (probe.inject) {
         const injected = new RegExp(`^(\\d+\\.\\d+) --- ${probe.signal} \\{si_signo=${probe.signal}, si_code=SI_KERNEL\\} ---$`, 'm').exec(trace);
         if (injected) signalledAt = Math.round(Number(injected[1]) * 1000);
       }
@@ -1318,7 +1325,7 @@ describe('backup and restore runtime operations', () => {
       try { child.kill('SIGKILL'); } catch { /* gone */ }
       const { code, signal } = await exited;
       return {
-        hung, elapsedMs, lockFreeAtExit, leftPrograms, stderr, trace, primaryBefore, secondaryBefore,
+        hung, elapsedMs, lockFreeAtExit, leftPrograms, stderr, trace, primaryBefore, secondaryBefore, killedBy: signal,
         code: signal ? 128 + ({ SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 } as Record<string, number>)[signal]! : code
       };
     }
@@ -1369,6 +1376,73 @@ describe('backup and restore runtime operations', () => {
       expect(result.trace, `${moment}: the signal was injected`).toMatch(new RegExp(`--- ${signal} \\{si_signo=${signal}, si_code=SI_KERNEL\\} ---`));
       await expectStoppedCleanly(probe, result);
     }, 120_000);
+
+    /** The setpgid and rt_sigaction lines of a trace, in order (rt_sigaction: the signal it sets; setpgid: [child, group]). */
+    function traceCalls(trace: string) {
+      return [...trace.matchAll(/^\d+\.\d+ (setpgid|rt_sigaction)\((\w+), ([^,)]*)/gm)].map(match => ({ call: match[1]!, first: match[2]!, second: match[3]!, at: match.index! }));
+    }
+
+    /**
+     * The rt_sigaction (its number among the rt_sigaction calls, 1 = the first) with which bash first sets `signal` after the dump
+     * pipeline has started (the 3rd setpgid: gpg joins the group of pg_dump) and before the next job is started (the 4th setpgid).
+     * That is where resume_signals puts the traps back. null when there is none.
+     */
+    function firstSigactionAfterDumpStart(trace: string, signal: NodeJS.Signals): number | null {
+      const calls = traceCalls(trace);
+      let setpgids = 0;
+      let sigactions = 0;
+      for (const entry of calls) {
+        if (entry.call === 'setpgid') { setpgids += 1; if (setpgids > 3) return null; continue; }
+        sigactions += 1;
+        if (setpgids === 3 && entry.first === signal) return sigactions;
+      }
+      return null;
+    }
+
+    // p7/sigterm2 Low-1: resume_signals once began with `trap - TERM INT HUP` and only then put the saved traps back with `eval`. A
+    // signal between the two took bash's own action: the script died without on_signal (no stop of pg_dump and gpg, which run in
+    // their own groups; cleanup ran with status 0, so no failure record and no alert). The moment is the first rt_sigaction for that
+    // signal after the dump pipeline has started (where the traps are put back); its number is read from a trace of the same run
+    // shape (the baseline: a TERM at the 3rd setpgid, as inject 3 above), and the run that injects there asserts it was that call.
+    describe('a signal at the moment resume_signals puts the traps back after the dump pipeline has started (p7/sigterm2 Low-1)', () => {
+      let baseline = '';
+
+      beforeAll(async () => {
+        const probe: Probe = { name: 'resume-baseline', signal: 'SIGTERM', inject: 3, traceSigaction: true, dump: await paddedDump() };
+        const result = await runSignalProbe(probe);
+        await expectStoppedCleanly(probe, result);
+        baseline = result.trace;
+      }, 120_000);
+
+      it.each(['SIGTERM', 'SIGINT', 'SIGHUP'] as const)('%s there goes through on_signal: its code, no process, the lock free, the failure recorded', async (signal) => {
+        let when = firstSigactionAfterDumpStart(baseline, signal);
+        expect(when, `the baseline trace has an rt_sigaction(${signal}) after the 3rd setpgid`).not.toBeNull();
+        // The number of rt_sigaction calls before the dump is not the same in every run: bash sets and restores a SIGINT handler
+        // around a foreground wait only when the child has not ended yet (2 calls more or less per such wait). So a run that
+        // missed the target (its trace shows the target at another number) is not judged; the next run aims at the number that run
+        // showed. Only a run whose target is the very call the signal went in at is judged, and that is asserted below.
+        let probe: Probe = { name: `resume-window-${signal}`, signal, inject: when!, injectCall: 'rt_sigaction', dump: await paddedDump() };
+        let result = await runSignalProbe(probe);
+        const tried: string[] = [];
+        for (let attempt = 1; attempt < 8 && firstSigactionAfterDumpStart(result.trace, signal) !== when; attempt += 1) {
+          const seen = firstSigactionAfterDumpStart(result.trace, signal);
+          tried.push(`${when}->${seen ?? 'not reached'}`);
+          if (seen !== null) when = seen;
+          probe = { ...probe, inject: when! };
+          result = await runSignalProbe(probe);
+        }
+        // The signal went in at the call it was meant for: the when-th rt_sigaction is the one that sets this signal, after the 3rd
+        // setpgid and before a 4th, and the injected signal is the next line of the trace.
+        expect(firstSigactionAfterDumpStart(result.trace, signal), `${signal}: rt_sigaction ${when} of this run is the target call (missed runs: ${tried.join(', ') || 'none'})`).toBe(when);
+        const lines = result.trace.split('\n');
+        const sigactionLines = lines.map((text, index) => ({ text, index })).filter(({ text }) => /^\d+\.\d+ rt_sigaction\(/.test(text));
+        const target = sigactionLines[when! - 1];
+        expect(target?.text, `${signal}: call ${when} sets ${signal}`).toMatch(new RegExp(`^\\d+\\.\\d+ rt_sigaction\\(${signal}, `));
+        expect(lines[target!.index + 1], `${signal}: injected right after that call`).toMatch(new RegExp(`^\\d+\\.\\d+ --- ${signal} \\{si_signo=${signal}, si_code=SI_KERNEL\\} ---$`));
+        expect(result.killedBy, `${signal}: the script exited through its trap, it was not killed by the signal`).toBeNull();
+        await expectStoppedCleanly(probe, result);
+      }, 120_000);
+    });
 
     it('SIGTERM during the dump (a pg_dump that is running) stops it and its child, frees the lock, leaves nothing', async () => {
       const started = path.join(probeDir, 'busy-dump-started');

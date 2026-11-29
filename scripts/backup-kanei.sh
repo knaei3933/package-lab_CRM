@@ -273,9 +273,16 @@ defer_signals() {
   trap '(( deferred_signal = deferred_signal ? deferred_signal : 1 ))' HUP
 }
 
+# p7/sigterm2 Low-1: the saved traps are put back by `eval` alone, over the recording traps. A `trap - TERM INT HUP` first left a
+# short window in which a signal took bash's own action: the script died without on_signal (pg_dump and gpg, in their own groups,
+# ran on; cleanup ran with status 0, so no failure record and no alert). Now every moment has a trap. A signal that had no trap
+# before (none here: TERM, INT and HUP are all trapped above) gets its default back only after the eval.
 resume_signals() {
-  trap - TERM INT HUP
+  local name
   eval "$saved_signal_traps"
+  for name in TERM INT HUP; do
+    [[ $'\n'"$saved_signal_traps"$'\n' == *" SIG${name}"$'\n'* ]] || trap - "$name"
+  done
   if (( deferred_signal != 0 )); then
     kill -s "$deferred_signal" "$$"
   fi
