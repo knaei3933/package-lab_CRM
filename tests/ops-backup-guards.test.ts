@@ -355,6 +355,9 @@ describe('backup lock files', () => {
       expect(line, `says ${words}`).toContain(words);
     }
     expect(line, 'no longer says it is not a wrong keyring').not.toContain('とは読まない');
+    // fix9 L-3 (ii): each rc is tied to its stage (accept9 O5 swapped them and the word checks above still passed)
+    expect(line, 'database stage: pipefail gives pg_restore\'s 1').toContain('database の段で断ると `pipefail` で `pg_restore` の 1');
+    expect(line, 'manifest stage: gpg\'s 2').toContain('manifest の段で断ると gpg の 2');
     const restore = readFileSync(path.join(path.dirname(script), 'restore-verification.sh'), 'utf8').split('\n');
     expect(restore, 'the restore proof runs with pipefail').toContain('set -euo pipefail');
     const database = restore.findIndex(text => /^gpg --no-options .*--pinentry-mode error .*--decrypt "\$BACKUP_DATABASE_GPG" \\$/.test(text));
@@ -387,13 +390,31 @@ describe('backup lock files', () => {
   });
 
   // fix8 decision 1 (a): the strace tests below fail without strace, so CI installs it before the full vitest run.
+  // fix9 L-3 (i): the order of lines in the file was not enough (accept9 O3: the step moved to another job before `verify`;
+  // O6: the step given `if: ${{ false }}`). The job that runs vitest is cut out of the file (no YAML reader is added), and in
+  // that job's steps the strace step must come before the vitest step and carry no `if:` (neither the step nor the job).
   it('installs strace in CI before the vitest run, for the strace tests (fix8 decision 1)', () => {
-    const steps = readFileSync(path.join(process.cwd(), '.github/workflows/ci.yml'), 'utf8').split('\n');
-    const install = steps.findIndex(text => /^\s*run: .*\bapt-get install -y strace\b/.test(text) && !/^\s*#/.test(text));
-    const vitest = steps.findIndex(text => /^\s*- run: npx vitest run\b/.test(text));
-    expect(install, 'a CI step that runs apt-get install -y strace').toBeGreaterThanOrEqual(0);
-    expect(vitest, 'the CI vitest step').toBeGreaterThanOrEqual(0);
-    expect(install, 'strace is installed before vitest runs').toBeLessThan(vitest);
+    const lines = readFileSync(path.join(process.cwd(), '.github/workflows/ci.yml'), 'utf8').split('\n');
+    const code = (text: string) => !/^\s*#/.test(text);
+    const jobsAt = lines.findIndex(text => /^jobs:\s*$/.test(text));
+    expect(jobsAt, 'the jobs: map').toBeGreaterThanOrEqual(0);
+    const jobHeads = lines.map((text, index) => ({ text, index })).filter(({ text, index }) => index > jobsAt && /^ {2}[A-Za-z0-9_-]+:\s*$/.test(text));
+    const jobs = jobHeads.map(({ text, index }, at) => ({ name: text.trim().slice(0, -1), lines: lines.slice(index, jobHeads[at + 1]?.index ?? lines.length) }));
+    const vitestJobs = jobs.filter(job => job.lines.some(text => code(text) && /^\s*- run: npx vitest run\b/.test(text)));
+    expect(vitestJobs.map(job => job.name), 'exactly one job runs vitest').toHaveLength(1);
+    const job = vitestJobs[0]!;
+    const stepsAt = job.lines.findIndex(text => /^ {4}steps:\s*$/.test(text));
+    expect(stepsAt, 'that job has steps').toBeGreaterThan(0);
+    expect(job.lines.slice(1, stepsAt).filter(text => code(text) && /^ {4}if:/.test(text)), 'the job itself has no if:').toEqual([]);
+    const stepLines = job.lines.slice(stepsAt + 1);
+    const stepHeads = stepLines.map((text, index) => ({ text, index })).filter(({ text }) => /^ {6}- /.test(text));
+    const steps = stepHeads.map(({ index }, at) => stepLines.slice(index, stepHeads[at + 1]?.index ?? stepLines.length).filter(code));
+    const install = steps.findIndex(step => step.some(text => /^\s*(- )?run: .*\bapt-get install -y strace\b/.test(text)));
+    const vitest = steps.findIndex(step => step.some(text => /^\s*- run: npx vitest run\b/.test(text)));
+    expect(install, `a step of the ${job.name} job that runs apt-get install -y strace`).toBeGreaterThanOrEqual(0);
+    expect(vitest, 'the vitest step').toBeGreaterThanOrEqual(0);
+    expect(install, 'strace is installed before vitest runs, in the same job').toBeLessThan(vitest);
+    expect(steps[install]!.filter(text => /^\s*(- )?if:/.test(text)), 'the strace step has no if: (it is never skipped)').toEqual([]);
     expect(readFileSync(path.join(process.cwd(), 'tests/ops-backup-guards.test.ts'), 'utf8'), 'the strace tests still fail (not skip) without strace')
       .toContain('strace is required for this test');
   });
