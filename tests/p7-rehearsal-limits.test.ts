@@ -11,7 +11,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { LABEL_MAX, LABEL_MIN, LABEL_PATTERN, TMPDIR_MAX } from './p7-rehearsal-limits.js';
+import { LABEL_MAX, LABEL_MIN, LABEL_PATTERN, TMPDIR_MAX, tmpdirTooLong } from './p7-rehearsal-limits.js';
 
 /** The same tables as tests/p7-rehearsal-guard.check.ts (3 allowed labels, 11 refused ones). */
 const allowedCharacters = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -68,8 +68,9 @@ describe('the rehearsal label limits (tests/p7-rehearsal-limits.ts) in the ordin
   it('the REHEARSAL_TMPDIR boundary: a 40-character absolute path is within the limit, 41 is past it', () => {
     const tmpAtMax = `/${'r'.repeat(TMPDIR_MAX - 1)}`;
     expect(tmpAtMax).toHaveLength(40);
-    // The same comparison as the two .check.ts files: refused when `length > TMPDIR_MAX`.
-    expect(tmpAtMax.length > TMPDIR_MAX).toBe(false);
-    expect(`${tmpAtMax}r`.length > TMPDIR_MAX).toBe(true);
+    // p7-lowfix-accept1 L-2: the comparison the two .check.ts files call (tmpdirTooLong), not a copy of it.
+    expect(tmpdirTooLong(tmpAtMax)).toBe(false);
+    expect(tmpdirTooLong(`${tmpAtMax}r`)).toBe(true);
+    expect(tmpdirTooLong('/rh')).toBe(false);
   });
 });

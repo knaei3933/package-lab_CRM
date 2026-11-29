@@ -26,7 +26,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { DATE_PATTERN, LABEL_MAX, LABEL_MIN, LABEL_PATTERN, TMPDIR_MAX } from './p7-rehearsal-limits.js';
+import { DATE_PATTERN, LABEL_MAX, LABEL_MIN, LABEL_PATTERN, TMPDIR_MAX, tmpdirTooLong } from './p7-rehearsal-limits.js';
 
 const execFileAsync = promisify(execFile);
 const rehearsalLabel = process.env.REHEARSAL_DB_LABEL ?? 'p7rh';
@@ -46,7 +46,7 @@ const NAMES = {
 } as const;
 const ALL = Object.values(NAMES);
 const tmpRoot = process.env.REHEARSAL_TMPDIR;
-if (typeof tmpRoot !== 'string' || !path.isAbsolute(tmpRoot) || tmpRoot.length > TMPDIR_MAX) {
+if (typeof tmpRoot !== 'string' || !path.isAbsolute(tmpRoot) || tmpdirTooLong(tmpRoot)) {
   throw new Error(`REHEARSAL_TMPDIR: an absolute private directory, at most ${TMPDIR_MAX} characters`);
 }
 

@@ -11,6 +11,13 @@ export const LABEL_MIN = 2;
 export const LABEL_MAX = 16;
 /** gpg-agent and tsx put sockets under REHEARSAL_TMPDIR; Unix socket paths are short. */
 export const TMPDIR_MAX = 40;
+/**
+ * p7-lowfix-accept1 L-2: the one REHEARSAL_TMPDIR length comparison, called by both .check.ts files and
+ * by tests/p7-rehearsal-limits.test.ts, so the ordinary run checks the comparison the rehearsal uses.
+ */
+export function tmpdirTooLong(tmpdir: string): boolean {
+  return tmpdir.length > TMPDIR_MAX;
+}
 
 export const LABEL_PATTERN = new RegExp(`^[a-z0-9]{${LABEL_MIN},${LABEL_MAX}}$`);
 export const DATE_PATTERN = /^[0-9]{8}$/;
