@@ -519,6 +519,29 @@ describe('a signal during the EXIT cleanup does not cut it short (p7/sigterm3 Lo
   }, 60_000);
 });
 
+describe('the drill database drop of the cleanup is bounded (p7/sigterm4 Low-4)', () => {
+  // p7-sigterm3-accept Y4: the drill's cleanup dropdb without its bound left every test passing. A drill that passed, whose cleanup
+  // dropdb takes 30 s (it ignores TERM, as everything the cleanup starts): with BACKUP_DROPDB_TIMEOUT_SECONDS=1 the drill names it
+  // on stderr after 1 s, removes its work folder and ends with 0 (without the bound it would wait the 30 s).
+  it('a cleanup dropdb that does not end: named after 1 s and left, the work folder removed, exit 0, long before the dropdb ends', async () => {
+    const run: Run = {
+      name: 'drill-dropdb-bound', target: 'drill', signal: 'SIGTERM', pathPrefix: rmBin,
+      env: { FAKE_RESTORE_QUICK: 'pass', FAKE_DROPDB_CLEANUP_SLEEP: '30', BACKUP_DROPDB_TIMEOUT_SECONDS: '1' }
+    };
+    const began = Date.now();
+    const result = await runAndSignal(run);
+    const tookMs = Date.now() - began;
+    expect(result.hung, `${run.name}: the drill ended by itself (it did not wait for the dropdb)`).toBe(false);
+    expect(result.code, `${run.name}: the drill passed`).toBe(0);
+    expect(result.markers.has('dropdb-cleanup-started'), `${run.name}: the cleanup's dropdb started`).toBe(true);
+    expect(result.markers.has('dropdb-cleanup-ended'), `${run.name}: and had not ended when the drill did`).toBe(false);
+    expect(result.stderr).toMatch(/restore drill database cleanup \(dropdb\) still running after 1s \(pid \d+\); it was left running/);
+    expect(result.rmLog, `${run.name}: the work folder was removed after it`).toEqual(['start drill', 'end drill']);
+    expect(result.newWorkFolders).toEqual([]);
+    expect(tookMs, `${run.name}: the whole run, far below the dropdb's 30 s`).toBeLessThan(15_000);
+  }, 60_000);
+});
+
 describe('another signal during the stop wait keeps the first signal\'s code and adds no stop wait (p7/sigterm4 Low-3)', () => {
   // p7-sigterm3-accept Low-3 (evidence/models/gap-drive.sh: TERM, then HUP 0.5 s later: rc 129, 4.5 s): the second signal's trap ran
   // inside the first one's stop, with a stop wait of its own, and its code ended the run. The stop now records the other signals

@@ -78,6 +78,7 @@ proc_fields() {
   proc_state=${fields[0]-}
   proc_ppid=${fields[1]-}
   proc_pgrp=${fields[2]-}
+  proc_session=${fields[3]-}
   proc_start=${fields[19]-}
   [[ "$proc_ppid" =~ ^[0-9]+$ && "$proc_start" =~ ^[0-9]+$ ]]
 }
@@ -119,15 +120,23 @@ drop_job_group() {
 # Every descendant of $1 is appended to stop_pids as "pid:starttime" (shell builtins only: no helper process joins the tree), and
 # then every other process of a group in stop_groups (this script's running jobs: set -m gave each a group of its own), as long as
 # that group is still the job's (see stop_group_anchors above).
+# p7/sigterm4 Low-4: a group member is taken only when it is in this script's own session too (the session field of
+# /proc/<pid>/stat). A job started with set -m is always in the script's session (setpgid does not change it); a group of another
+# session with the same number (its number freed and taken again by a setsid process while the 2 s grace still runs) is not the
+# job's, and nothing of it is listed or signalled.
 collect_descendants() {
   local -A children=() listed=() found=()
-  local entry pid proc_state proc_ppid proc_pgrp proc_start child queue head=0 group anchor ours seen stop_now_cs
+  local entry pid proc_state proc_ppid proc_pgrp proc_session proc_start child queue head=0 group anchor ours seen stop_now_cs own_session
   local groups=" ${stop_groups[*]-} "
+  own_session=
+  if proc_fields "$$"; then own_session=$proc_session; fi
   for entry in /proc/[0-9]*/stat; do
     pid=${entry#/proc/}; pid=${pid%/stat}
     proc_fields "$pid" || continue
     children[$proc_ppid]+="$pid:$proc_start "
-    if [[ "$groups" == *" $proc_pgrp "* && "$pid" != "$$" ]]; then found[$proc_pgrp]+="$pid:$proc_start "; fi
+    if [[ "$groups" == *" $proc_pgrp "* && "$pid" != "$$" && -n "$own_session" && "$proc_session" == "$own_session" ]]; then
+      found[$proc_pgrp]+="$pid:$proc_start "
+    fi
   done
   queue=("$1")
   while (( head < ${#queue[@]} )); do

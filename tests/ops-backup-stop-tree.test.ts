@@ -499,6 +499,151 @@ describe('a cleanup step left running past its limit holds no run lock (p7/sigte
   });
 });
 
+describe('the 2 s grace of a remembered group, its anchors and its session (p7/sigterm4 Low-4)', () => {
+  // A "reborn" group (p7-sigterm3-accept evidence/models/grace-hole.sh): its leader has ended and only a member is left, outside the
+  // tree. The remembered state is written by hand as if the group had been a job's: an anchor that no longer runs, a leader with
+  // another start time, last seen <age> ago (1/100 s). The member is this harness's own sleep, stopped by its pid at the end.
+  const rebornGroup = (name: string, shape: 'setsid' | 'job', age: number) => harness(name, [
+    'pidfile="${0%.sh}.member"',
+    shape === 'setsid'
+      // another session (setsid): the group id is the session id
+      ? 'setsid sh -c \'sleep "$1" >/dev/null 2>&1 & echo $! > "$2"; exit 0\' sh "$dur" "$pidfile"'
+      // this harness's session: a job (set -m) whose leader starts the member and ends
+      : 'set -m; ( sleep $dur >/dev/null 2>&1 & echo $! > "$pidfile"; exit 0 ) & set +m',
+    'for i in $(seq 1 30); do [[ -s "$pidfile" ]] && break; sleep 0.1; done',
+    'member=$(cat "$pidfile")',
+    'sleep 0.3',
+    'f=($(sed "s/.*) //" "/proc/$member/stat"))',
+    'g=${f[2]}; s=${f[3]}',
+    'own=($(sed "s/.*) //" "/proc/$$/stat"))',
+    'echo "same session: $([[ "$s" == "${own[3]}" ]] && echo yes || echo no); leader alive: $([[ -e /proc/$g ]] && echo yes || echo no)"',
+    'up=$(cut -d" " -f1 /proc/uptime); now=${up/./}',
+    'stop_groups=("$g")',
+    'stop_group_anchors[$g]="$g:1"',
+    'stop_group_leader[$g]=1',
+    `stop_group_seen[$g]=$(( now - ${age} ))`,
+    'stop_pids=()',
+    'collect_descendants "$$"',
+    'listed=no; for e in "${stop_pids[@]}"; do [[ "${e%%:*}" == "$member" ]] && listed=yes; done',
+    'echo "member listed: $listed"',
+    'BACKUP_STOP_WAIT_SECONDS=1 stop_tree 2>/dev/null',
+    'sleep 0.3',
+    'if [[ -e /proc/$member && "$(tr "\\0" " " < "/proc/$member/cmdline")" == "sleep $dur " ]]; then echo "member: running"; kill "$member"; else echo "member: STOPPED"; fi',
+    'true'
+  ]);
+
+  it('a group of another session is never taken for the job\'s, even inside the grace: its member is neither listed nor signalled', async () => {
+    const stdout = await run(await rebornGroup('grace-other-session', 'setsid', 0));
+    expect(stdout).toContain('same session: no; leader alive: no');
+    expect(stdout).toContain('member listed: no');
+    expect(stdout).toContain('member: running');
+  });
+
+  it.each([
+    [50, 'yes'], [150, 'yes'], [250, 'no'], [30000, 'no']
+  ] as const)('a group of this session whose anchors have ended, last seen %s/100 s ago: listed (and stopped) %s — the grace is 2 s', async (age, listed) => {
+    const stdout = await run(await rebornGroup(`grace-age-${age}`, 'job', age));
+    expect(stdout).toContain('same session: yes; leader alive: no');
+    expect(stdout).toContain(`member listed: ${listed}`);
+    expect(stdout).toContain(listed === 'yes' ? 'member: STOPPED' : 'member: running');
+  });
+
+  // G3: the grace runs from the last time an anchor was seen, not from when the group was remembered. A job that, 1.9 s after it
+  // started, forks a member and ends: looked at 1.5 s in (the anchors seen then), the member is in the grace at 2.8 s (1.3 s after),
+  // though 2.8 s have gone by since the group was remembered.
+  it('the grace runs from the last look that saw an anchor (a member forked as the job ends, 1.3 s after that look, is stopped)', async () => {
+    const file = await harness('grace-refresh', [
+      'pidfile="${0%.sh}.member"',
+      'set -m',
+      '( sleep 1.9; sleep $dur >/dev/null 2>&1 & echo $! > "$pidfile"; exit 0 ) >/dev/null 2>&1 & job=$!',
+      'set +m',
+      'remember_job_group "$job"',
+      'sleep 1.5',
+      'stop_pids=()',
+      'collect_descendants "$$"',
+      'echo "first look: ${#stop_pids[@]} listed"',
+      'for i in $(seq 1 40); do [[ -s "$pidfile" ]] && break; sleep 0.05; done',
+      'member=$(cat "$pidfile")',
+      'wait "$job" 2>/dev/null',
+      '# about 2.8 s since the group was remembered, 1.3 s since the first look',
+      'sleep 0.9',
+      'stop_pids=()',
+      'collect_descendants "$$"',
+      'listed=no; for e in "${stop_pids[@]}"; do [[ "${e%%:*}" == "$member" ]] && listed=yes; done',
+      'echo "member listed: $listed"',
+      'kill "$member" 2>/dev/null',
+      'true'
+    ]);
+    const stdout = await run(file);
+    expect(stdout).toMatch(/first look: [1-9]\d* listed/);
+    expect(stdout).toContain('member listed: yes');
+  });
+
+  // G4: a pipeline's job pid ($!) is its LAST member; the group's leader is the first. The leader is an anchor too: while it runs,
+  // the group is the job's however long ago the last member ended. Here the last member ends at 0.5 s, the leader runs on with a
+  // process it double-forked (outside the tree), and the first look is 2.6 s in.
+  it('a pipeline whose last member has ended is still the job\'s while its first member (the leader) runs', async () => {
+    const file = await harness('leader-anchor', [
+      'pidfile="${0%.sh}.orphan"',
+      'set -m',
+      'sh -c \'( sleep "$1" >/dev/null 2>&1 & echo $! > "$2" ); exec sleep "$1"\' sh "$dur" "$pidfile" | sleep 0.5 &',
+      'last=$!',
+      'set +m',
+      'remember_job_group "$last"',
+      'for i in $(seq 1 30); do [[ -s "$pidfile" ]] && break; sleep 0.1; done',
+      'orphan=$(cat "$pidfile")',
+      'leader=$(cut -d" " -f5 "/proc/$orphan/stat")',
+      'echo "leader is not the job pid: $([[ "$leader" != "$last" ]] && echo yes || echo no)"',
+      'sleep 2.6',
+      'kill -0 "$last" 2>/dev/null && echo "last member: RUNNING" || echo "last member: ended"',
+      'stop_pids=()',
+      'collect_descendants "$$"',
+      'listed=no; for e in "${stop_pids[@]}"; do [[ "${e%%:*}" == "$orphan" ]] && listed=yes; done',
+      'echo "orphan listed: $listed"',
+      'kill "$orphan" "$leader" 2>/dev/null; wait 2>/dev/null',
+      'true'
+    ]);
+    const stdout = await run(file);
+    expect(stdout).toContain('leader is not the job pid: yes');
+    expect(stdout).toContain('last member: ended');
+    expect(stdout).toContain('orphan listed: yes');
+  });
+
+  // Y5: backup-kanei.sh close_snapshot (cut out of the script) with a holder that does not end at the end of its stdin (a query that
+  // hangs) but ends at TERM: after BACKUP_SNAPSHOT_CLOSE_TIMEOUT_SECONDS (1 s here) it gets TERM and close_snapshot returns.
+  it('close_snapshot: a holder that does not end when its stdin closes gets TERM after the limit, and close_snapshot returns', async () => {
+    const backup = process.env.BACKUP_SCRIPT ?? path.join(process.cwd(), 'scripts/backup-kanei.sh');
+    const file = await harness('snapshot-bound', [
+      'eval "$(awk \'/^close_snapshot\\(\\) \\{/,/^\\}/\' "${BACKUP_SCRIPT:?}")"',
+      'declare -F close_snapshot >/dev/null && echo "function: close_snapshot"',
+      'snapshot_close_timeout_seconds=1',
+      'set -m',
+      'coproc SNAP { exec sleep $dur >/dev/null 2>&1; }',
+      'set +m',
+      'holder=$SNAP_PID',
+      'snapshot_pid=$SNAP_PID snapshot_in=${SNAP[1]}',
+      'remember_job_group "$snapshot_pid"',
+      'sleep 0.2',
+      'begin=$(date +%s%N)',
+      'close_snapshot 2> "${0%.sh}.err"',
+      'echo "close ms=$(( ($(date +%s%N) - begin) / 1000000 ))"',
+      'echo "holder pid: $holder"',
+      'kill -0 "$holder" 2>/dev/null && echo "holder: RUNNING" || echo "holder: ended"',
+      'kill -0 "$holder" 2>/dev/null && builtin kill "$holder"',
+      'echo "snapshot_pid after: [${snapshot_pid}] groups: ${#stop_groups[@]}"',
+      'true'
+    ]);
+    const stdout = await run(file, { BACKUP_SCRIPT: backup });
+    expect(stdout).toContain('function: close_snapshot');
+    expect(stdout).toMatch(/holder pid: \d+/);
+    const ms = Number(/close ms=(\d+)/.exec(stdout)?.[1]);
+    expect(ms).toBeGreaterThanOrEqual(900);
+    expect(ms, 'the limit (1 s), then the TERM ends the holder at once').toBeLessThan(3_000);
+    expect(stdout).toContain('holder: ended');
+    expect(stdout).toContain('snapshot_pid after: [] groups: 0');
+  });
+});
+
 describe('the limits of the bounded cleanup steps are operator settings, checked before use (p7/sigterm4 Low-4)', () => {
   // limit_seconds reads BACKUP_DROPDB_TIMEOUT_SECONDS, BACKUP_ALERT_TIMEOUT_SECONDS and BACKUP_SNAPSHOT_CLOSE_TIMEOUT_SECONDS: whole
   // seconds 1-3600 are taken as given (leading zeros as decimal), unset / empty gives the default, anything else the default and one
