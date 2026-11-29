@@ -284,6 +284,37 @@ describe('a remembered job group is the job\'s only while it is the same group (
   });
 });
 
+describe('a step of an EXIT cleanup ends in bounded time (p7/sigterm3 Low-3)', () => {
+  // The cleanups ignore TERM, INT and HUP (and so does what they start), so a step that waits on something outside is bounded instead:
+  // run_bounded returns 124 when the time is up, names the step on stderr and leaves it running (no KILL, as for the stop wait).
+  it('run_bounded: a step past its time returns 124 at once, is named on stderr and left running; a quick one gives its own status', async () => {
+    const file = await harness('bounded', [
+      'pidfile="${0%.sh}.pid"',
+      'trap \'\' TERM INT HUP',
+      'begin=$(date +%s%N)',
+      'run_bounded 1 "probe step" sh -c \'echo $$ > "$1"; exec sleep "$2"\' sh "$pidfile" "$dur" 2> "${0%.sh}.err"',
+      'rc=$?',
+      'echo "slow rc=$rc ms=$(( ($(date +%s%N) - begin) / 1000000 ))"',
+      'echo "slow stderr: $(cat "${0%.sh}.err")"',
+      'left=$(cat "$pidfile")',
+      'kill -0 "$left" 2>/dev/null && echo "slow step: left running" || echo "slow step: gone"',
+      'kill -0 "$left" 2>/dev/null && [[ "$(tr "\\0" " " < "/proc/$left/cmdline")" == "sleep $dur " ]] && builtin kill -KILL "$left"',
+      'run_bounded 5 "quick step" sh -c "exit 7"',
+      'echo "quick rc=$?"',
+      'wait 2>/dev/null',
+      'true'
+    ]);
+    const stdout = await run(file);
+    const slow = /slow rc=(\d+) ms=(\d+)/.exec(stdout);
+    expect(slow?.[1]).toBe('124');
+    expect(Number(slow?.[2])).toBeGreaterThanOrEqual(900);
+    expect(Number(slow?.[2])).toBeLessThan(3_000);
+    expect(stdout).toMatch(/slow stderr: probe step still running after 1s \(pid \d+\); it was left running/);
+    expect(stdout).toContain('slow step: left running');
+    expect(stdout).toContain('quick rc=7');
+  });
+});
+
 describe('backup-kanei.sh without the shared stop functions (p7/sigterm3 Low-1)', () => {
   // The script alone in a folder (scripts/lib/ not installed next to it), and a link to the real script from another folder (the
   // lib is looked for next to the link, as for run-restore-drill.sh and restore-verification.sh): refused with a code that is not 0,

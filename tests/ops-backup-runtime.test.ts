@@ -1274,6 +1274,8 @@ describe('backup and restore runtime operations', () => {
     type Probe = {
       name: string; signal: NodeJS.Signals; dump: string; inject?: number; afterFile?: string; env?: Record<string, string>;
       injectCall?: 'setpgid' | 'rt_sigaction'; traceSigaction?: boolean;
+      /** p7/sigterm3 Low-3: a second signal, sent once this file exists (during the EXIT cleanup) */
+      second?: { afterFile: string; signal: NodeJS.Signals };
     };
 
     async function runSignalProbe(probe: Probe) {
@@ -1304,6 +1306,11 @@ describe('backup and restore runtime operations', () => {
         expect(existsSync(probe.afterFile), `${probe.name}: the stand-in started`).toBe(true);
         signalledAt = Date.now();
         child.kill(probe.signal);
+      }
+      if (probe.second) {
+        for (let tenth = 0; tenth < 300 && !existsSync(probe.second.afterFile) && child.exitCode === null; tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
+        expect(existsSync(probe.second.afterFile), `${probe.name}: the second signal's moment came`).toBe(true);
+        child.kill(probe.second.signal);
       }
       // An injected signal comes a few seconds after the start (at the dump), so that run gets 15 s more to get there.
       const deadlineMs = probe.inject ? HUNG_AFTER_MS + 15_000 : HUNG_AFTER_MS;
@@ -1553,6 +1560,44 @@ describe('backup and restore runtime operations', () => {
       ]);
       const probe: Probe = { name: 'fork-at-term', signal: 'SIGTERM', dump, afterFile: started };
       await expectStoppedCleanly(probe, await runSignalProbe(probe));
+    }, 120_000);
+
+    // p7/sigterm3 Low-3: a second signal while the EXIT cleanup drops the verification database (a dropdb that takes 2 s, then the real
+    // one). Before, on_signal ran once that dropdb was over and exited inside the cleanup: the failure record, the removal of the work
+    // folder and the alert were skipped, and the code was the second signal's. Now the cleanup ignores it: the code and the failure
+    // reason are the first signal's, the database is dropped, the work folder removed, the alert sent once.
+    it.each(['SIGHUP', 'SIGTERM', 'SIGINT'] as const)('a TERM during the restore proof, then %s during the cleanup\'s dropdb: 143, the cleanup runs to its end', async (second) => {
+      const started = path.join(probeDir, `cleanup-${second}-restore-started`);
+      const dropStarted = path.join(probeDir, `cleanup-${second}-dropdb-started`);
+      const dropCalls = path.join(probeDir, `cleanup-${second}-dropdb-calls`);
+      await rm(dropStarted, { force: true });
+      await rm(dropCalls, { force: true });
+      const restore = await writeProbeFile(`cleanup-${second}-restore.sh`, [
+        '#!/bin/sh',
+        'sleep 30 &',
+        `: > ${JSON.stringify(started)}`,
+        'wait',
+        'exit 0'
+      ]);
+      const realDropdb = (await execFileAsync('sh', ['-c', 'command -v dropdb'])).stdout.trim();
+      const folder = path.join(probeDir, `cleanup-${second}-bin`);
+      await mkdir(folder, { recursive: true, mode: 0o700 });
+      // the second dropdb of the run is the cleanup's (the first resets the verification database before createdb)
+      await writeFile(path.join(folder, 'dropdb'), [
+        '#!/bin/sh',
+        `echo call >> ${JSON.stringify(dropCalls)}`,
+        `if [ "$(wc -l < ${JSON.stringify(dropCalls)})" -ge 2 ]; then : > ${JSON.stringify(dropStarted)}; sleep 2; fi`,
+        `exec ${JSON.stringify(realDropdb)} "$@"`
+      ].join('\n') + '\n', { mode: 0o700 });
+      const alerts = await failedAlertCount();
+      const probe: Probe = {
+        name: `cleanup-second-${second}`, signal: 'SIGTERM', dump: realDump, afterFile: started, second: { afterFile: dropStarted, signal: second },
+        env: { BACKUP_RESTORE_SCRIPT: restore, PATH: `${folder}:${process.env.PATH ?? ''}` }
+      };
+      const result = await runSignalProbe(probe);
+      expect(result.killedBy, `${probe.name}: the script exited through its trap`).toBeNull();
+      await expectStoppedCleanly(probe, result);
+      expect(await failedAlertCount() - alerts, `${probe.name}: the failure alert was sent once`).toBe(1);
     }, 120_000);
   });
 

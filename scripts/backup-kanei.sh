@@ -116,24 +116,37 @@ JS
   atomic_state "$state_dir/last-attempt.json" "$failure_tmp"
 }
 
+run_alert_command() {
+  printf '%s\n%s\n' "$1" "$2" | bash -c -- "$BACKUP_ALERT_CMD" 9>&- 8>&-
+}
+
+# p7/sigterm3 Low-3: the alert command is bounded (30 s, run_bounded): it runs mostly in the EXIT cleanup, which ignores TERM (and so
+# does the command it starts), and an alert that hangs (a mail relay that does not answer) must not keep the run for ever.
 send_alert() {
   local subject=$1 body=$2
   [[ -n "${BACKUP_ALERT_CMD:-}" ]] || return 0
-  if printf '%s\n%s\n' "$subject" "$body" | bash -c -- "$BACKUP_ALERT_CMD" 9>&- 8>&-; then
+  if run_bounded 30 'backup alert command' run_alert_command "$subject" "$body" 9>&- 8>&-; then
     alert_sent=true
   else
     echo 'backup alert command failed; state and operator log still record the result' >&2
   fi
 }
 
-cleanup_verify_database() {
-  [[ -n "$verify_database" && "$verify_database_created" == true ]] || return 0
+drop_verify_database() {
   env PGHOST="$verify_host" PGPORT="$verify_port" \
     PGUSER="$verify_user" PGDATABASE="${BACKUP_VERIFY_ADMIN_DATABASE:-postgres}" \
     PGPASSWORD="$verify_password" \
     PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
     dropdb -w --force --if-exists "$verify_database" 9>&- 8>&- \
-      >/dev/null 2>&1 || echo 'isolated verification database cleanup failed; inspect PostgreSQL' >&2
+      >/dev/null 2>&1
+}
+
+# p7/sigterm3 Low-3: bounded (60 s, scripts/lib/stop-tree.sh run_bounded; the cleanup ignores TERM, so a dropdb that hangs would
+# otherwise keep the run, and its lock, for ever). The child holds no lock fd (9>&- 8>&-), so one left running does not block the next run.
+cleanup_verify_database() {
+  [[ -n "$verify_database" && "$verify_database_created" == true ]] || return 0
+  run_bounded 60 'isolated verification database cleanup (dropdb)' drop_verify_database 9>&- 8>&- \
+    || echo 'isolated verification database cleanup failed; inspect PostgreSQL' >&2
 }
 
 # The stop itself (stop_tree: TERM to the whole tree and to the processes of this script's running jobs' groups, TERM again every
@@ -153,14 +166,27 @@ close_snapshot() {
     snapshot_in=
   fi
   if [[ -n "$snapshot_pid" ]]; then
-    wait "$snapshot_pid" 2>/dev/null
+    # p7/sigterm3 Low-3: bounded. It ends once it has read the end of its stdin, but one stuck in a query (or connecting) would not:
+    # 30 s, then one TERM (the stop's signal) and 5 s more; still running then, it is named on stderr and left (no KILL).
+    if ! wait_bounded "$snapshot_pid" 30 && kill -0 "$snapshot_pid" 2>/dev/null; then
+      kill -TERM "$snapshot_pid" 2>/dev/null || true
+      if ! wait_bounded "$snapshot_pid" 5 && kill -0 "$snapshot_pid" 2>/dev/null; then
+        echo "source snapshot holder still running 5s after TERM (pid ${snapshot_pid}); it was left running" >&2
+      fi
+    fi
     forget_job_group "$snapshot_pid"
     snapshot_pid=
   fi
 }
 
+# p7/sigterm3 Low-3: the cleanup ignores TERM, INT and HUP from its first step on (`trap ''`, inherited by what it starts). Before, a
+# second signal during it (its dropdb, the failure record, the alert) ran on_signal once that step was over, which exited inside the
+# cleanup: the removal of the work folder and the alert were skipped and the exit code changed. The code is the one decided before
+# the cleanup (2, 3, 143 / 130 / 129); failure_reason keeps the first signal. The steps that wait on something outside are bounded:
+# the snapshot holder 30 s (+5 s after a TERM), the verification database drop 60 s, the alert command 30 s, the keyring agent stop 10 s.
 cleanup() {
   cleanup_status=$?
+  trap '' TERM INT HUP
   set +e
   # A run refused because another run owns the shared TMPDIR changes nothing: no state, no artifacts, no alert.
   [[ "$refused_quietly" == true ]] && exit "$cleanup_status"
@@ -198,8 +224,12 @@ cleanup() {
     fi
   fi
   # The keyring's gpg-agent (started by the round trip or the restore proof) would outlive the run when it is not started by systemd
-  # (fix3 L-2). Stop it, whichever way the run ended; a missing gpgconf or an agent that is not running changes nothing.
-  gpgconf --homedir "$BACKUP_GPG_HOMEDIR" --kill gpg-agent >/dev/null 2>&1 9>&- 8>&- || true
+  # (fix3 L-2). Stop it, whichever way the run ended; a missing gpgconf or an agent that is not running changes nothing. Bounded (10 s).
+  gpgconf --homedir "$BACKUP_GPG_HOMEDIR" --kill gpg-agent >/dev/null 2>&1 9>&- 8>&- &
+  agent_stop_pid=$!
+  if ! wait_bounded "$agent_stop_pid" 10 && kill -0 "$agent_stop_pid" 2>/dev/null; then
+    echo "keyring gpg-agent stop still running after 10s (pid ${agent_stop_pid}); it was left running" >&2
+  fi
   cd "$restore_home"
   exit "$cleanup_status"
 }

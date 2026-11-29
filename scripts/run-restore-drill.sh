@@ -54,15 +54,24 @@ NODE
   IFS=$'\t' read -r target_host target_port target_database target_user target_has_password target_password <<< "$parsed"
 }
 
+drop_drill_database() {
+  admin_env_args=(env PGHOST="$target_host" PGPORT="$target_port")
+  [[ "${target_has_password:-false}" == true ]] && admin_env_args+=(PGPASSWORD="$target_password")
+  env "${admin_env_args[@]}" PGUSER="$target_user" \
+    PGDATABASE="${RESTORE_DB_ADMIN_DATABASE:-postgres}" PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
+    dropdb -w --force --if-exists "$target_database" >/dev/null 2>&1
+}
+
+# p7/sigterm3 Low-3: the cleanup ignores TERM, INT and HUP from its first step on (`trap ''`, inherited by dropdb and rm). Before, a
+# signal during the dropdb ran the stop trap once the dropdb was over, which exited 143 / 129 inside the cleanup: the rm of the work
+# folder (the restored documents) was skipped and the exit code was no longer the run's. The code is the one decided before the
+# cleanup (0, 1, or 143 / 130 / 129). The dropdb is bounded (60 s, run_bounded: past that it is named on stderr and left running).
 cleanup() {
   cleanup_status=$?
+  trap '' TERM INT HUP
   set +e
   if [[ "$target_database_created" == true && -n "$target_database" ]]; then
-    admin_env_args=(env PGHOST="$target_host" PGPORT="$target_port")
-    [[ "${target_has_password:-false}" == true ]] && admin_env_args+=(PGPASSWORD="$target_password")
-    env "${admin_env_args[@]}" PGUSER="$target_user" \
-      PGDATABASE="${RESTORE_DB_ADMIN_DATABASE:-postgres}" PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
-      dropdb -w --force --if-exists "$target_database" >/dev/null 2>&1 \
+    run_bounded 60 'restore drill database cleanup (dropdb)' drop_drill_database \
       || echo 'restore drill database cleanup failed; inspect PostgreSQL' >&2
   fi
   rm -rf -- "$work"

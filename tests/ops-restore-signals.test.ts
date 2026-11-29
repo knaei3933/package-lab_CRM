@@ -54,6 +54,10 @@ beforeAll(async () => {
     '#!/bin/sh',
     state,
     'echo "dropdb restore=$(state "$FAKE_DIR/restore.pid") child=$(state "$FAKE_DIR/restore-child.pid")" >> "$FAKE_DIR/calls"',
+    // FAKE_DROPDB_CLEANUP_SLEEP: the second drop (the EXIT cleanup's) says it started, takes that long, and says it ended
+    'if [ -n "${FAKE_DROPDB_CLEANUP_SLEEP:-}" ] && [ "$(grep -c "^dropdb " "$FAKE_DIR/calls")" = 2 ]; then',
+    '  : > "$FAKE_DIR/dropdb-cleanup-started"; sleep "$FAKE_DROPDB_CLEANUP_SLEEP"; : > "$FAKE_DIR/dropdb-cleanup-ended"',
+    'fi',
     'exit 0'
   ]);
   await writeExecutable(path.join(bin, 'psql'), [
@@ -115,6 +119,11 @@ beforeAll(async () => {
   // the TERM is dropped), then ends at a TERM and stops its child. Only a TERM sent again reaches it.
   await writeExecutable(path.join(dir, 'drill-scripts', 'restore-verification.sh'), [
     '#!/bin/sh',
+    // FAKE_RESTORE_QUICK=pass: a restore proof that passes at once (the drill then ends with 0 and its cleanup runs)
+    'if [ "${FAKE_RESTORE_QUICK:-}" = pass ]; then',
+    '  printf "%s\\n" \'{"passed":true,"target":"kanei_restore_drill_signals","row_count_mismatches":[],"database":{"tables":0},"documents":{"checked":0},"schema_preflight":{"ok":true},"rpo_seconds":0,"rto_seconds":0}\' > "$RESTORE_REPORT"',
+    '  exit 0',
+    'fi',
     'deaf=${FAKE_RESTORE_DEAF:-}',
     'if [ "$deaf" = 1 ]; then trap "" TERM; fi',
     // FAKE_RESTORE_SPAWN_ON_TERM=1: at TERM it starts one more child and ends at once (a child forked after the stop listed the tree)
@@ -432,7 +441,7 @@ describe('restore-verification.sh stops on TERM, INT and HUP at any moment (p7/s
   }, 60_000);
 });
 
-describe('a signal during the EXIT cleanup does not cut it short (p7/sigterm3 Low-2)', () => {
+describe('a signal during the EXIT cleanup does not cut it short (p7/sigterm3 Low-2, Low-3)', () => {
   // Low-2 (p7-sigterm2-accept evidence/nest/): the real drill runs the real restore-verification.sh (and the real lib), with the
   // stand-ins on PATH and the URL at 127.0.0.1:1. A TERM to the drill while the database is being decrypted stops the restore proof,
   // whose EXIT cleanup then removes its work folder with an rm that takes 1.5 s. Meanwhile the drill's stop sends TERM again every half
@@ -446,6 +455,30 @@ describe('a signal during the EXIT cleanup does not cut it short (p7/sigterm3 Lo
     const result = await runAndSignal(run);
     expect(result.rmLog, `${run.name}: each rm ran from its start to its end (restore proof first, then the drill)`).toEqual(['start restore', 'end restore', 'start drill', 'end drill']);
     expect(result.newWorkFolders.filter(name => /^kanei-restore-/.test(name)), `${run.name}: no kanei-restore-* work folder is left`).toEqual([]);
+    expectStoppedCleanly(run, result);
+  }, 60_000);
+
+  // Low-3 (p7-sigterm2-accept evidence/drill-cleanup-run.sh): a signal while the drill's cleanup drops the drill database. Before, the
+  // trap ran once that dropdb was over, stopped the (empty) tree and exited 143 / 129 inside the cleanup: its `rm -rf -- "$work"` (the
+  // restored documents) was skipped and the exit code was no longer the run's. Now the cleanup ignores the signal: the dropdb and the
+  // rm run to their end and the code is the one decided before the cleanup (0 here: the stand-in restore proof passed).
+  it.each(['SIGTERM', 'SIGHUP', 'SIGINT'] as const)('%s while the cleanup of a drill that passed drops its database: the drop and the rm finish, exit 0, no work folder', async (signal) => {
+    const run: Run = {
+      name: `cleanup-signal-${signal}`, target: 'drill', signal, afterFile: 'dropdb-cleanup-started', expectCode: 0,
+      env: { FAKE_RESTORE_QUICK: 'pass', FAKE_DROPDB_CLEANUP_SLEEP: '2' }
+    };
+    const result = await runAndSignal(run);
+    expect(result.markers.has('dropdb-cleanup-ended'), `${run.name}: the cleanup's dropdb ran to its end`).toBe(true);
+    expectStoppedCleanly(run, result);
+  }, 60_000);
+
+  it('a TERM during the restore proof and then a HUP during the cleanup\'s dropdb: 143 (the first signal\'s code), the drop and the rm finish', async () => {
+    const run: Run = {
+      name: 'cleanup-second-signal', target: 'drill', signal: 'SIGTERM', afterFile: 'restore-started',
+      second: { afterFile: 'dropdb-cleanup-started', signal: 'SIGHUP' }, env: { FAKE_DROPDB_CLEANUP_SLEEP: '2' }
+    };
+    const result = await runAndSignal(run);
+    expect(result.markers.has('dropdb-cleanup-ended'), `${run.name}: the cleanup's dropdb ran to its end`).toBe(true);
     expectStoppedCleanly(run, result);
   }, 60_000);
 

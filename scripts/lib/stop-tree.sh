@@ -267,6 +267,36 @@ stop_tree() {
   echo "${stop_tree_label:-process tree} (children and descendants) still running after ${seconds}s: ${running}; ${stop_tree_left_text:-they were left running}" >&2
 }
 
+# p7/sigterm3 Low-3: the EXIT cleanups ignore TERM, INT and HUP (`trap ''`, inherited by what they start), so a signal no longer cuts
+# them short; a step of a cleanup that waits on something outside (a database, an alert command) must then end by itself in bounded
+# time. wait_bounded <pid> <seconds>: waits for that child of this shell for at most <seconds> (polling; no signal is sent); its
+# status when it has ended, 124 when it still runs.
+wait_bounded() {
+  local pid=$1 tenth limit=$(( $2 * 10 )) status=0
+  for (( tenth = 0; tenth < limit; tenth += 1 )); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$pid" 2>/dev/null; then return 124; fi
+  wait "$pid" 2>/dev/null || status=$?
+  return "$status"
+}
+
+# run_bounded <seconds> <label> <command...>: the command as a child of its own, waited for at most <seconds>. Past that it is named
+# on stderr ("<label> still running after <seconds>s (pid <pid>); it was left running") and left as it is (no KILL, as for the stop
+# wait), and 124 is returned. Otherwise the command's status.
+run_bounded() {
+  local seconds=$1 label=$2 pid status=0
+  shift 2
+  "$@" &
+  pid=$!
+  wait_bounded "$pid" "$seconds" || status=$?
+  if (( status == 124 )) && kill -0 "$pid" 2>/dev/null; then
+    echo "${label} still running after ${seconds}s (pid ${pid}); it was left running" >&2
+  fi
+  return "$status"
+}
+
 on_stop_signal() {
   local code=$1
   stop_tree
