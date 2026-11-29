@@ -52,6 +52,10 @@ jobs:
           systemd-analyze calendar '*-*-* 02:00:00' >/dev/null
           systemd-analyze calendar 'Sat *-*-1..7 03:00:00' >/dev/null
       - run: npm run typecheck
+      # The strace tests of tests/ops-backup-guards.test.ts (no write of the password to any file, seen by the kernel) fail
+      # without strace; they trace only their own child, so the runner's usual ptrace setting is enough.
+      - name: install strace for the backup strace tests
+        run: sudo apt-get update && sudo apt-get install -y strace
       - run: npx vitest run --pool=forks --poolOptions.forks.singleFork
       - name: resolve scan base
         id: scan-base

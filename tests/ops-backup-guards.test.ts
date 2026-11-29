@@ -358,6 +358,18 @@ describe('backup lock files', () => {
     expect(restore[database + 1], 'is piped to pg_restore').toMatch(/^\s*\| "\$\{PG_RESTORE_CMD:-pg_restore\}" /);
   });
 
+  // fix8 decision 1 (a): the strace tests below fail without strace, so CI installs it before the full vitest run.
+  it('installs strace in CI before the vitest run, for the strace tests (fix8 decision 1)', () => {
+    const steps = readFileSync(path.join(process.cwd(), '.github/workflows/ci.yml'), 'utf8').split('\n');
+    const install = steps.findIndex(text => /^\s*run: .*\bapt-get install -y strace\b/.test(text) && !/^\s*#/.test(text));
+    const vitest = steps.findIndex(text => /^\s*- run: npx vitest run\b/.test(text));
+    expect(install, 'a CI step that runs apt-get install -y strace').toBeGreaterThanOrEqual(0);
+    expect(vitest, 'the CI vitest step').toBeGreaterThanOrEqual(0);
+    expect(install, 'strace is installed before vitest runs').toBeLessThan(vitest);
+    expect(readFileSync(path.join(process.cwd(), 'tests/ops-backup-guards.test.ts'), 'utf8'), 'the strace tests still fail (not skip) without strace')
+      .toContain('strace is required for this test');
+  });
+
   it('says in BACKUP_KEY_CUSTODY.md that the keyring\'s gpg-agent.conf is not read either, and why, as the scripts do (fix6 Low-1)', () => {
     const custody = readFileSync(path.join(process.cwd(), 'ops/BACKUP_KEY_CUSTODY.md'), 'utf8');
     const line = custody.split('\n').find(text => text.includes('`BACKUP_GPG_HOMEDIR` そのものの `gpg.conf`'));
