@@ -1809,12 +1809,11 @@ describe('the keyring\'s own gpg-agent.conf is not read by the backup or the res
    * Without a passphrase it holds the secret key of BACKUP_GPG_PUBLIC_KEY; with one, a key of its own whose public key is returned.
    */
   async function keyringWithAgentConf(prefix: string, options: { passphrase?: string } = {}) {
-    const keyring = await makeGpgHome(prefix);
+    let keyring = await makeGpgHome(prefix);
     const files = await mkdtemp(path.join(root, 'agentconf-'));
     let publicKey = primaryKey;
     if (options.passphrase) {
-      await execFileAsync('gpg', ['--batch', '--homedir', keyring, '--pinentry-mode', 'loopback', '--passphrase', options.passphrase,
-        '--quick-generate-key', 'pp <pp@test.invalid>', 'rsa3072', 'sign,cert,encr', '0'], { timeout: 30_000 });
+      keyring = await generatePassphraseKey(keyring, options.passphrase, { freshHome: () => makeGpgHome(prefix) });
       publicKey = path.join(files, 'pp-public.asc');
       await writeFile(publicKey, (await execFileAsync('gpg', ['--batch', '--homedir', keyring, '--armor', '--export', 'pp@test.invalid'])).stdout, { mode: 0o600 });
     } else {
@@ -2085,6 +2084,96 @@ describe('the keyring\'s own gpg-agent.conf is not read by the backup or the res
       await execFileAsync('gpgconf', ['--homedir', keyring, '--kill', 'gpg-agent'], { timeout: 10_000 });
     }
   }, 180_000);
+});
+
+/**
+ * fix9 L-4: gpg 2.2.27 now and then failed to make the passphrase key with "Corrupted protection" (signing failed / key
+ * generation failed), a rare fault of its agent; the test then failed in its set-up. Only that failure makes the key once more,
+ * in a fresh keyring (the first may hold a half-made key), and says so in one line; any other failure, or a second
+ * "Corrupted protection", fails at once. The error names gpg's stderr only (not the command line, which holds the passphrase).
+ * No key is kept in the repository. `run` and `log` are seams for the tests below.
+ */
+async function generatePassphraseKey(
+  keyring: string,
+  passphrase: string,
+  options: {
+    freshHome: () => Promise<string>;
+    run?: (args: string[]) => Promise<unknown>;
+    log?: (line: string) => void;
+    stopAgent?: (home: string) => Promise<unknown>;
+  }
+) {
+  const run = options.run ?? (args => execFileAsync('gpg', args, { timeout: 30_000 }));
+  const log = options.log ?? (line => process.stderr.write(`${line}\n`));
+  // only the keyring this test made itself (under the run's own gpg folder)
+  const stopAgent = options.stopAgent ?? (home => new Promise(resolve => execFile('gpgconf', ['--homedir', home, '--kill', 'gpg-agent'], { timeout: 10_000 }, resolve)));
+  let home = keyring;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await run(['--batch', '--homedir', home, '--pinentry-mode', 'loopback', '--passphrase', passphrase,
+        '--quick-generate-key', 'pp <pp@test.invalid>', 'rsa3072', 'sign,cert,encr', '0']);
+      return home;
+    } catch (error) {
+      const stderr = String((error as { stderr?: unknown }).stderr ?? '');
+      if (attempt === 1 && /Corrupted protection/.test(stderr)) {
+        log('[ops-backup-runtime] gpg --quick-generate-key failed with "Corrupted protection"; making the key once more in a fresh keyring (fix9 L-4)');
+        await stopAgent(home);
+        home = await options.freshHome();
+        continue;
+      }
+      throw new Error(`gpg --quick-generate-key failed (attempt ${attempt}): ${stderr.trim() || String((error as { code?: unknown }).code ?? 'no stderr')}`);
+    }
+  }
+}
+
+describe('the passphrase key of the runtime tests is made once more only after "Corrupted protection" (fix9 L-4)', () => {
+  const corrupted = () => Object.assign(new Error('Command failed'), { code: 2, stderr: 'gpg: signing failed: Corrupted protection\ngpg: key generation failed: Corrupted protection\n' });
+  function harness(failures: Array<Error | undefined>) {
+    const homes: string[] = [];
+    const logs: string[] = [];
+    const stopped: string[] = [];
+    let fresh = 0;
+    const options = {
+      freshHome: async () => { fresh += 1; return `/nonexistent/fresh-${fresh}`; },
+      run: async (args: string[]) => {
+        homes.push(args[args.indexOf('--homedir') + 1]!);
+        const failure = failures.shift();
+        if (failure) throw failure;
+        return { stdout: '', stderr: '' };
+      },
+      log: (line: string) => { logs.push(line); },
+      stopAgent: async (home: string) => { stopped.push(home); }
+    };
+    return { homes, logs, stopped, options };
+  }
+
+  it('makes the key once more, in a fresh keyring, after "Corrupted protection", and says so in one line', async () => {
+    const { homes, logs, stopped, options } = harness([corrupted(), undefined]);
+    await expect(generatePassphraseKey('/nonexistent/first', 'not-a-real-passphrase', options)).resolves.toBe('/nonexistent/fresh-1');
+    expect(homes).toEqual(['/nonexistent/first', '/nonexistent/fresh-1']);
+    expect(stopped, 'the half-made keyring\'s agent is stopped').toEqual(['/nonexistent/first']);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toContain('Corrupted protection');
+    expect(logs[0]).not.toContain('not-a-real-passphrase');
+  });
+
+  it('fails at once on any other failure (no second try, no log line), naming gpg\'s stderr but not the passphrase', async () => {
+    const other = Object.assign(new Error('Command failed: gpg --passphrase not-a-real-passphrase'), { code: 2, stderr: 'gpg: key generation failed: No such file or directory\n' });
+    const { homes, logs, stopped, options } = harness([other, undefined]);
+    const failure = await generatePassphraseKey('/nonexistent/first', 'not-a-real-passphrase', options).then(() => undefined, (error: Error) => error);
+    expect(failure?.message).toContain('No such file or directory');
+    expect(failure?.message).not.toContain('not-a-real-passphrase');
+    expect(homes).toEqual(['/nonexistent/first']);
+    expect(logs).toEqual([]);
+    expect(stopped).toEqual([]);
+  });
+
+  it('fails when "Corrupted protection" comes a second time (only one more try)', async () => {
+    const { homes, logs, options } = harness([corrupted(), corrupted(), undefined]);
+    await expect(generatePassphraseKey('/nonexistent/first', 'not-a-real-passphrase', options)).rejects.toThrow(/attempt 2\): gpg: signing failed: Corrupted protection/);
+    expect(homes).toEqual(['/nonexistent/first', '/nonexistent/fresh-1']);
+    expect(logs).toHaveLength(1);
+  });
 });
 
 /** The live gpg-agent processes whose command line names `home` as --homedir (only this file's own keyring is asked about). */
