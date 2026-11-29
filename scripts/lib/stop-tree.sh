@@ -21,6 +21,20 @@ stop_pids=()
 stop_groups=()
 # job pid -> the group remembered for it (forget_job_group <pid> forgets that one; backup-kanei.sh runs two jobs at once).
 declare -gA stop_job_group=()
+# p7/sigterm3 Low-4: a group is not taken for this script's job by its number alone (the number is free again once every process
+# of the group has ended, and another process may then lead a new group with it). Per group:
+#   stop_group_leader  the start time of the leader (the process whose pid is the group id) when the group was remembered; empty
+#                      when the leader had already ended then
+#   stop_group_anchors "pid:starttime" of the processes known to be the job's: the leader and the job pid at first, then the members
+#                      found at each look. While one of them still runs (same start time, still in the group), the group cannot have
+#                      been freed: its members are the job's.
+#   stop_group_seen    when (1/100 s since boot, /proc/uptime) an anchor was last seen running
+# A group none of whose anchors runs any more is still taken for the job's for STOP_GROUP_GRACE_CS (2 s) after an anchor was last
+# seen, unless the pid of the group id is now a process with another start time (a new leader): a process forked at the TERM by a
+# job member that then ended (p7-sigterm2-accept Low-1) is in no anchor. A number freed and taken again inside 2 s would need the pid
+# numbers to go round once in that time (pid_max). After that the group is dropped (never looked at again by this run).
+declare -gA stop_group_leader=() stop_group_anchors=() stop_group_seen=()
+STOP_GROUP_GRACE_CS=200
 deferred_signal=0
 saved_signal_traps=
 
@@ -51,18 +65,52 @@ proc_fields() {
   [[ "$proc_ppid" =~ ^[0-9]+$ && "$proc_start" =~ ^[0-9]+$ ]]
 }
 
+# Sets stop_now_cs to the time since boot in 1/100 s (/proc/uptime, a builtin read: no helper process), or to empty.
+read_uptime_cs() {
+  local up rest
+  stop_now_cs=
+  { read -r up rest < /proc/uptime; } 2>/dev/null || return 0
+  [[ "$up" =~ ^([0-9]+)\.([0-9]{2})$ ]] || return 0
+  stop_now_cs=$(( 10#${BASH_REMATCH[1]} * 100 + 10#${BASH_REMATCH[2]} ))
+}
+
+# $1 = "pid:starttime", $2 = group: the very process that was recorded (same start time), not a zombie, still in that group.
+anchor_in_group() {
+  local proc_state proc_ppid proc_pgrp proc_start
+  proc_fields "${1%%:*}" || return 1
+  [[ "$proc_start" == "${1#*:}" && "$proc_state" != Z && "$proc_pgrp" == "$2" ]]
+}
+
+# 0 when the pid of the group id $1 is now a process that leads group $1 and is not the leader that was remembered (another start
+# time, or the leader had already ended when the group was remembered): the number was freed and is used by a new group.
+group_has_new_leader() {
+  local proc_state proc_ppid proc_pgrp proc_start
+  proc_fields "$1" || return 1
+  [[ "$proc_pgrp" == "$1" && "$proc_state" != Z ]] || return 1
+  [[ "$proc_start" != "${stop_group_leader[$1]-}" ]]
+}
+
+drop_job_group() {
+  local job group
+  local -a kept=()
+  for group in "${stop_groups[@]}"; do [[ "$group" == "$1" ]] || kept+=("$group"); done
+  stop_groups=("${kept[@]}")
+  unset 'stop_group_leader[$1]' 'stop_group_anchors[$1]' 'stop_group_seen[$1]'
+  for job in "${!stop_job_group[@]}"; do [[ "${stop_job_group[$job]}" != "$1" ]] || unset 'stop_job_group[$job]'; done
+}
+
 # Every descendant of $1 is appended to stop_pids as "pid:starttime" (shell builtins only: no helper process joins the tree), and
-# then every other process of a group in stop_groups (this script's running job: set -m gave it a group of its own).
+# then every other process of a group in stop_groups (this script's running jobs: set -m gave each a group of its own), as long as
+# that group is still the job's (see stop_group_anchors above).
 collect_descendants() {
-  local -A children=() listed=()
-  local entry pid proc_state proc_ppid proc_pgrp proc_start child queue head=0 group
-  local -a members=()
+  local -A children=() listed=() found=()
+  local entry pid proc_state proc_ppid proc_pgrp proc_start child queue head=0 group anchor ours seen stop_now_cs
   local groups=" ${stop_groups[*]-} "
   for entry in /proc/[0-9]*/stat; do
     pid=${entry#/proc/}; pid=${pid%/stat}
     proc_fields "$pid" || continue
     children[$proc_ppid]+="$pid:$proc_start "
-    if [[ "$groups" == *" $proc_pgrp "* && "$pid" != "$$" ]]; then members+=("$pid:$proc_start"); fi
+    if [[ "$groups" == *" $proc_pgrp "* && "$pid" != "$$" ]]; then found[$proc_pgrp]+="$pid:$proc_start "; fi
   done
   queue=("$1")
   while (( head < ${#queue[@]} )); do
@@ -73,40 +121,75 @@ collect_descendants() {
     done
     head=$(( head + 1 ))
   done
-  for group in "${members[@]}"; do
-    [[ -n "${listed[$group]-}" ]] || stop_pids+=("$group")
+  read_uptime_cs
+  for group in "${stop_groups[@]}"; do
+    ours=
+    for anchor in ${stop_group_anchors[$group]-}; do
+      if anchor_in_group "$anchor" "$group"; then ours=anchor; break; fi
+    done
+    seen=${stop_group_seen[$group]-}
+    if [[ -z "$ours" && -n "$stop_now_cs" && "$seen" =~ ^[0-9]+$ ]] \
+      && (( stop_now_cs - seen <= STOP_GROUP_GRACE_CS )) && ! group_has_new_leader "$group"; then
+      ours=grace
+    fi
+    if [[ -z "$ours" ]]; then
+      drop_job_group "$group"
+      continue
+    fi
+    if [[ -n "${found[$group]-}" ]]; then
+      stop_group_anchors[$group]=${found[$group]}
+      [[ -z "$stop_now_cs" ]] || stop_group_seen[$group]=$stop_now_cs
+    fi
+    for entry in ${found[$group]-}; do
+      [[ -n "${listed[$entry]-}" ]] || stop_pids+=("$entry")
+    done
   done
 }
 
 # Called with a pid of the job just started (set -m): remembers its process group (not this script's own group), next to the groups
 # of the other jobs that are running.
 remember_job_group() {
-  local proc_state proc_ppid proc_pgrp proc_start own group
+  local proc_state proc_ppid proc_pgrp proc_start own group job_anchor stop_now_cs
   proc_fields "$$" || return 0
   own=$proc_pgrp
   proc_fields "$1" || return 0
   [[ "$proc_pgrp" =~ ^[0-9]+$ && "$proc_pgrp" != "$own" ]] || return 0
-  stop_job_group[$1]=$proc_pgrp
-  for group in "${stop_groups[@]}"; do [[ "$group" != "$proc_pgrp" ]] || return 0; done
-  stop_groups+=("$proc_pgrp")
+  group=$proc_pgrp
+  job_anchor="$1:$proc_start"
+  stop_job_group[$1]=$group
+  read_uptime_cs
+  [[ -z "$stop_now_cs" ]] || stop_group_seen[$group]=$stop_now_cs
+  if [[ " ${stop_groups[*]-} " == *" $group "* ]]; then
+    stop_group_anchors[$group]+=" $job_anchor"
+    return 0
+  fi
+  stop_groups+=("$group")
+  stop_group_anchors[$group]=$job_anchor
+  stop_group_leader[$group]=
+  # the leader (pid = group id): the first member of a pipeline, which may be another process than $1 (the last member)
+  if proc_fields "$group" && [[ "$proc_pgrp" == "$group" ]]; then
+    stop_group_leader[$group]=$proc_start
+    [[ "$group" == "$1" ]] || stop_group_anchors[$group]+=" $group:$proc_start"
+  fi
 }
 
 # Called once a job has ended (its `wait` returned): its group id may be used again by another process later. With a pid, the group
 # of that job only (unless another running job shares it); without one, every remembered group.
 forget_job_group() {
   local job group
-  local -a kept=()
   if (( $# == 0 )); then
     stop_groups=()
     stop_job_group=()
+    stop_group_leader=()
+    stop_group_anchors=()
+    stop_group_seen=()
     return 0
   fi
   group=${stop_job_group[$1]-}
   unset 'stop_job_group[$1]'
   [[ -n "$group" ]] || return 0
   for job in "${!stop_job_group[@]}"; do [[ "${stop_job_group[$job]}" != "$group" ]] || return 0; done
-  for job in "${stop_groups[@]}"; do [[ "$job" == "$group" ]] || kept+=("$job"); done
-  stop_groups=("${kept[@]}")
+  drop_job_group "$group"
 }
 
 # The same process that was listed (pid AND start time) and not a zombie.
@@ -141,6 +224,18 @@ resignal_tree() {
   done
 }
 
+# /proc unreadable (hidepid): nothing is found by the tree walk, but the shell knows its own jobs, each in its own process group
+# (set -m), so one TERM to that group reaches every member and descendant of the job (if the group is gone or was never made, the
+# leader alone gets it). Only the jobs that are still running (-r): `jobs -p` also names a job that has ended and has not been
+# reported yet (p7/sigterm3 Low-4), whose pid and group id may belong to another process by then.
+signal_own_jobs() {
+  local pid
+  for pid in $(jobs -rp); do
+    [[ "$pid" =~ ^[0-9]+$ && "$pid" != "$$" ]] || continue
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  done
+}
+
 stop_tree() {
   local seconds limit tenth pid entry running
   seconds=$(stop_wait_seconds)
@@ -148,11 +243,7 @@ stop_tree() {
   stop_pids=()
   collect_descendants "$$"
   if (( ${#stop_pids[@]} == 0 )); then
-    # /proc unreadable (hidepid): the shell's own jobs, each in its own process group (set -m), get TERM by group.
-    for pid in $(jobs -p); do
-      [[ "$pid" =~ ^[0-9]+$ && "$pid" != "$$" ]] || continue
-      kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
-    done
+    signal_own_jobs
     return 0
   fi
   for entry in "${stop_pids[@]}"; do signal_listed_process "$entry"; done

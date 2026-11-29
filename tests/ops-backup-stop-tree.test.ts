@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -194,6 +194,93 @@ describe('backup stop: waiting for the leftovers', () => {
 
   it('with /proc unreadable, the script\'s own background jobs still get TERM', async () => {
     expect(await run(jobsHarness)).toContain('job: stopped');
+  });
+});
+
+describe('a remembered job group is the job\'s only while it is the same group (p7/sigterm3 Low-4)', () => {
+  // p7-sigterm2-accept Low-4 (evidence/group-reuse.sh): the number of a remembered group was enough to take its processes for the
+  // job's. Here the remembered group's number is that of an unrelated group outside the tree (a `setsid sleep` started by this test,
+  // leading a group of its own), and its remembered leader has another start time than that process: the number was freed and taken
+  // again. Even inside the 2 s grace (an anchor seen just now), that process is neither listed nor signalled.
+  it('a group number now led by an unrelated process (another start time) is not listed and gets no signal', async () => {
+    const bystanderFile = path.join(dir, 'reuse-bystander.pid');
+    const bystander = spawn('setsid', ['sleep', `25.${process.pid}3`], { stdio: 'ignore' });
+    await writeFile(bystanderFile, String(bystander.pid));
+    try {
+      const file = await harness('group-reuse', [
+        'b=${BYSTANDER:?}',
+        'for i in $(seq 1 30); do [[ "$(cut -d" " -f5 "/proc/$b/stat" 2>/dev/null)" == "$b" ]] && break; sleep 0.1; done',
+        'echo "bystander leads its group: $([[ "$(cut -d" " -f5 "/proc/$b/stat")" == "$b" ]] && echo yes || echo no)"',
+        'sleep $dur >/dev/null 2>&1 & own=$!',
+        'sleep 0.3',
+        'start=$(real_start "$b")',
+        'up=$(cut -d" " -f1 /proc/uptime)',
+        '# the remembered group: its leader had the pid that is now the bystander\'s, with an earlier start time; seen just now',
+        'stop_groups=("$b")',
+        'stop_group_anchors[$b]="$b:$((start - 1))"',
+        'stop_group_leader[$b]=$((start - 1))',
+        'stop_group_seen[$b]=${up/./}',
+        'stop_pids=()',
+        'collect_descendants "$$"',
+        'for entry in "${stop_pids[@]}"; do [[ "${entry%%:*}" == "$b" ]] && echo "bystander: LISTED"; done',
+        'BACKUP_STOP_WAIT_SECONDS=1 stop_tree 2>/dev/null',
+        'if gone_within_2s "$own"; then echo "own child: stopped"; else echo "own child: still running"; fi',
+        'kill -0 "$b" 2>/dev/null && echo "bystander: alive" || echo "bystander: SIGNALLED"',
+        'kill "$own" 2>/dev/null; wait 2>/dev/null',
+        'true'
+      ]);
+      const stdout = await run(file, { BYSTANDER: String(bystander.pid) });
+      expect(stdout).toContain('bystander leads its group: yes');
+      expect(stdout).not.toContain('bystander: LISTED');
+      expect(stdout).toContain('own child: stopped');
+      expect(stdout).toContain('bystander: alive');
+      expect(bystander.exitCode).toBeNull();
+      expect(bystander.signalCode).toBeNull();
+    } finally {
+      // the bystander is stopped by the pid written to its file
+      try { process.kill(Number(await readFile(bystanderFile, 'utf8')), 'SIGTERM'); } catch { /* gone */ }
+    }
+  });
+
+  // `jobs -p` also names a job that has ended and has not been reported yet (p7-sigterm2-accept logs/item1-jobs-p-done.txt): with /proc
+  // unreadable, the stop sent TERM to its pid and its group id, which may belong to another process by then. Only running jobs now.
+  it('with /proc unreadable, a job that has just ended gets no signal; the job that runs does', async () => {
+    const file = await harness('jobs-ended', [
+      '# next to the harness, in the test\'s own folder (removed after the file)',
+      'log="${0%.sh}.signals"',
+      ': > "$log"',
+      'live=none',
+      '# /proc cannot be read; every signal the stop sends is written down, and only the running job\'s is sent for real',
+      'proc_fields() { return 1; }',
+      'kill() { local last; printf "%s\\n" "$*" >> "$log"; for last; do :; done; if [[ "$last" == "-$live" || "$last" == "$live" ]]; then builtin kill "$@"; return; fi; return 0; }',
+      'set -m',
+      'sleep 0.2 >/dev/null 2>&1 & ended=$!',
+      'set +m',
+      '# wait for the job to end with builtins only: bash has not reported it yet (a foreground command, or another job that is still',
+      '# running, lets bash drop it from the list: in stop_tree the command substitution before the send does; a job that ends between',
+      '# that and the send is the case here)',
+      'for (( i = 0; i < 20000000; i += 1 )); do builtin kill -0 "$ended" 2>/dev/null || break; done',
+      'builtin kill -0 "$ended" 2>/dev/null && echo "ended job: STILL RUNNING" || echo "ended job: ended"',
+      '# the /proc-less send of the stop, at once',
+      'signal_own_jobs',
+      '# then a job that runs gets it',
+      'set -m',
+      'sleep $dur >/dev/null 2>&1 & live=$!',
+      'set +m',
+      'sleep 0.2',
+      'signal_own_jobs',
+      'unset -f kill',
+      'grep -q -E -- "(^| |-)$ended\\$" "$log" && echo "ended job: SIGNALLED" || echo "ended job: no signal"',
+      'grep -q -E -- "(^| |-)$live\\$" "$log" && echo "live job: signalled" || echo "live job: no signal"',
+      'if gone_within_2s "$live"; then echo "live job: stopped"; else echo "live job: still running"; fi',
+      'kill "$live" 2>/dev/null; wait 2>/dev/null',
+      'true'
+    ]);
+    const stdout = await run(file);
+    expect(stdout).toContain('ended job: ended');
+    expect(stdout).toContain('ended job: no signal');
+    expect(stdout).toContain('live job: signalled');
+    expect(stdout).toContain('live job: stopped');
   });
 });
 
