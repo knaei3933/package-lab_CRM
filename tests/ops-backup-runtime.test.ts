@@ -2168,6 +2168,22 @@ describe('the passphrase key of the runtime tests is made once more only after "
     expect(stopped).toEqual([]);
   });
 
+  // p7-ops2-accept10 Low-2: only the whole words "Corrupted protection" make the key once more; a failure that names
+  // only "Corrupted" (accept10 R5 `/Corrupted/`) or only "protection" (R6 `/protection/i`), or both apart, fails at once.
+  it.each([
+    ['only "Corrupted"', 'gpg: Corrupted key\n'],
+    ['only "protection"', 'gpg: protection algorithm 1 (IDEA) is not supported\n'],
+    ['both words, but not together', 'gpg: Corrupted key\ngpg: protection algorithm 1 (IDEA) is not supported\n']
+  ])('fails at once on a failure that names %s (no second try, no log line)', async (_shape, stderr) => {
+    const near = Object.assign(new Error('Command failed'), { code: 2, stderr });
+    const { homes, logs, stopped, options } = harness([near, undefined]);
+    const failure = await generatePassphraseKey('/nonexistent/first', 'not-a-real-passphrase', options).then(() => undefined, (error: Error) => error);
+    expect(failure?.message).toContain(`(attempt 1): ${stderr.trim()}`);
+    expect(homes).toEqual(['/nonexistent/first']);
+    expect(logs).toEqual([]);
+    expect(stopped).toEqual([]);
+  });
+
   it('fails when "Corrupted protection" comes a second time (only one more try)', async () => {
     const { homes, logs, options } = harness([corrupted(), corrupted(), undefined]);
     await expect(generatePassphraseKey('/nonexistent/first', 'not-a-real-passphrase', options)).rejects.toThrow(/attempt 2\): gpg: signing failed: Corrupted protection/);
