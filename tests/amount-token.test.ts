@@ -37,6 +37,18 @@ describe('amountToken ignores ids and digests (fixed values, no randomness)', ()
     expect(auditorAnswer.replace(DIGEST_WITH_AMOUNT, DIGEST_WITH_AMOUNT.toUpperCase())).toContain(DIGEST_WITH_AMOUNT.toUpperCase());
     expect(auditorAnswer.replace(DIGEST_WITH_AMOUNT, DIGEST_WITH_AMOUNT.toUpperCase())).not.toMatch(amountToken('480000'));
   });
+
+  // p7-stack3-accept Low-2: upper-case hex on one side only (mutant H10b, `HEX` without `A`, survived the line above,
+  // as the `B` on the other side still touched the amount). Each of `A`-`F`, before and after, on its own.
+  it('upper-case hex on one side only still touches the amount (p7-stack3-accept Low-2)', () => {
+    expect('ABCDEF480000').not.toMatch(amountToken('480000'));
+    expect('480000ABCDEF').not.toMatch(amountToken('480000'));
+    for (const letter of ['A', 'B', 'C', 'D', 'E', 'F']) {
+      expect(`${letter}480000`, `${letter} before`).not.toMatch(amountToken('480000'));
+      expect(`480000${letter}`, `${letter} after`).not.toMatch(amountToken('480000'));
+      expect(`-${letter}480000-`, `${letter} before, plain text around`).not.toMatch(amountToken('480000'));
+    }
+  });
 });
 
 describe('amountToken still catches the amount as a value', () => {
