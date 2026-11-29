@@ -6,6 +6,7 @@
  * mirror the API (server-batch-f1 R1-9, f2 numeric limits; p7/decide: all three
  * are 0 or more). Pure and client-safe.
  */
+import { QUANTITY_MAX } from '@kanei/core/decimal-input';
 import type { ActionState } from './types';
 
 export type ChangeNumberKey = 'impactQuantity' | 'impactAmount' | 'actualCost';
@@ -24,7 +25,8 @@ export const CHANGE_NUMBER_RULES: readonly ChangeNumberRule[] = [
   {
     key: 'impactQuantity',
     scale: 3,
-    maximum: 99_999_999_999.999,
+    // p7-decide-accept2 Low-3: the one shared quantity limit (@kanei/core decimal-input).
+    maximum: QUANTITY_MAX,
     nonNegative: true,
     missing: { ok: false, message: '影響数量を入力してください（影響がなければ0）。' },
     invalid: { ok: false, message: '影響数量は0以上の数で、小数点以下3桁まで入力してください。' },

@@ -122,6 +122,7 @@ import {
   unitDisplayVocabulary,
   UNIT_SYMBOLS_JA,
   evaluateSelfVerification,
+  QUANTITY_MAX,
   type AutoAdvanceFacts,
   type AutoAdvanceStep,
   type UserRole
@@ -6395,7 +6396,8 @@ export function createApp({
           }, 422);
         }
         const places = decimalPlaces(value);
-        const maximum = key === 'impactQuantity' ? 99_999_999_999.999 : 999_999_999_999.99;
+        // p7-decide-accept2 Low-3: the impact quantity's maximum is the one shared quantity limit.
+        const maximum = key === 'impactQuantity' ? QUANTITY_MAX : 999_999_999_999.99;
         const allowedScale = key === 'impactQuantity' ? 3 : 2;
         if (Math.abs(value) > maximum) {
           return context.json({
