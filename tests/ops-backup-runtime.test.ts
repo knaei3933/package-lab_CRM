@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { cpus, loadavg, tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -1156,6 +1156,240 @@ describe('backup and restore runtime operations', () => {
     })).rejects.toBeTruthy();
     expect(existsSync(path.join(fixtures, 'report.json'))).toBe(false);
   }, 180_000);
+
+  /**
+   * p7/sigterm (p7-stack4-accept Medium-1): a stop signal that reaches the script while it is starting the dump pipeline
+   * (`pg_dump | gpg &`, after pg_dump is forked and before gpg is) made it hang for ever: bash ran the trap in the middle of
+   * the pipeline, the trap's first command waited for pg_dump, and pg_dump waited for a reader that was never started; the
+   * script kept the run lock. The signal is sent at an exact moment by strace (only the script itself is traced): on its N-th
+   * setpgid call, which with job control on is made once per child of the three background jobs (1 = the snapshot coproc,
+   * 2 = pg_dump, 3 = the dump's gpg, 4 = tar, 5 = the documents' gpg). Other moments (during the dump, during gpg, a child
+   * that misses the first TERM) are reached with stand-ins that write a file when they are there.
+   * Every process of a run carries a token in its environment, so what is left of it is found whatever its command line.
+   */
+  describe('a stop signal at any moment of the dump and document pipelines (p7/sigterm)', () => {
+    const HUNG_AFTER_MS = 20_000; // a run not over by then counts as hung; it and its processes are then killed
+    const STOP_BOUND_MS = 15_000; // from the signal to the end of the script (the default stop wait is 10 s)
+    let probeDir = '';
+    let realDump = '';
+    let realGpg = '';
+
+    beforeAll(async () => {
+      probeDir = await mkdtemp(path.join(root, 'signal-probe-'));
+      realDump = (await execFileAsync('sh', ['-c', 'command -v pg_dump'])).stdout.trim();
+      realGpg = (await execFileAsync('sh', ['-c', 'command -v gpg'])).stdout.trim();
+    });
+
+    async function stracePath(): Promise<string> {
+      const found = await execFileAsync('sh', ['-c', 'command -v strace']).then(value => value.stdout.trim(), () => '');
+      if (!found) throw new Error('strace is required for this test (it sends the signal at an exact system call of the script)');
+      return found;
+    }
+
+    /** The pids (not zombies) whose environment holds this run's token. */
+    function processesWithToken(token: string): number[] {
+      const found: number[] = [];
+      for (const entry of readdirSync('/proc')) {
+        if (!/^\d+$/.test(entry) || Number(entry) === process.pid) continue;
+        let environ: Buffer;
+        try { environ = readFileSync(`/proc/${entry}/environ`); } catch { continue; }
+        if (!environ.includes(`KANEI_SIGNAL_PROBE=${token}\0`)) continue;
+        found.push(Number(entry));
+      }
+      return found;
+    }
+
+    function programOf(pid: number): string {
+      try { return path.basename(readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0')[0] ?? '?'); } catch { return '?'; }
+    }
+
+    async function idleSnapshotSessions() {
+      return Number(await queryScalar('postgres', `select count(*) from pg_stat_activity where datname = '${sourceDb}' and state like 'idle in transaction%'`));
+    }
+
+    async function writeProbeFile(name: string, lines: string[]) {
+      const file = path.join(probeDir, name);
+      await writeFile(file, lines.join('\n') + '\n', { mode: 0o700 });
+      return file;
+    }
+
+    /** pg_dump that first writes 1 MiB (more than a pipe holds) and then runs the real pg_dump: with no reader it must block. */
+    const paddedDump = () => writeProbeFile('padded-dump.sh', [
+      '#!/bin/sh',
+      `if [ "$1" = "--version" ]; then exec ${JSON.stringify(realDump)} --version; fi`,
+      'head -c 1048576 /dev/zero',
+      `exec ${JSON.stringify(realDump)} "$@"`
+    ]);
+
+    /** pg_dump that says it has started (a file) and then takes 30 s; TERM ends it and its sleep (the trap is its first line). */
+    const busyDump = (started: string) => writeProbeFile('busy-dump.sh', [
+      '#!/bin/sh',
+      "trap 'kill $pause 2>/dev/null; exit 143' TERM",
+      `if [ "$1" = "--version" ]; then exec ${JSON.stringify(realDump)} --version; fi`,
+      `: > ${JSON.stringify(started)}`,
+      'sleep 30 & pause=$!',
+      'wait $pause',
+      'exit 29'
+    ]);
+
+    /**
+     * pg_dump that does not hear the first TERM: it ignores TERM for its first second (as a child does that bash has forked and that has
+     * not yet exec'd: the TERM is dropped), then takes 30 s and ends at a TERM. Only a TERM sent again reaches it.
+     */
+    const deafAtFirstDump = (started: string) => writeProbeFile('deaf-at-first-dump.sh', [
+      '#!/bin/sh',
+      "trap '' TERM",
+      `if [ "$1" = "--version" ]; then exec ${JSON.stringify(realDump)} --version; fi`,
+      `: > ${JSON.stringify(started)}`,
+      'sleep 1',
+      "trap 'kill $pause 2>/dev/null; exit 143' TERM",
+      'sleep 30 & pause=$!',
+      'wait $pause',
+      'exit 29'
+    ]);
+
+    /** A folder with a gpg that, for the database encryption only, says it has started and then takes 30 s (TERM ends it). */
+    async function busyGpgPath(started: string) {
+      const folder = path.join(probeDir, 'busy-gpg-bin');
+      await mkdir(folder, { recursive: true, mode: 0o700 });
+      await writeFile(path.join(folder, 'gpg'), [
+        '#!/bin/sh',
+        "trap 'kill $pause 2>/dev/null; exit 143' TERM",
+        'case " $* " in',
+        `  *"database.dump.gpg --encrypt"*) : > ${JSON.stringify(started)}; sleep 30 & pause=$!; wait $pause; exit 29 ;;`,
+        'esac',
+        `exec ${JSON.stringify(realGpg)} "$@"`
+      ].join('\n') + '\n', { mode: 0o700 });
+      return `${folder}:${process.env.PATH ?? ''}`;
+    }
+
+    type Probe = { name: string; signal: NodeJS.Signals; dump: string; inject?: number; afterFile?: string; env?: Record<string, string> };
+
+    async function runSignalProbe(probe: Probe) {
+      expect(await waitLockFree(40_000)).toBe(true); // start from a free lock, whatever the test before left
+      const token = `${probe.name}-${process.pid}-${Date.now()}`;
+      const traceFile = path.join(probeDir, `${probe.name}.strace`);
+      const primaryBefore = (await readdir(primary)).sort();
+      const secondaryBefore = (await readdir(secondary)).sort();
+      if (probe.afterFile) await rm(probe.afterFile, { force: true });
+      const script = path.join(repo, 'scripts/backup-kanei.sh');
+      const command = probe.inject ? await stracePath() : script;
+      const args = probe.inject
+        ? ['-ttt', '-o', traceFile, '-e', 'trace=setpgid', '-e', `inject=setpgid:signal=${probe.signal}:when=${probe.inject}`, script]
+        : [];
+      let stderr = '';
+      const child = spawn(command, args, {
+        cwd: repo,
+        env: backupEnv({ PG_DUMP_CMD: probe.dump, BACKUP_MIN_FREE_MB: '1', KANEI_SIGNAL_PROBE: token, ...(probe.env ?? {}) }),
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      child.stdout.on('data', () => undefined);
+      child.stderr.on('data', chunk => { stderr += String(chunk); });
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => child.once('exit', (code, signal) => resolve({ code, signal })));
+      let signalledAt = Date.now();
+      if (probe.afterFile) {
+        for (let tenth = 0; tenth < 600 && !existsSync(probe.afterFile); tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
+        expect(existsSync(probe.afterFile), `${probe.name}: the stand-in started`).toBe(true);
+        signalledAt = Date.now();
+        child.kill(probe.signal);
+      }
+      // An injected signal comes a few seconds after the start (at the dump), so that run gets 15 s more to get there.
+      const deadlineMs = probe.inject ? HUNG_AFTER_MS + 15_000 : HUNG_AFTER_MS;
+      const outcome = await Promise.race([exited, new Promise<null>(resolve => setTimeout(() => resolve(null), deadlineMs))]);
+      const endedAt = Date.now();
+      // When the script has exited: one look. When it hung: the state at the deadline (shown in the failure message).
+      const lockFreeAtExit = await lockIsFree();
+      const trace = probe.inject && existsSync(traceFile) ? await readFile(traceFile, 'utf8') : '';
+      if (probe.inject) {
+        const injected = new RegExp(`^(\\d+\\.\\d+) --- ${probe.signal} \\{si_signo=${probe.signal}, si_code=SI_KERNEL\\} ---$`, 'm').exec(trace);
+        if (injected) signalledAt = Math.round(Number(injected[1]) * 1000);
+      }
+      const elapsedMs = endedAt - signalledAt;
+      const hung = outcome === null || elapsedMs > HUNG_AFTER_MS;
+      // What of this run is still there: looked at for up to 3 s (a process that got TERM may still be on its way out).
+      let left = processesWithToken(token).filter(pid => pid !== child.pid);
+      for (let tenth = 0; left.length > 0 && tenth < 30; tenth += 1) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+        left = processesWithToken(token).filter(pid => pid !== child.pid);
+      }
+      const leftPrograms = left.map(programOf).sort();
+      // A failing run must not leave its processes to the rest of the file.
+      for (const pid of processesWithToken(token)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+      try { child.kill('SIGKILL'); } catch { /* gone */ }
+      const { code, signal } = await exited;
+      return {
+        hung, elapsedMs, lockFreeAtExit, leftPrograms, stderr, trace, primaryBefore, secondaryBefore,
+        code: signal ? 128 + ({ SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 } as Record<string, number>)[signal]! : code
+      };
+    }
+
+    async function expectStoppedCleanly(probe: Probe, result: Awaited<ReturnType<typeof runSignalProbe>>) {
+      const expectedCode = { SIGTERM: 143, SIGINT: 130, SIGHUP: 129 }[probe.signal as 'SIGTERM' | 'SIGINT' | 'SIGHUP'];
+      expect(result.hung, `${probe.name}: the script ended by itself (it did not hang); left: ${result.leftPrograms.join(' ') || 'none'}, run lock free: ${result.lockFreeAtExit}`).toBe(false);
+      expect(result.code, `${probe.name}: exit code`).toBe(expectedCode);
+      expect(result.elapsedMs, `${probe.name}: from the signal to the end of the script`).toBeLessThan(STOP_BOUND_MS);
+      expect(result.lockFreeAtExit, `${probe.name}: the run lock is free when the script has exited`).toBe(true);
+      expect(result.leftPrograms, `${probe.name}: no process of the run is left (pg_dump, gpg, tar, stand-ins)`).toEqual([]);
+      expect(result.stderr, `${probe.name}: nothing of the tree outlived the stop wait`).not.toContain('still running after');
+      expect((await readdir(root)).filter(name => /^kanei-backup-work-/.test(name)), `${probe.name}: no work folder`).toEqual([]);
+      expect((await readdir(primary)).sort(), `${probe.name}: nothing new in the primary destination`).toEqual(result.primaryBefore);
+      expect((await readdir(secondary)).sort(), `${probe.name}: nothing new in the secondary destination`).toEqual(result.secondaryBefore);
+      const attempt = await lastAttempt();
+      expect(attempt.status).toBe('failed');
+      expect(attempt.reason).toBe(`terminated by ${probe.signal}`);
+      for (let tenth = 0; tenth < 100 && (await idleSnapshotSessions() > 0 || await databaseExists(verifyDb)); tenth += 1) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      expect(await idleSnapshotSessions(), `${probe.name}: no snapshot session left`).toBe(0);
+      expect(await databaseExists(verifyDb), `${probe.name}: the verification database is gone`).toBe(false);
+    }
+
+    /** The N-th setpgid line of the trace: [child, group]. */
+    function setpgidCall(trace: string, n: number): [number, number] | null {
+      const calls = [...trace.matchAll(/^\d+\.\d+ setpgid\((\d+), (\d+)\)/gm)];
+      const call = calls[n - 1];
+      return call ? [Number(call[1]), Number(call[2])] : null;
+    }
+
+    it.each([
+      { moment: 'before the dump pipeline (at the start of the snapshot coproc)', inject: 1, signal: 'SIGTERM' as const, leader: true },
+      { moment: 'while the dump pipeline is being started (pg_dump forked, gpg not yet)', inject: 2, signal: 'SIGTERM' as const, leader: true },
+      { moment: 'while the dump pipeline is being started, SIGINT', inject: 2, signal: 'SIGINT' as const, leader: true },
+      { moment: 'while the dump pipeline is being started, SIGHUP', inject: 2, signal: 'SIGHUP' as const, leader: true },
+      { moment: 'just after the dump pipeline has started (gpg forked)', inject: 3, signal: 'SIGTERM' as const, leader: false },
+      { moment: 'while the document pipeline is being started (tar forked, gpg not yet)', inject: 4, signal: 'SIGTERM' as const, leader: true }
+    ])('$signal $moment: ends in bounded time with its code, no process, the lock free, no partial file', async ({ moment, inject, signal, leader }) => {
+      const probe: Probe = { name: `inject-${inject}-${signal}`, signal, inject, dump: await paddedDump() };
+      const result = await runSignalProbe(probe);
+      // The signal went in at the setpgid it was meant for: a job leader (its own group) or a member joining the group before it.
+      const call = setpgidCall(result.trace, inject);
+      expect(call, `${moment}: setpgid call ${inject} is in the trace`).not.toBeNull();
+      if (leader) expect(call![0], `${moment}: call ${inject} makes a new group`).toBe(call![1]);
+      else expect(call![1], `${moment}: call ${inject} joins the group of call ${inject - 1}`).toBe(setpgidCall(result.trace, inject - 1)![0]);
+      expect(result.trace, `${moment}: the signal was injected`).toMatch(new RegExp(`--- ${signal} \\{si_signo=${signal}, si_code=SI_KERNEL\\} ---`));
+      await expectStoppedCleanly(probe, result);
+    }, 120_000);
+
+    it('SIGTERM during the dump (a pg_dump that is running) stops it and its child, frees the lock, leaves nothing', async () => {
+      const started = path.join(probeDir, 'busy-dump-started');
+      const probe: Probe = { name: 'during-dump', signal: 'SIGTERM', dump: await busyDump(started), afterFile: started };
+      await expectStoppedCleanly(probe, await runSignalProbe(probe));
+    }, 120_000);
+
+    it('SIGTERM during the database encryption (a gpg that is running) stops gpg and pg_dump, frees the lock, leaves nothing', async () => {
+      const started = path.join(probeDir, 'busy-gpg-started');
+      const probe: Probe = { name: 'during-gpg', signal: 'SIGTERM', dump: await paddedDump(), afterFile: started, env: { PATH: await busyGpgPath(started) } };
+      await expectStoppedCleanly(probe, await runSignalProbe(probe));
+    }, 120_000);
+
+    it('a child that misses the first TERM (as one forked by bash that has not yet exec\'d) is reached by the TERM sent again', async () => {
+      const started = path.join(probeDir, 'deaf-at-first-started');
+      const probe: Probe = { name: 'deaf-at-first', signal: 'SIGTERM', dump: await deafAtFirstDump(started), afterFile: started };
+      const result = await runSignalProbe(probe);
+      expect(result.elapsedMs, 'stopped well before the 10 s stop wait ends').toBeLessThan(8_000);
+      await expectStoppedCleanly(probe, result);
+    }, 120_000);
+  });
 
   describe('concurrency, snapshot, credentials, and work-area behavior', () => {
     const dbPassword = decodeURIComponent(new URL(databaseUrl).password);
