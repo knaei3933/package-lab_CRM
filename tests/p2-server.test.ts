@@ -755,6 +755,51 @@ describe('R33 maker master and recipient addresses', () => {
   });
 });
 
+// ================================================ p7/decide L-2: one amount rule for maker PO create and PATCH
+describe('p7/decide L-2: maker PO amounts are checked when the paper is written, like PATCH …/amounts', () => {
+  let chain: Awaited<ReturnType<typeof approvedOrder>>;
+  const BAD_AMOUNTS: Array<[string, unknown]> = [
+    ['a negative total', { currency: 'JPY', totalAmount: '-5000' }],
+    ['a word', { currency: 'JPY', totalAmount: 'abc' }],
+    ['four decimals', { currency: 'JPY', totalAmount: '12.3456' }],
+    ['an exponent', { currency: 'JPY', totalAmount: '1e9' }],
+    ['40 digits', { currency: 'JPY', totalAmount: '1'.repeat(40) }],
+    ['full-width digits and separators', { currency: 'JPY', totalAmount: '１，０００' }],
+    ['an unknown currency', { currency: 'ZZZ', totalAmount: '1000' }],
+    ['a lower-case currency', { currency: 'jpy', totalAmount: '1000' }],
+    ['a number instead of text', { currency: 'JPY', totalAmount: 1000 }]
+  ];
+  const counts = async () => (await pool.query(`select
+      (select count(*) from maker_purchase_orders) as papers,
+      (select count(*) from audit_events) as audit,
+      (select count(*) from maker_po_display_numbers) as numbers`)).rows[0];
+
+  beforeAll(async () => { chain = await approvedOrder(); });
+
+  it.each(BAD_AMOUNTS)('create refuses %s with 422 INVALID_MAKER_PO_AMOUNTS and stores nothing', async (_name, amounts) => {
+    const before = await counts();
+    const refused = await createPaper(chain.orderId, { recipientAddress: PAPER_RECIPIENT, amounts });
+    expect([refused.status, refused.body.code], JSON.stringify(refused.body)).toEqual([422, 'INVALID_MAKER_PO_AMOUNTS']);
+    expect(await counts()).toEqual(before);
+    expect(await papersOf(chain.orderId)).toHaveLength(0);
+  });
+
+  it('a plain amount in a listed currency is written; PATCH refuses the same 9 shapes on that draft', async () => {
+    const created = await createPaper(chain.orderId, { recipientAddress: PAPER_RECIPIENT, amounts: { currency: 'USD', totalAmount: '312000.50' } });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const [paper] = await papersOf(chain.orderId);
+    expect((paper!.snapshot as any).amounts).toEqual({ currency: 'USD', totalAmount: '312000.50' });
+    const card = await get('admin', `/api/maker-purchase-orders/${created.body.id}/approval-card`);
+    const expectedSnapshotSha256 = card.body.makerPurchaseOrder.approvalSnapshotSha256;
+    const before = await counts();
+    for (const [name, amounts] of BAD_AMOUNTS) {
+      const refused = await patch('admin', `/api/maker-purchase-orders/${created.body.id}/amounts`, { amounts, expectedSnapshotSha256 });
+      expect([name, refused.status, refused.body.code]).toEqual([name, 422, 'INVALID_MAKER_PO_AMOUNTS']);
+    }
+    expect(await counts()).toEqual(before);
+  });
+});
+
 // ================================================ R33 recipientAddressId
 describe('R33 maker PO created from a master address', () => {
   let chain: Awaited<ReturnType<typeof approvedOrder>>;

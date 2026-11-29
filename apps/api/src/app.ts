@@ -61,6 +61,7 @@ import {
   normalizedEvidenceText,
   TEXT_LIKE_EVIDENCE_MIME_TYPES,
   APPROVAL_ORGANIZATION_ISSUER,
+  validateMakerPoAmounts,
   validateMakerPoRecipientAddress,
   UNIT_LABELS_JA,
   makerChainTransitionRefusal,
@@ -8168,11 +8169,12 @@ export function createApp({
     }
     let amounts: { currency: string; totalAmount: string } | null = null;
     if (body?.amounts !== undefined && body?.amounts !== null) {
-      if (typeof body.amounts?.currency !== 'string' || body.amounts.currency.length === 0
-        || typeof body.amounts?.totalAmount !== 'string' || body.amounts.totalAmount.length === 0) {
+      // p7/decide L-2: the same amount rule as PATCH …/amounts (listed currency, plain decimal total).
+      const amountsCheck = validateMakerPoAmounts(body.amounts);
+      if (!amountsCheck.ok) {
         return context.json({ error: '金額は currency と totalAmount の文字列です', code: 'INVALID_MAKER_PO_AMOUNTS' }, 422);
       }
-      amounts = { currency: body.amounts.currency, totalAmount: body.amounts.totalAmount };
+      amounts = amountsCheck.amounts;
     }
     const now = new Date();
 
@@ -8394,12 +8396,11 @@ export function createApp({
     if (typeof expected !== 'string' || !/^[0-9a-f]{64}$/.test(expected)) {
       return context.json({ error: '承認する発注書の確認値がありません。承認カードを開き直してから承認してください', code: 'EXPECTED_SNAPSHOT_SHA256_REQUIRED' }, 422);
     }
-    const raw = body?.amounts as { currency?: unknown; totalAmount?: unknown } | null | undefined;
-    if (!raw || typeof raw.currency !== 'string' || !/^[A-Z]{3}$/.test(raw.currency)
-      || typeof raw.totalAmount !== 'string' || !/^\d{1,12}(\.\d{1,2})?$/.test(raw.totalAmount)) {
+    const amountsCheck = validateMakerPoAmounts(body?.amounts);
+    if (!amountsCheck.ok) {
       return context.json({ error: '金額は currency と totalAmount の文字列です', code: 'INVALID_MAKER_PO_AMOUNTS' }, 422);
     }
-    const amounts = { currency: raw.currency, totalAmount: raw.totalAmount };
+    const amounts = amountsCheck.amounts;
     if (existing.status !== 'DRAFT') {
       return context.json({ error: '代表承認前のメーカー発注書だけ金額を変更できます', code: 'MAKER_PO_TRANSITION_BLOCKED' }, 422);
     }

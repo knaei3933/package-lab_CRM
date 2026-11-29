@@ -1187,3 +1187,23 @@ export function validateMakerPoRecipientAddress(value: unknown): RecipientAddres
   }
   return { ok: true, address };
 }
+
+/** p7/decide L-2: the currencies a maker PO amount may name (the screen's list, ORDER_FACT_CURRENCIES). */
+export const MAKER_PO_AMOUNT_CURRENCIES = ['JPY', 'USD', 'CNY', 'KRW'] as const;
+/** At most 12 integer digits and 2 decimals: the amount as the representative types it (no sign, no separators). */
+const MAKER_PO_TOTAL_AMOUNT_PATTERN = /^\d{1,12}(\.\d{1,2})?$/;
+
+export type MakerPoAmountsInput = { ok: true; amounts: { currency: string; totalAmount: string } } | { ok: false };
+
+/**
+ * One rule for the maker PO amounts, used when the paper is written (POST …/maker-purchase-orders)
+ * and when its amount is corrected (PATCH …/amounts): an object with a listed currency and a plain
+ * decimal total. Anything else is INVALID_MAKER_PO_AMOUNTS, before anything is stored.
+ */
+export function validateMakerPoAmounts(raw: unknown): MakerPoAmountsInput {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false };
+  const { currency, totalAmount } = raw as { currency?: unknown; totalAmount?: unknown };
+  if (typeof currency !== 'string' || !(MAKER_PO_AMOUNT_CURRENCIES as readonly string[]).includes(currency)) return { ok: false };
+  if (typeof totalAmount !== 'string' || !MAKER_PO_TOTAL_AMOUNT_PATTERN.test(totalAmount)) return { ok: false };
+  return { ok: true, amounts: { currency, totalAmount } };
+}
