@@ -93,6 +93,8 @@ beforeAll(async () => {
     '#!/bin/sh',
     'deaf=${FAKE_RESTORE_DEAF:-}',
     'if [ "$deaf" = 1 ]; then trap "" TERM; fi',
+    // FAKE_RESTORE_SPAWN_ON_TERM=1: at TERM it starts one more child and ends at once (a child forked after the stop listed the tree)
+    'if [ "${FAKE_RESTORE_SPAWN_ON_TERM:-}" = 1 ]; then trap \'sleep 30 & exit 143\' TERM; fi',
     'echo $$ > "$FAKE_DIR/restore.pid"',
     'if [ "$deaf" = 1 ]; then : > "$FAKE_DIR/restore-started"; sleep 1; trap \'kill $child 2>/dev/null; exit 143\' TERM; fi',
     'sleep 30 & child=$!',
@@ -332,6 +334,14 @@ describe('run-restore-drill.sh stops on TERM, INT and HUP at any moment (p7/sigt
   // The shared stop sends TERM again every half second (scripts/lib/stop-tree.sh resignal_tree), as backup-kanei.sh does. The stand-in
   // hears TERM from 1 s after it started: with the half-second TERM it is stopped by about 1.5 s, without it only the 10 s stop wait
   // ends (and it is left running).
+  // A child forked after the stop has listed the tree, whose parent then ends, is adopted by init: it is in no list of the tree. It is
+  // still in the restore proof job's process group, which the stop reads once more before it ends (repeat run 6 of this branch left a
+  // `sleep 30` of the stand-in this way, at random; here it happens every time).
+  it('a process the restore proof forks at the TERM, as it ends, is stopped too (found in the job\'s process group)', async () => {
+    const run: Run = { name: 'drill-spawn-at-term', target: 'drill', signal: 'SIGTERM', afterFile: 'restore-started', env: { FAKE_RESTORE_SPAWN_ON_TERM: '1' } };
+    expectStoppedCleanly(run, await runAndSignal(run));
+  }, 60_000);
+
   it('a restore proof that misses the first TERM (as one forked by bash that has not yet exec\'d) is reached by the TERM sent again', async () => {
     const run: Run = { name: 'drill-deaf-at-first', target: 'drill', signal: 'SIGTERM', afterFile: 'restore-started', env: { FAKE_RESTORE_DEAF: '1' } };
     const result = await runAndSignal(run);

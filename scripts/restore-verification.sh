@@ -152,8 +152,10 @@ gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --agent-program "$keyring_agen
   | "${PG_RESTORE_CMD:-pg_restore}" -w --dbname="$PGDATABASE" --no-owner --exit-on-error &
 database_job_pid=$!
 set +m
+remember_job_group "$database_job_pid"
 resume_signals
 wait "$database_job_pid" || exit "$?"
+forget_job_group
 echo 'restore stage: documents'
 defer_signals
 set -m
@@ -161,8 +163,10 @@ gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --agent-program "$keyring_agen
   | tar --extract --directory="$RESTORED_STORAGE_DIR" &
 documents_job_pid=$!
 set +m
+remember_job_group "$documents_job_pid"
 resume_signals
 wait "$documents_job_pid" || exit "$?"
+forget_job_group
 echo 'restore stage: schema preflight'
 expected_manifest="$work/expected-manifest.json"
 gpg --no-options --homedir "$RESTORE_GPG_HOMEDIR" --agent-program "$keyring_agent_option" --pinentry-mode error --batch --quiet --output "$expected_manifest" \

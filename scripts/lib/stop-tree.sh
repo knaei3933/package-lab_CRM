@@ -13,6 +13,9 @@
 # The caller sets stop_tree_label (the first words of the stderr line) and calls install_stop_traps after its EXIT trap.
 
 stop_pids=()
+# The process groups of this script's job that is running now (remember_job_group). A process of the job whose parent ended between
+# the list and the TERM is adopted by init and no longer in the tree, but it is still in the job's group: it is found there.
+stop_groups=()
 deferred_signal=0
 saved_signal_traps=
 
@@ -38,27 +41,50 @@ proc_fields() {
   fields=($rest)
   proc_state=${fields[0]-}
   proc_ppid=${fields[1]-}
+  proc_pgrp=${fields[2]-}
   proc_start=${fields[19]-}
   [[ "$proc_ppid" =~ ^[0-9]+$ && "$proc_start" =~ ^[0-9]+$ ]]
 }
 
-# Every descendant of $1 is appended to stop_pids as "pid:starttime" (shell builtins only: no helper process joins the tree).
+# Every descendant of $1 is appended to stop_pids as "pid:starttime" (shell builtins only: no helper process joins the tree), and
+# then every other process of a group in stop_groups (this script's running job: set -m gave it a group of its own).
 collect_descendants() {
-  local -A children=()
-  local entry pid proc_state proc_ppid proc_start child queue head=0
+  local -A children=() listed=()
+  local entry pid proc_state proc_ppid proc_pgrp proc_start child queue head=0 group
+  local -a members=()
+  local groups=" ${stop_groups[*]-} "
   for entry in /proc/[0-9]*/stat; do
     pid=${entry#/proc/}; pid=${pid%/stat}
     proc_fields "$pid" || continue
     children[$proc_ppid]+="$pid:$proc_start "
+    if [[ "$groups" == *" $proc_pgrp "* && "$pid" != "$$" ]]; then members+=("$pid:$proc_start"); fi
   done
   queue=("$1")
   while (( head < ${#queue[@]} )); do
     for child in ${children[${queue[head]}]-}; do
       stop_pids+=("$child")
+      listed[$child]=1
       queue+=("${child%%:*}")
     done
     head=$(( head + 1 ))
   done
+  for group in "${members[@]}"; do
+    [[ -n "${listed[$group]-}" ]] || stop_pids+=("$group")
+  done
+}
+
+# Called with a pid of the job just started (set -m): remembers its process group (not this script's own group).
+remember_job_group() {
+  local proc_state proc_ppid proc_pgrp proc_start own
+  proc_fields "$$" || return 0
+  own=$proc_pgrp
+  proc_fields "$1" || return 0
+  if [[ "$proc_pgrp" =~ ^[0-9]+$ && "$proc_pgrp" != "$own" ]]; then stop_groups=("$proc_pgrp"); fi
+}
+
+# Called once the job has ended (its `wait` returned): its group id may be used again by another process later.
+forget_job_group() {
+  stop_groups=()
 }
 
 # The same process that was listed (pid AND start time) and not a zombie.
@@ -113,7 +139,15 @@ stop_tree() {
     for entry in "${stop_pids[@]}"; do
       if pid_is_running "$entry"; then running+="${entry%%:*} "; fi
     done
-    [[ -n "$running" ]] || return 0
+    if [[ -z "$running" ]]; then
+      # Nothing listed runs any more. Read the tree and the job's group once again before ending: a process forked after the last
+      # list (by a child that then ended at TERM) is in neither list, and would be left running.
+      resignal_tree
+      for entry in "${stop_pids[@]}"; do
+        if pid_is_running "$entry"; then running+="${entry%%:*} "; fi
+      done
+      [[ -n "$running" ]] || return 0
+    fi
     (( tenth < limit )) && sleep 0.1
     if (( tenth < limit && tenth % 5 == 4 )); then resignal_tree; fi
   done
@@ -164,6 +198,10 @@ run_job() {
   "$@" &
   job_pid=$!
   set +m
+  remember_job_group "$job_pid"
   resume_signals
-  wait "$job_pid"
+  local status=0
+  wait "$job_pid" || status=$?
+  forget_job_group
+  return "$status"
 }
