@@ -1307,7 +1307,8 @@ describe('backup and restore runtime operations', () => {
       const endedAt = Date.now();
       // When the script has exited: one look. When it hung: the state at the deadline (shown in the failure message).
       const lockFreeAtExit = await lockIsFree();
-      const trace = probe.inject && existsSync(traceFile) ? await readFile(traceFile, 'utf8') : '';      if (probe.inject) {
+      const trace = probe.inject && existsSync(traceFile) ? await readFile(traceFile, 'utf8') : '';
+      if (probe.inject) {
         const injected = new RegExp(`^(\\d+\\.\\d+) --- ${probe.signal} \\{si_signo=${probe.signal}, si_code=SI_KERNEL\\} ---$`, 'm').exec(trace);
         if (injected) signalledAt = Math.round(Number(injected[1]) * 1000);
       }
@@ -1375,6 +1376,32 @@ describe('backup and restore runtime operations', () => {
       else expect(call![1], `${moment}: call ${inject} joins the group of call ${inject - 1}`).toBe(setpgidCall(result.trace, inject - 1)![0]);
       expect(result.trace, `${moment}: the signal was injected`).toMatch(new RegExp(`--- ${signal} \\{si_signo=${signal}, si_code=SI_KERNEL\\} ---`));
       await expectStoppedCleanly(probe, result);
+    }, 120_000);
+
+    /** A folder with a tar that, for the document archive (--create), first writes 1 MiB (more than a pipe holds), then runs the real tar. */
+    async function paddedTarPath() {
+      const realTar = (await execFileAsync('sh', ['-c', 'command -v tar'])).stdout.trim();
+      const folder = path.join(probeDir, 'padded-tar-bin');
+      await mkdir(folder, { recursive: true, mode: 0o700 });
+      await writeFile(path.join(folder, 'tar'), [
+        '#!/bin/sh',
+        'case " $* " in *" --create "*) head -c 1048576 /dev/zero ;; esac',
+        `exec ${JSON.stringify(realTar)} "$@"`
+      ].join('\n') + '\n', { mode: 0o700 });
+      return `${folder}:${process.env.PATH ?? ''}`;
+    }
+
+    // p7/sigterm2 Low-2: the row above (inject 4) passes without the deferral around the document pipeline too, because the test
+    // documents are small: tar's output fits in the pipe, tar ends, and a trap that waits for it goes on. Real documents are larger
+    // than a pipe holds. Here tar first writes 1 MiB, so a trap that ran between tar and gpg would wait for a tar that waits for a
+    // reader that does not exist yet: the script would hang (p7-sigterm-accept mutant A1 survived; this run must fail with it).
+    it('SIGTERM while the document pipeline is being started, with an archive larger than a pipe holds: ends in bounded time with 143, no process, the lock free, no partial file', async () => {
+      const probe: Probe = { name: 'inject-4-padded-tar', signal: 'SIGTERM', inject: 4, dump: await paddedDump(), env: { PATH: await paddedTarPath() } };
+      const result = await runSignalProbe(probe);
+      const call = setpgidCall(result.trace, 4);
+      expect(call, 'setpgid call 4 (tar, the document pipeline leader) is in the trace').not.toBeNull();
+      expect(call![0], 'call 4 makes a new group').toBe(call![1]);
+      expect(result.trace, 'the signal was injected').toMatch(/--- SIGTERM \{si_signo=SIGTERM, si_code=SI_KERNEL\} ---/);      await expectStoppedCleanly(probe, result);
     }, 120_000);
 
     /** The setpgid and rt_sigaction lines of a trace, in order (rt_sigaction: the signal it sets; setpgid: [child, group]). */
