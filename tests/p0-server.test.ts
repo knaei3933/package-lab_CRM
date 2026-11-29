@@ -784,9 +784,19 @@ describe('R09 every refusal carries a stable code and safe Japanese text', () =>
     for (const [code, message] of Object.entries(ERROR_MESSAGES_JA)) {
       expect(isSafeUserMessage(message), code).toBe(true);
     }
-    const documented = await readFile(path.resolve('docs/api/ERROR_CODES.md'), 'utf8');
-    const notDocumented = Object.keys(ERROR_MESSAGES_JA).filter((code) => !documented.includes(`\`${code}\``));
-    expect(notDocumented).toEqual([]);
+    // p7/lowfix (p7-stack2-accept1 Low-2): a code counts as documented only by its own table row
+    // (`| \`CODE\`` at the start of a line, the same pattern as tests/web-p0-error-dictionary.test.ts),
+    // not by being named in another row's note. And the two sets are equal both ways.
+    const documentedText = await readFile(path.resolve('docs/api/ERROR_CODES.md'), 'utf8');
+    const documented = new Set([...documentedText.matchAll(/^\| `([A-Z][A-Z0-9_]+)`/gm)].map((match) => match[1]!));
+    const apiCodes = new Set(Object.keys(ERROR_MESSAGES_JA));
+    const notDocumented = [...apiCodes].filter((code) => !documented.has(code)).sort();
+    const notInApi = [...documented].filter((code) => !apiCodes.has(code)).sort();
+    expect(
+      { notDocumented, notInApi },
+      `ERROR_MESSAGES_JA keys and the ERROR_CODES.md table codes differ — missing from the table: ${notDocumented.join(', ') || '(none)'}; in the table but not in ERROR_MESSAGES_JA: ${notInApi.join(', ') || '(none)'}`
+    ).toEqual({ notDocumented: [], notInApi: [] });
+    expect(documented.size).toBe(apiCodes.size);
   });
 
   it('normalizes English core messages, enums, field names and internal URLs (unit)', () => {
