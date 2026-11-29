@@ -1,6 +1,7 @@
 import type { Hono } from 'hono';
 import type { AuditEntityType } from './audit-entity-types.js';
 import { hasUnsafePostgresText } from './input-validation.js';
+import { ERROR_MESSAGES_JA } from './error-codes.js';
 import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 import {
   accounts,
@@ -110,7 +111,8 @@ export function parseOrderFactsInput(body: unknown): { ok: true; value: OrderFac
       && typeof raw.orderedUnit === 'string' && (MEASURE_UNITS as readonly string[]).includes(raw.orderedUnit)) {
       out.quantity = { orderedQuantity: orderFactsQuantity(raw.orderedQuantity)!, orderedUnit: raw.orderedUnit as MeasureUnit };
     } else {
-      return { ok: false, message: '数量は 0 より大きい数字（小数 3 桁まで）と単位を一緒に入力してください' };
+      // p7/decide L-3: the same sentence as docs/api/ERROR_CODES.md and the screen dictionary.
+      return { ok: false, message: ERROR_MESSAGES_JA.SEVEN_PO_ORDER_FACTS_INVALID! };
     }
   }
   if (has('totalAmount') || has('currency')) {
@@ -119,7 +121,7 @@ export function parseOrderFactsInput(body: unknown): { ok: true; value: OrderFac
       && typeof raw.currency === 'string' && CURRENCY_PATTERN.test(raw.currency)) {
       out.amount = { totalAmount: raw.totalAmount, currency: raw.currency };
     } else {
-      return { ok: false, message: '金額は数字（小数 2 桁まで）と通貨コード（英大文字 3 文字）を一緒に入力してください' };
+      return { ok: false, message: ERROR_MESSAGES_JA.SEVEN_PO_ORDER_FACTS_INVALID! };
     }
   }
   if (out.quantity === undefined && out.amount === undefined) {

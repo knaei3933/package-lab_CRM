@@ -16,6 +16,9 @@ import { sql } from 'drizzle-orm';
 import { accounts, createDatabase, projectAssignments, projects, sessions, users, uuidv7 } from '@kanei/db';
 import { createApp } from '../apps/api/src/app.js';
 import { issueToken, SESSION_COOKIE, sessionTokenHashForRole } from '../apps/api/src/auth.js';
+import { readFileSync } from 'node:fs';
+import { ERROR_MESSAGES_JA } from '../apps/api/src/error-codes.js';
+import { ERROR_DICTIONARY } from '../apps/web/src/lib/error-dictionary-data.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
 if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) {
@@ -262,7 +265,7 @@ describe('2. a quantity finer than 3 decimal places is refused, never rounded', 
     for (const quantity of ['12.3456', '0.0004', '1e-7', '0.000', '0', '-0.01', '-1', '12.3450001']) {
       const answer = await send('staff', 'PUT', `/api/seven-purchase-orders/${fx.sevenPoId}/order-facts`, { orderedQuantity: quantity, orderedUnit: 'sheets' });
       if (answer.status !== 422 || answer.json?.code !== 'SEVEN_PO_ORDER_FACTS_INVALID') failures.push(`${quantity}: ${answer.status} ${answer.text}`);
-      else if (!String(answer.json.error).includes('小数 3 桁まで')) failures.push(`${quantity}: text ${answer.json.error}`);
+      else if (answer.json.error !== ERROR_MESSAGES_JA.SEVEN_PO_ORDER_FACTS_INVALID) failures.push(`${quantity}: text ${answer.json.error}`);
     }
     expect(failures).toEqual([]);
     expect(await snapshotAll()).toBe(before);
@@ -309,5 +312,27 @@ describe('2b. p7/decide L-1 / L-6: the largest quantity is the column\'s 11 inte
     expect(saved.status, saved.text).toBe(200);
     const row = (await pool.query('select ordered_quantity::text as q from seven_po_order_facts where seven_purchase_order_id = $1', [fx.sevenPoId])).rows[0];
     expect(row.q).toBe('99999999999.999');
+  });
+});
+
+describe('p7/decide L-3: the seven PO order-facts refusal has one sentence (API, ERROR_CODES.md, screen dictionary)', () => {
+  const sentence = ERROR_MESSAGES_JA.SEVEN_PO_ORDER_FACTS_INVALID!;
+
+  it('the document and the screen dictionary carry the same sentence as the API list', () => {
+    const documented = readFileSync(path.resolve('docs/api/ERROR_CODES.md'), 'utf8')
+      .split('\n').find((line) => line.startsWith('| \`SEVEN_PO_ORDER_FACTS_INVALID\` |'));
+    expect(documented?.split(' | ')[2]).toBe(sentence);
+    expect(ERROR_DICTIONARY.SEVEN_PO_ORDER_FACTS_INVALID!.ja).toBe(`${sentence}。`);
+  });
+
+  it.each([
+    ['a too-fine quantity', { orderedQuantity: '12.3456', orderedUnit: 'sheets' }],
+    ['a quantity without its unit', { orderedQuantity: '12', orderedUnit: null }],
+    ['an amount with 3 decimals', { totalAmount: '1.005', currency: 'JPY' }],
+    ['a lower-case currency', { totalAmount: '5', currency: 'jpy' }]
+  ])('the route answers %s with exactly that sentence', async (_name, body) => {
+    const answer = await send('admin', 'PUT', `/api/seven-purchase-orders/${fx.sevenPoId}/order-facts`, body);
+    expect([answer.status, answer.json?.code], answer.text).toEqual([422, 'SEVEN_PO_ORDER_FACTS_INVALID']);
+    expect(answer.json.error).toBe(sentence);
   });
 });
