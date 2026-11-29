@@ -284,6 +284,69 @@ describe('a remembered job group is the job\'s only while it is the same group (
   });
 });
 
+describe('the lib\'s guards against signalling others (p7/sigterm3 Low-6)', () => {
+  // p7-sigterm2-accept Low-6: mutants X1 (no start-time check before a TERM), X2 (forget_job_group forgets nothing), X3 (the
+  // script's own group is remembered too) and X8 (nothing sent with /proc unreadable) survived. X1 and X8 are caught by the cases
+  // above, which now run the lib (a reused pid is left alone; with /proc unreadable the jobs get TERM). These two catch X3 and X2.
+
+  // The harness leads a session and group of its own (setsid): its own group holds only the harness and its children, never the test
+  // runner. A process of that group that has left the tree (a double fork: init adopted it) must not be taken for a job's.
+  it('the script\'s own process group is never remembered: a process of it outside the tree is not listed', async () => {
+    const file = await harness('own-group', [
+      'pidfile="${0%.sh}.orphan"',
+      '# a process of this harness\'s own group that is no longer in its tree',
+      '( sleep $dur >/dev/null 2>&1 & echo $! > "$pidfile" ) >/dev/null 2>&1',
+      'orphan=$(cat "$pidfile")',
+      'echo "orphan in own group: $([[ "$(cut -d" " -f5 "/proc/$orphan/stat")" == "$(cut -d" " -f5 "/proc/$$/stat")" ]] && echo yes || echo no)"',
+      '# a child started without job control: it is in this script\'s own group, and remember_job_group must not take that group',
+      'sleep $dur >/dev/null 2>&1 & child=$!',
+      'sleep 0.2',
+      'remember_job_group "$child"',
+      'echo "groups remembered: ${#stop_groups[@]}"',
+      'stop_pids=()',
+      'collect_descendants "$$"',
+      'for entry in "${stop_pids[@]}"; do [[ "${entry%%:*}" == "$orphan" ]] && echo "orphan: LISTED"; [[ "${entry%%:*}" == "$child" ]] && echo "child: listed"; done',
+      'kill "$child" "$orphan" 2>/dev/null; wait 2>/dev/null',
+      'true'
+    ]);
+    const { stdout } = await execFileAsync('setsid', ['-w', 'bash', file], { env: { ...process.env, STOP_TREE_LIB: LIB }, timeout: 30_000 });
+    expect(stdout).toContain('orphan in own group: yes');
+    expect(stdout).toContain('groups remembered: 0');
+    expect(stdout).toContain('child: listed');
+    expect(stdout).not.toContain('orphan: LISTED');
+  });
+
+  // A job (its own group) that leaves a process in its group when it ends. While the group is remembered that process is found there
+  // (it has left the tree); once the job's `wait` has returned and forget_job_group has run, it is not looked for any more.
+  it('after forget_job_group, the processes of the job\'s group are not collected any more', async () => {
+    const file = await harness('forget', [
+      'pidfile="${0%.sh}.left"',
+      'set -m',
+      'sh -c \'sleep "$1" >/dev/null 2>&1 & echo $! > "$2"; sleep 0.3; exit 0\' sh "$dur" "$pidfile" >/dev/null 2>&1 & job=$!',
+      'set +m',
+      'remember_job_group "$job"',
+      'wait "$job"',
+      'left=$(cat "$pidfile")',
+      'echo "left in the job group: $([[ "$(cut -d" " -f5 "/proc/$left/stat")" == "$job" ]] && echo yes || echo no)"',
+      'stop_pids=()',
+      'collect_descendants "$$"',
+      'for entry in "${stop_pids[@]}"; do [[ "${entry%%:*}" == "$left" ]] && echo "before forget: listed"; done',
+      'forget_job_group "$job"',
+      'echo "groups remembered: ${#stop_groups[@]}"',
+      'stop_pids=()',
+      'collect_descendants "$$"',
+      'for entry in "${stop_pids[@]}"; do [[ "${entry%%:*}" == "$left" ]] && echo "after forget: LISTED"; done',
+      'kill "$left" 2>/dev/null',
+      'true'
+    ]);
+    const stdout = await run(file);
+    expect(stdout).toContain('left in the job group: yes');
+    expect(stdout).toContain('before forget: listed');
+    expect(stdout).toContain('groups remembered: 0');
+    expect(stdout).not.toContain('after forget: LISTED');
+  });
+});
+
 describe('a step of an EXIT cleanup ends in bounded time (p7/sigterm3 Low-3)', () => {
   // The cleanups ignore TERM, INT and HUP (and so does what they start), so a step that waits on something outside is bounded instead:
   // run_bounded returns 124 when the time is up, names the step on stderr and leaves it running (no KILL, as for the stop wait).
