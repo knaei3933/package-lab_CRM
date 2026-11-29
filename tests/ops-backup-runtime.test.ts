@@ -1389,6 +1389,25 @@ describe('backup and restore runtime operations', () => {
       expect(result.elapsedMs, 'stopped well before the 10 s stop wait ends').toBeLessThan(8_000);
       await expectStoppedCleanly(probe, result);
     }, 120_000);
+
+    it('a process that joins the tree after the first TERM is listed and stopped too (the TERM sent again re-reads the tree)', async () => {
+      // The stand-in misses the first TERM, then starts a child (node, which sets its own TERM handler, so the ignored TERM is not
+      // inherited) and ends at a TERM WITHOUT stopping that child. The child was not in the first list: only a list read again reaches it.
+      const started = path.join(probeDir, 'late-child-started');
+      const dump = await writeProbeFile('late-child-dump.sh', [
+        '#!/bin/sh',
+        "trap '' TERM",
+        `if [ "$1" = "--version" ]; then exec ${JSON.stringify(realDump)} --version; fi`,
+        `: > ${JSON.stringify(started)}`,
+        'sleep 1',
+        `node -e "process.on('SIGTERM', () => process.exit(0)); setTimeout(() => undefined, 30000)" ${JSON.stringify(path.join(probeDir, 'late-child'))} &`,
+        "trap 'exit 143' TERM",
+        'wait $!',
+        'exit 29'
+      ]);
+      const probe: Probe = { name: 'late-child', signal: 'SIGTERM', dump, afterFile: started };
+      await expectStoppedCleanly(probe, await runSignalProbe(probe));
+    }, 120_000);
   });
 
   describe('concurrency, snapshot, credentials, and work-area behavior', () => {
