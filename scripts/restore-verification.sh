@@ -29,7 +29,15 @@ fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/kanei-restore-XXXXXX")
 chmod 0700 "$work"
 restore_status=0
-cleanup() { restore_status=$?; rm -rf "$work"; exit "$restore_status"; }
+# p7/sigterm3 Low-2: the cleanup ignores TERM, INT and HUP from its first step on (`trap ''`, which the rm inherits): the stop of a
+# caller (the drill or backup-kanei.sh sends TERM to its whole tree every half second) or a second signal no longer kills the rm half
+# way, which left kanei-restore-XXXXXX behind. The exit code is the one decided before the cleanup; the rm is local and ends.
+cleanup() {
+  restore_status=$?
+  trap '' TERM INT HUP
+  rm -rf "$work"
+  exit "$restore_status"
+}
 trap cleanup EXIT
 # p7/sigterm2 Low-5: TERM, INT and HUP stop the whole process tree (gpg, pg_restore, tar and their children), then exit 143 / 130
 # / 129, so cleanup removes the work folder only after them. The two decrypting pipelines are background jobs this script waits

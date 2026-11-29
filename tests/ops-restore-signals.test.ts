@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -25,6 +25,8 @@ let bin = '';
 let drillScript = '';
 let tmp = '';
 let input = '';
+let rmBin = '';
+let nestDrill = '';
 
 async function writeExecutable(file: string, lines: string[]) {
   await writeFile(file, lines.join('\n') + '\n', { mode: 0o700 });
@@ -81,6 +83,28 @@ beforeAll(async () => {
     'cat > /dev/null'
   ]);
   for (const name of ['gpgconf', 'gpg-connect-agent', 'gpg-agent']) await writeExecutable(path.join(bin, name), ['#!/bin/sh', 'exit 0']);
+  // p7/sigterm3 Low-2: an rm (first on PATH for the nested runs only) that writes its start, takes FAKE_RM_SLEEP seconds, runs the real
+  // rm and writes its end, naming whose work folder it removes. The real drill, restore-verification.sh and lib, side by side.
+  const realRm = execFileSync('sh', ['-c', 'command -v rm'], { encoding: 'utf8' }).trim();
+  rmBin = path.join(dir, 'rm-bin');
+  await mkdir(rmBin, { recursive: true, mode: 0o700 });
+  await writeExecutable(path.join(rmBin, 'rm'), [
+    '#!/bin/sh',
+    'for last; do :; done',
+    'case "$last" in *kanei-restore-drill-*) who=drill ;; *kanei-restore-*) who=restore ;; *) who=other ;; esac',
+    'echo "start $who" >> "$FAKE_DIR/rm-log"',
+    'sleep "${FAKE_RM_SLEEP:-0}"',
+    `${JSON.stringify(realRm)} "$@"`,
+    'status=$?',
+    'echo "end $who" >> "$FAKE_DIR/rm-log"',
+    'exit "$status"'
+  ]);
+  nestDrill = path.join(dir, 'nest-scripts', 'run-restore-drill.sh');
+  await mkdir(path.join(dir, 'nest-scripts'), { recursive: true, mode: 0o700 });
+  await writeExecutable(nestDrill, [readFileSync(drillSource, 'utf8')]);
+  await writeExecutable(path.join(dir, 'nest-scripts', 'restore-verification.sh'), [readFileSync(restoreScript, 'utf8')]);
+  const nestLib = path.join(path.dirname(drillSource), 'lib');
+  if (existsSync(nestLib)) await cp(nestLib, path.join(dir, 'nest-scripts', 'lib'), { recursive: true });
   // the drill runs restore-verification.sh from its own folder: a copy of the drill (and of the shared stop functions) next to a
   // stand-in restore proof that says it started, then takes 30 s in a child it does not stop when it ends
   drillScript = path.join(dir, 'drill-scripts', 'run-restore-drill.sh');
@@ -141,12 +165,18 @@ type Run = {
   /** or injected by strace at the when-th call of the script's own process */
   inject?: { call: 'setpgid' | 'rt_sigaction'; when: number };
   traceSigaction?: boolean;
+  /** p7/sigterm3: another copy of the script to run (the nested drill), a folder first on PATH, a second signal once this file
+   * exists, and the exit code the script must end with when it is not the first signal's */
+  script?: string;
+  pathPrefix?: string;
+  second?: { afterFile: string; signal: NodeJS.Signals };
+  expectCode?: number;
 };
 
 function environmentFor(run: Run, runDir: string, token: string): NodeJS.ProcessEnv {
   const common = {
     NODE_ENV: 'test' as const, // the type requires it; nothing else of the test runner's environment is passed on but PATH
-    PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`, HOME: dir, LANG: 'C', TMPDIR: tmp, KANEI_PREFLIGHT_TMPDIR: tmp,
+    PATH: `${run.pathPrefix ? `${run.pathPrefix}:` : ''}${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`, HOME: dir, LANG: 'C', TMPDIR: tmp, KANEI_PREFLIGHT_TMPDIR: tmp,
     FAKE_DIR: runDir, KANEI_SIGNAL_PROBE: token,
     RESTORE_CONFIRM_TOKEN: 'kanei-restore-confirm-20261119',
     BACKUP_DATABASE_GPG: path.join(input, 'database.dump.gpg'), BACKUP_DOCUMENTS_GPG: path.join(input, 'documents.tar.gpg'),
@@ -168,7 +198,7 @@ async function runAndSignal(run: Run) {
   const runDir = path.join(dir, 'runs', run.name);
   await rm(runDir, { recursive: true, force: true });
   await mkdir(path.join(runDir, 'restored'), { recursive: true, mode: 0o700 });
-  const script = run.target === 'drill' ? drillScript : restoreScript;
+  const script = run.script ?? (run.target === 'drill' ? drillScript : restoreScript);
   const traceFile = path.join(runDir, 'strace.txt');
   const command = run.inject ? await stracePath() : script;
   const args = run.inject
@@ -194,6 +224,12 @@ async function runAndSignal(run: Run) {
     signalledAt = Date.now();
     child.kill(run.signal);
   }
+  if (run.second) {
+    const marker = path.join(runDir, run.second.afterFile);
+    for (let tenth = 0; tenth < 300 && !existsSync(marker) && child.exitCode === null; tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
+    expect(existsSync(marker), `${run.name}: the second signal's moment came (${run.second.afterFile})`).toBe(true);
+    child.kill(run.second.signal);
+  }
   const outcome = await Promise.race([exited, new Promise<null>(resolve => setTimeout(() => resolve(null), HUNG_AFTER_MS))]);
   const endedAt = Date.now();
   const trace = run.inject && existsSync(traceFile) ? await readFile(traceFile, 'utf8') : '';
@@ -208,7 +244,10 @@ async function runAndSignal(run: Run) {
   const { code, signal } = await exited;
   const workAfter = (await readdir(tmp)).sort();
   const calls = existsSync(path.join(runDir, 'calls')) ? (await readFile(path.join(runDir, 'calls'), 'utf8')).split('\n').filter(Boolean) : [];
+  const rmLog = existsSync(path.join(runDir, 'rm-log')) ? (await readFile(path.join(runDir, 'rm-log'), 'utf8')).split('\n').filter(Boolean) : [];
+  const markers = new Set(await readdir(runDir));
   return {
+    rmLog, markers,
     hung: outcome === null, hungLeft, elapsedMs: endedAt - signalledAt, leftAtExit, stderr, trace, calls, killedBy: signal,
     code: signal ? 128 + ({ SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 } as Record<string, number>)[signal]! : code,
     newWorkFolders: workAfter.filter(name => !workBefore.includes(name))
@@ -220,7 +259,7 @@ const CODES = { SIGTERM: 143, SIGINT: 130, SIGHUP: 129 } as const;
 function expectStoppedCleanly(run: Run, result: Awaited<ReturnType<typeof runAndSignal>>) {
   expect(result.hung, `${run.name}: the script ended by itself (it did not hang); left: ${result.hungLeft.join(', ') || 'none'}`).toBe(false);
   expect(result.killedBy, `${run.name}: the script exited through its trap, it was not killed by the signal`).toBeNull();
-  expect(result.code, `${run.name}: exit code`).toBe(CODES[run.signal as keyof typeof CODES]);
+  expect(result.code, `${run.name}: exit code`).toBe(run.expectCode ?? CODES[run.signal as keyof typeof CODES]);
   expect(result.elapsedMs, `${run.name}: from the signal to the end of the script`).toBeLessThan(STOP_BOUND_MS);
   expect(result.leftAtExit, `${run.name}: no process of the run is left when the script has ended`).toEqual([]);
   expect(result.stderr, `${run.name}: nothing of the tree outlived the stop wait`).not.toContain('still running after');
@@ -390,5 +429,34 @@ describe('restore-verification.sh stops on TERM, INT and HUP at any moment (p7/s
   it('SIGTERM while the documents are restored (a gpg that is running, tar waiting for it): 143, gpg and tar stopped', async () => {
     const run: Run = { name: 'restore-during-documents', target: 'restore', signal: 'SIGTERM', afterFile: 'gpg-documents-started', env: { FAKE_GPG_DOCUMENTS: 'busy' } };
     expectStoppedCleanly(run, await runAndSignal(run));
+  }, 60_000);
+});
+
+describe('a signal during the EXIT cleanup does not cut it short (p7/sigterm3 Low-2)', () => {
+  // Low-2 (p7-sigterm2-accept evidence/nest/): the real drill runs the real restore-verification.sh (and the real lib), with the
+  // stand-ins on PATH and the URL at 127.0.0.1:1. A TERM to the drill while the database is being decrypted stops the restore proof,
+  // whose EXIT cleanup then removes its work folder with an rm that takes 1.5 s. Meanwhile the drill's stop sends TERM again every half
+  // second to every process of its tree, that rm included: before, the rm died ("start" without "end") and kanei-restore-XXXXXX stayed
+  // in TMPDIR. The cleanup now ignores TERM, INT and HUP (`trap ''`, inherited by the rm), so the rm runs to its end.
+  it('SIGTERM to the drill while the real restore proof decrypts: both cleanups\' rm run to their end, no work folder is left', async () => {
+    const run: Run = {
+      name: 'nest-cleanup-rm', target: 'drill', signal: 'SIGTERM', afterFile: 'gpg-database-started', script: nestDrill, pathPrefix: rmBin,
+      env: { FAKE_GPG_DATABASE: 'busy', FAKE_RM_SLEEP: '1.5' }
+    };
+    const result = await runAndSignal(run);
+    expect(result.rmLog, `${run.name}: each rm ran from its start to its end (restore proof first, then the drill)`).toEqual(['start restore', 'end restore', 'start drill', 'end drill']);
+    expect(result.newWorkFolders.filter(name => /^kanei-restore-/.test(name)), `${run.name}: no kanei-restore-* work folder is left`).toEqual([]);
+    expectStoppedCleanly(run, result);
+  }, 60_000);
+
+  // restore-verification.sh alone: a second signal while its cleanup removes the work folder (an rm that takes 1.5 s).
+  it('restore-verification.sh: a TERM, then a HUP while its cleanup\'s rm runs: 143, the rm finishes, no work folder', async () => {
+    const run: Run = {
+      name: 'restore-cleanup-second-signal', target: 'restore', signal: 'SIGTERM', afterFile: 'gpg-database-started', pathPrefix: rmBin,
+      second: { afterFile: 'rm-log', signal: 'SIGHUP' }, env: { FAKE_GPG_DATABASE: 'busy', FAKE_RM_SLEEP: '1.5' }
+    };
+    const result = await runAndSignal(run);
+    expect(result.rmLog, `${run.name}: the rm ran from its start to its end`).toEqual(['start restore', 'end restore']);
+    expectStoppedCleanly(run, result);
   }, 60_000);
 });
