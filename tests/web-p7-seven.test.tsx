@@ -39,6 +39,7 @@ const { RenderedContextProvider } = await import('../apps/web/src/components/Ren
 const partners = await import('../apps/web/src/components/PartnerContacts.js');
 const partnerActions = await import('../apps/web/src/app/partners/actions.js');
 const partnerLib = await import('../apps/web/src/lib/partner-contacts.js');
+const dashboard = await import('../apps/web/src/lib/dashboard.js');
 const { ProjectCreateScreen } = await import('../apps/web/src/components/ProjectCreate.js');
 const { IDEMPOTENCY_FIELD } = await import('../apps/web/src/lib/project-context.js');
 const passwordActions = await import('../apps/web/src/app/password-actions.js');
@@ -145,6 +146,10 @@ describe('/partners: セブン化学 registration', () => {
 
   it('the history names the registration', () => {
     expect(partnerLib.PARTNER_HISTORY_LABELS.SEVEN_ACCOUNT_CREATED).toBe('セブン化学を登録');
+  });
+
+  it('the dashboard names the registration (p7/lowfix, p7-stack2-accept1 Low-3)', () => {
+    expect(dashboard.ACTION_LABELS.SEVEN_ACCOUNT_CREATED).toBe('セブン化学を登録');
   });
 });
 
