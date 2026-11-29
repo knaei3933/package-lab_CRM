@@ -451,6 +451,57 @@ export function normalizeRefusalBody(status: number, body: Record<string, unknow
   return { ...body, error, code };
 }
 
+const SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/;
+const ERROR_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+
+/** The error, its `cause`s and the `errors` of an AggregateError, outermost first (bounded). */
+function errorChain(error: unknown): object[] {
+  const found: object[] = [];
+  const queue: unknown[] = [error];
+  while (queue.length > 0 && found.length < 8) {
+    const current = queue.shift();
+    if (current === null || typeof current !== 'object' || found.includes(current)) continue;
+    found.push(current);
+    const candidate = current as { cause?: unknown; errors?: unknown };
+    queue.push(candidate.cause);
+    if (Array.isArray(candidate.errors)) queue.push(...candidate.errors.slice(0, 4));
+  }
+  return found;
+}
+
+/**
+ * p7/sigterm4 item 8: what may be logged of a database error. drizzle's error message is `Failed query: <sql> params: <values>`, and a
+ * PostgreSQL message can quote an input value: the session lookup binds the session token's hash, the login the user name, customer
+ * queries addresses and phone numbers. So a log line names only the SQLSTATE (the first 5-character code in the chain, `none`
+ * without one) and the class names of the errors in the chain (`DrizzleQueryError<-DatabaseError`): never a message, query or value.
+ */
+export function databaseErrorLogFields(error: unknown): string {
+  let sqlstate = 'none';
+  const names: string[] = [];
+  for (const entry of errorChain(error)) {
+    const code = (entry as { code?: unknown }).code;
+    if (sqlstate === 'none' && typeof code === 'string' && SQLSTATE_PATTERN.test(code)) sqlstate = code;
+    const constructorName = (entry as { constructor?: { name?: unknown } }).constructor?.name;
+    const ownName = (entry as { name?: unknown }).name;
+    const name = typeof constructorName === 'string' && ERROR_NAME_PATTERN.test(constructorName) && constructorName !== 'Object'
+      ? constructorName
+      : typeof ownName === 'string' && ERROR_NAME_PATTERN.test(ownName) ? ownName : 'unknown';
+    names.push(name);
+  }
+  return `sqlstate=${sqlstate} error=${names.length > 0 ? names.join('<-') : 'unknown'}`;
+}
+
+/** p7/sigterm4 item 8: true when the error (or one in its chain) came from the database driver or drizzle. */
+export function isDatabaseError(error: unknown): boolean {
+  if (classifyDatabaseError(error)) return true;
+  return errorChain(error).some((entry) => {
+    const name = (entry as { constructor?: { name?: unknown } }).constructor?.name;
+    const code = (entry as { code?: unknown }).code;
+    return name === 'DrizzleQueryError' || name === 'DatabaseError'
+      || (typeof code === 'string' && SQLSTATE_PATTERN.test(code) && /^[0-9]{2}/.test(code));
+  });
+}
+
 /**
  * P0 R04: database failures are classified so the screen can tell an outage
  * from a bug. Connection-level failures (refused, unreachable, the pool's

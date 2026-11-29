@@ -140,8 +140,12 @@ export function createDatabase(databaseUrl: string | DatabaseConnection, options
   });
   // An idle client that loses its connection emits 'error' on the pool; without
   // a listener that would crash the process instead of failing one request.
+  // p7/sigterm4 item 8: logged by SQLSTATE and name only; a PostgreSQL message can quote a value.
   pool.on('error', (error) => {
-    console.error('[db] idle client error:', error.message);
+    const code = (error as { code?: unknown }).code;
+    const sqlstate = typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : 'none';
+    const name = /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(error.constructor?.name ?? '') ? error.constructor.name : 'unknown';
+    console.error(`[db] idle client error: sqlstate=${sqlstate} error=${name}`);
   });
   return { db: guardAppendOnlyWrites(drizzle(pool, { schema })), pool };
 }

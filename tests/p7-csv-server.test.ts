@@ -538,6 +538,10 @@ describe('p7 csv: a snapshot connection that the database closes ends that expor
       // (d) the connection is gone and the process is still here (an unhandled 'error' would end the test run)
       expect(await waitFor(async () => (await exportBackends()) === 0)).toBe(true);
       expect(await waitFor(async () => error.mock.calls.some((call) => String(call[0]).includes('[export] snapshot connection lost')))).toBe(true);
+      // p7/sigterm4 item 8: the line names the SQLSTATE and the error names only, not the driver's message
+      const lostLines = error.mock.calls.filter((call) => String(call[0]).includes('[export] snapshot connection lost'));
+      expect(lostLines.every((call) => call.length === 1 && /^\[export\] snapshot connection lost: sqlstate=(none|[0-9A-Z]{5}) error=[A-Za-z][A-Za-z0-9_]*(<-[A-Za-z][A-Za-z0-9_]*)*$/.test(String(call[0]))),
+        `export log lines: ${lostLines.map((call) => call.length).join(',')}`).toBe(true);
       // (d') the slots are back BEFORE the stalled client reads anything: onError itself must release,
       // not the later failed read. The same person can export again at once.
       const nextOwn = await as('admin', ordersPath(ids.project));

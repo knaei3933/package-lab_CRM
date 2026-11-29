@@ -10,6 +10,7 @@ import { getSessionUser, toActor, type AppDatabase } from './auth.js';
 import type { AuditInput } from './p2-routes.js';
 import { csvStream, exportMaxRows, exportMaxRowsWarning, safeFilenamePart } from './csv.js';
 import { isAuditEntityType } from './audit-entity-types.js';
+import { databaseErrorLogFields } from './error-codes.js';
 
 /**
  * P7 csv: 発注台帳 and 監査記録 as CSV files (GAPS P05, export only).
@@ -125,7 +126,8 @@ export async function openSnapshot(
   };
   const onError = (error: Error) => {
     if (released) return; // a later error on a connection that is already given up
-    console.error('[export] snapshot connection lost:', error.message);
+    // p7/sigterm4 item 8: SQLSTATE and error names only (a PostgreSQL message can quote a value)
+    console.error(`[export] snapshot connection lost: ${databaseErrorLogFields(error)}`);
     release(error);
   };
   client.on('error', onError);

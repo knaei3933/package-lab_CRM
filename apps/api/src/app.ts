@@ -183,7 +183,9 @@ import {
 import { buildAuditViewForRole, type AuditHistoryRow } from './audit-view.js';
 import {
   classifyDatabaseError,
+  databaseErrorLogFields,
   ERROR_MESSAGES_JA,
+  isDatabaseError,
   normalizeRefusalBody
 } from './error-codes.js';
 import {
@@ -1171,7 +1173,8 @@ export function createApp({
     // code, so the screen can show an outage instead of a bug or a logout.
     const databaseFailure = classifyDatabaseError(error);
     if (databaseFailure) {
-      console.error(`[api] ${databaseFailure}:`, error instanceof Error ? error.message : String(error));
+      // p7/sigterm4 item 8: the class, the SQLSTATE and the error names only (the message holds the query and its values).
+      console.error(`[api] ${databaseFailure} ${databaseErrorLogFields(error)}`);
       context.header('retry-after', '30');
       return context.json({ error: ERROR_MESSAGES_JA[databaseFailure]!, code: databaseFailure }, 503);
     }
@@ -1191,7 +1194,10 @@ export function createApp({
     // Hono's default handler does not run after an onError rethrow with the
     // node-server adapter; logging here restores observability and preserves a
     // stable JSON body without leaking stack or SQL details.
-    console.error(error);
+    // p7/sigterm4 item 8: a database error is logged by SQLSTATE and error names, not as the error (whose message and `params` hold
+    // the query and its bound values); any other error as before.
+    if (isDatabaseError(error)) console.error(`[api] INTERNAL_ERROR database ${databaseErrorLogFields(error)}`);
+    else console.error(error);
     return context.json({ error: 'サーバーエラーが発生しました', code: 'INTERNAL_ERROR' }, 500);
   });
 
