@@ -18,6 +18,7 @@ import {
   users,
   uuidv7
 } from '@kanei/db';
+import { QUANTITY_MAX } from '@kanei/core';
 import { createApp } from '../apps/api/src/app.js';
 import { issueToken, SESSION_COOKIE } from '../apps/api/src/auth.js';
 import { hashPassword } from '../apps/api/src/password.js';
@@ -515,5 +516,27 @@ describe('R1-9 controlled lot CHANGE_REVIEW (T-28)', () => {
     });
     expect(accepted.status, JSON.stringify(accepted.body)).toBe(201);
     expect(accepted.body).toMatchObject({ impactQuantity: '12.345', impactAmount: '0.00', actualCost: '12.34' });
+  });
+
+  // p7-stack3-accept Low-1: the other side of `tooLargeQuantity` above (100_000_000_000 → 422): the impact quantity at
+  // exactly the shared maximum is taken (mutant Q3, `Math.abs(value) >= maximum`). Kept last, as it stores a revision.
+  it('p7-stack3: an impactQuantity of exactly QUANTITY_MAX is taken with 201', async () => {
+    const atMaximum = await requestAs(adminToken, {
+      designKey,
+      fileDocumentVersionId: proofVersionId,
+      lotMarking: 'LOT-T28-QMAX',
+      changeRequest: {
+        requestedOrganization: 'customer',
+        reason: 'scale boundary (at the maximum)',
+        evidenceDocumentVersionId: requestEvidenceVersionId,
+        impactSchedule: 'なし',
+        impactQuantity: QUANTITY_MAX,
+        impactAmount: 0,
+        actualCost: 0
+      }
+    });
+    expect(QUANTITY_MAX).toBe(99_999_999_999.999);
+    expect(atMaximum.status, JSON.stringify(atMaximum.body)).toBe(201);
+    expect(atMaximum.body).toMatchObject({ impactQuantity: '99999999999.999', lotMarking: 'LOT-T28-QMAX' });
   });
 });
