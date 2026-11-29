@@ -9,6 +9,12 @@ Wants=network-online.target
 Type=oneshot
 EnvironmentFile=/etc/kanei/backup.env
 TimeoutStartSec=4h
+# p7/sigterm4 Low-1: a stop (TERM) may take, with the defaults, the stop wait 10 s (BACKUP_STOP_WAIT_SECONDS) + the snapshot holder
+# 30 s + 5 s after its TERM (BACKUP_SNAPSHOT_CLOSE_TIMEOUT_SECONDS) + the verification database drop 60 s
+# (BACKUP_DROPDB_TIMEOUT_SECONDS) + the failure alert 30 s (BACKUP_ALERT_TIMEOUT_SECONDS) + the keyring gpg-agent stop 10 s = 145 s,
+# more than systemd's default 90 s (after which the cgroup is KILLed, cutting the alert). 180 s leaves 35 s for the failure record,
+# the removals and the exit. Raise it with those settings (see ops/BACKUP_RESTORE_OPERATIONS.md §9).
+TimeoutStopSec=180s
 ExecStart=/opt/kanei-crm/scripts/backup-kanei.sh
 User=kanei-backup
 Group=kanei-backup

@@ -177,3 +177,49 @@ describe('backup scheduling and retention contract', () => {
     expect(envExample).not.toMatch(/postgresql:\/\/[^ \n`]+:[^ \n`]+@/);
   });
 });
+
+describe('the systemd units wait for the whole bounded stop and cleanup (p7/sigterm4 Low-1)', () => {
+  // p7-sigterm3-accept Low-1: the backup's longest stop with the defaults is 145 s, over systemd's default TimeoutStopSec of 90 s
+  // (after which the cgroup is KILLed, cutting the failure alert). Each term is read from the scripts' own defaults, so a default
+  // that grows without the unit fails here.
+  const lib = readFileSync('scripts/lib/stop-tree.sh', 'utf8');
+  const drill = readFileSync('scripts/run-restore-drill.sh', 'utf8');
+  const number = (text: string, pattern: RegExp, what: string) => {
+    const found = pattern.exec(text)?.[1];
+    expect(found, `${what} is found`).toMatch(/^\d+$/);
+    return Number(found);
+  };
+  const stopSeconds = (unit: string) => {
+    const found = /^TimeoutStopSec=(\d+)s$/m.exec(readFileSync(unit, 'utf8'))?.[1];
+    expect(found, `${unit} states TimeoutStopSec in seconds`).toMatch(/^\d+$/);
+    return Number(found);
+  };
+  const stopWait = number(lib, /BACKUP_STOP_WAIT_SECONDS must be whole seconds from 0 to 3600 \(digits only\); using the default (\d+)'/, 'the stop wait default');
+
+  it('kanei-backup.service: TimeoutStopSec is above the stop wait + snapshot holder (+5 s) + dropdb + alert + agent stop', () => {
+    const snapshot = number(backup, /limit_seconds BACKUP_SNAPSHOT_CLOSE_TIMEOUT_SECONDS (\d+)\)/, 'the snapshot holder limit');
+    const afterTerm = number(backup, /wait_bounded "\$snapshot_pid" (\d+) && kill -0/, 'the wait after the snapshot holder TERM');
+    const dropdb = number(backup, /limit_seconds BACKUP_DROPDB_TIMEOUT_SECONDS (\d+)\)/, 'the dropdb limit');
+    const alert = number(backup, /limit_seconds BACKUP_ALERT_TIMEOUT_SECONDS (\d+)\)/, 'the alert limit');
+    const agent = number(backup, /wait_bounded "\$agent_stop_pid" (\d+)/, 'the agent stop limit');
+    const sum = stopWait + snapshot + afterTerm + dropdb + alert + agent;
+    expect(sum).toBe(145);
+    // 20 s at least for what is not bounded by a number (the failure record, the removals, the exit)
+    expect(stopSeconds('ops/systemd/kanei-backup.service')).toBeGreaterThanOrEqual(sum + 20);
+  });
+
+  it('kanei-restore-drill.service: TimeoutStopSec is above the stop wait + the drill database drop', () => {
+    const dropdb = number(drill, /limit_seconds BACKUP_DROPDB_TIMEOUT_SECONDS (\d+)\)/, 'the drill dropdb limit');
+    expect(drill).toContain('run_bounded "$dropdb_timeout_seconds" \'restore drill database cleanup (dropdb)\' drop_drill_database');
+    expect(stopSeconds('ops/systemd/kanei-restore-drill.service')).toBeGreaterThanOrEqual(stopWait + dropdb + 20);
+  });
+
+  it('the operations document gives the same sum and says the units go to production only after the owner approves', () => {
+    const operations = readFileSync('ops/BACKUP_RESTORE_OPERATIONS.md', 'utf8');
+    expect(operations).toContain('**145 秒**');
+    expect(operations).toContain('`TimeoutStopSec=180s`');
+    expect(operations).toContain('`TimeoutStopSec=120s`');
+    expect(operations).toContain('代表の承認のあと');
+    expect(operations).not.toContain('`TimeoutStopSec`（既定 90 秒）のあとは');
+  });
+});

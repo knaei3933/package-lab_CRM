@@ -6,6 +6,10 @@ OnFailure=kanei-backup-failure.service
 Type=oneshot
 EnvironmentFile=/etc/kanei/restore-drill.env
 TimeoutStartSec=6h
+# p7/sigterm4 Low-1: a stop (TERM) may take the stop wait 10 s (BACKUP_STOP_WAIT_SECONDS) + the drill database drop 60 s
+# (BACKUP_DROPDB_TIMEOUT_SECONDS) = 70 s with the defaults. That is under systemd's default 90 s, but the default can be changed for
+# the whole machine (DefaultTimeoutStopSec): stated here, with 50 s for the removal of the work folder and the exit.
+TimeoutStopSec=120s
 ExecStart=/opt/kanei-crm/scripts/run-restore-drill.sh
 User=kanei-backup
 Group=kanei-backup
