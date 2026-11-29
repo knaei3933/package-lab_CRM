@@ -1453,6 +1453,27 @@ describe('backup and restore runtime operations', () => {
       });
     }
 
+    // p7/sigterm item 4: the wrapper's TERM trap is its first line, so a TERM while it is still on the lines before its sleep (here:
+    // inside beforeDump) ends it through the trap (143) instead of the default action, and leaves no sleep of its own behind.
+    it('the sleeping pg_dump wrapper ends with 143 at a TERM before its sleep, and leaves no sleep of its own', async () => {
+      const marker = path.join(root, 'sleeping-wrapper-before');
+      await rm(marker, { force: true });
+      const seconds = Number(`25.${process.pid}`); // a sleep no other process uses: only the wrapper's own is counted
+      const duration = String(seconds);
+      const wrapper = await sleepingDump('sleeping-wrapper-check.sh', seconds, `: > ${JSON.stringify(marker)}; sleep 1`);
+      const child = spawn(wrapper, ['--format=custom'], { stdio: 'ignore' });
+      const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => child.once('exit', (code, signal) => resolve({ code, signal })));
+      for (let tenth = 0; tenth < 100 && !existsSync(marker); tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
+      expect(existsSync(marker)).toBe(true);
+      child.kill('SIGTERM');
+      const timer = setTimeout(() => child.kill('SIGKILL'), 10_000);
+      const result = await exited;
+      clearTimeout(timer);
+      expect(result).toEqual({ code: 143, signal: null });
+      await new Promise(resolve => setTimeout(resolve, 300));
+      expect((await execFileAsync('ps', ['-eo', 'args'])).stdout.split('\n').filter(line => line === `sleep ${duration}`)).toEqual([]);
+    }, 60_000);
+
     it('refuses a second run without touching the first run work folder or state', async () => {
       const slow = await sleepingDump('slow-lock-dump.sh', 6);
       const first = spawnBackup({ PG_DUMP_CMD: slow });
