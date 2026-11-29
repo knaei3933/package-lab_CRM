@@ -18,6 +18,11 @@ for name in RESTORE_DATABASE_URL RESTORE_CONFIRM_TOKEN BACKUP_DATABASE_GPG \
   require "$name"
 done
 script_dir=$(cd "$(dirname "$0")" && pwd)
+# p7/sigterm2 Low-4: TERM, INT and HUP stop the whole process tree (the restore proof and its children) at once, then the EXIT
+# cleanup drops the drill database (scripts/lib/stop-tree.sh; BACKUP_STOP_WAIT_SECONDS as in backup-kanei.sh).
+# shellcheck source=lib/stop-tree.sh
+. "$script_dir/lib/stop-tree.sh"
+stop_tree_label='restore drill process tree'
 work_root=${TMPDIR:-/tmp}
 work=$(mktemp -d "$work_root/kanei-restore-drill-XXXXXX")
 chmod 0700 "$work"
@@ -64,8 +69,9 @@ cleanup() {
   exit "$cleanup_status"
 }
 trap cleanup EXIT
-trap 'cleanup_status=143; kill "$(jobs -p)" 2>/dev/null || true; exit 143' TERM
-trap 'cleanup_status=130; kill "$(jobs -p)" 2>/dev/null || true; exit 130' INT
+# The trap stops the tree and then exits 143 / 130 / 129, so cleanup runs only after the restore proof has stopped (before, a TERM
+# or INT waited for the foreground restore proof to end, and HUP had no trap: the database was dropped while the proof ran on).
+install_stop_traps
 
 parse_target_url
 # The password lives only in this process environment and its children; no file is written.
@@ -86,13 +92,17 @@ if ! env "${admin_env_args[@]}" PGUSER="$target_user" \
   dropdb -w --force --if-exists "$target_database"; then
   echo 'could not reset restore drill database' >&2; exit 2;
 fi
+# Marked before createdb (p7/sigterm2): a signal while createdb runs is handled when it returns, and the cleanup must then drop
+# what it may have created (dropdb --if-exists, so a database that was not created changes nothing).
+target_database_created=true
 if ! env "${admin_env_args[@]}" PGUSER="$target_user" \
   PGDATABASE="${RESTORE_DB_ADMIN_DATABASE:-postgres}" PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
   createdb -w --template=template0 --encoding=UTF8 "$target_database"; then
   echo 'could not create restore drill database' >&2; exit 2;
 fi
-target_database_created=true
 
+# The restore proof runs as a background job this script waits for (run_job, scripts/lib/stop-tree.sh): the assignments below are
+# in its environment as they were for the foreground command.
 if ! RESTORE_DATABASE_URL="$RESTORE_DATABASE_URL" \
   RESTORE_TARGET_DB="$target_database" \
   RESTORE_CONFIRM_TOKEN="$RESTORE_CONFIRM_TOKEN" \
@@ -104,6 +114,7 @@ if ! RESTORE_DATABASE_URL="$RESTORE_DATABASE_URL" \
   RESTORE_REPORT="$DRILL_REPORT" \
   PGHOST="$target_host" PGPORT="$target_port" \
   PGDATABASE="$target_database" PGUSER="$target_user" \
+  run_job \
   "$script_dir/restore-verification.sh"; then
   echo 'restore drill failed; report remains for diagnosis' >&2
   exit 1

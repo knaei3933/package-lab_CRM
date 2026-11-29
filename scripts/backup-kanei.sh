@@ -769,7 +769,13 @@ restore_script=${BACKUP_RESTORE_SCRIPT:-$script_dir/restore-verification.sh}
 restore_report="$state_dir/restore-${timestamp}.json"
 schema_report="$work/schema-preflight.json"
 echo 'backup stage: isolated restore verification'
-if ! RESTORE_DATABASE_URL="$BACKUP_VERIFY_DATABASE_URL" \
+# p7/sigterm2 Low-4: the restore proof is a background job this script waits for, like the pipelines above. In the foreground, a
+# TERM, INT or HUP to this script alone waited until the whole restore proof had ended (bash runs a trap only after the foreground
+# command); during `wait` the trap runs at once and stops the restore proof's tree. Its own group (set -m), and a signal during its
+# start only recorded (defer_signals), as for the pipelines.
+defer_signals
+set -m
+RESTORE_DATABASE_URL="$BACKUP_VERIFY_DATABASE_URL" \
   RESTORE_TARGET_DB="$verify_database" \
   RESTORE_CONFIRM_TOKEN='kanei-restore-confirm-20261119' \
   BACKUP_DATABASE_GPG="$db_gpg" BACKUP_DOCUMENTS_GPG="$docs_gpg" \
@@ -779,7 +785,11 @@ if ! RESTORE_DATABASE_URL="$BACKUP_VERIFY_DATABASE_URL" \
   BACKUP_MANIFEST_GPG="$work/manifest.json.gpg" \
   PGPASSWORD="$verify_password" PGHOST="$verify_host" PGPORT="$verify_port" \
   PGDATABASE="$verify_database" PGUSER="$verify_user" \
-  "$restore_script" 9>&- 8>&-; then
+  "$restore_script" 9>&- 8>&- &
+restore_job_pid=$!
+set +m
+resume_signals
+if ! wait "$restore_job_pid"; then
   failure_reason='isolated restore verification failed'
   { echo "$failure_reason" >&2; exit 2; }
 fi

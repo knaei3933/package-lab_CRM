@@ -1365,7 +1365,9 @@ describe('backup and restore runtime operations', () => {
       { moment: 'while the dump pipeline is being started, SIGINT', inject: 2, signal: 'SIGINT' as const, leader: true },
       { moment: 'while the dump pipeline is being started, SIGHUP', inject: 2, signal: 'SIGHUP' as const, leader: true },
       { moment: 'just after the dump pipeline has started (gpg forked)', inject: 3, signal: 'SIGTERM' as const, leader: false },
-      { moment: 'while the document pipeline is being started (tar forked, gpg not yet)', inject: 4, signal: 'SIGTERM' as const, leader: true }
+      { moment: 'while the document pipeline is being started (tar forked, gpg not yet)', inject: 4, signal: 'SIGTERM' as const, leader: true },
+      // p7/sigterm2 Low-4: the restore proof is a background job too (its own group), started with the signals recorded only
+      { moment: 'while the restore proof job is being started (p7/sigterm2 Low-4)', inject: 6, signal: 'SIGTERM' as const, leader: true }
     ])('$signal $moment: ends in bounded time with its code, no process, the lock free, no partial file', async ({ moment, inject, signal, leader }) => {
       const probe: Probe = { name: `inject-${inject}-${signal}`, signal, inject, dump: await paddedDump() };
       const result = await runSignalProbe(probe);
@@ -1481,6 +1483,23 @@ describe('backup and restore runtime operations', () => {
       const started = path.join(probeDir, 'busy-gpg-started');
       const probe: Probe = { name: 'during-gpg', signal: 'SIGTERM', dump: await paddedDump(), afterFile: started, env: { PATH: await busyGpgPath(started) } };
       await expectStoppedCleanly(probe, await runSignalProbe(probe));
+    }, 120_000);
+
+    // p7/sigterm2 Low-4: the restore proof stage ran "$restore_script" in the foreground, so a TERM, INT or HUP to the script alone
+    // waited until the whole restore proof had ended. It is now a job the script waits for; the trap stops its tree at once.
+    it.each(['SIGTERM', 'SIGINT', 'SIGHUP'] as const)('%s during the restore proof (a restore script that is running) stops it and its child at once, frees the lock, leaves nothing', async (signal) => {
+      const started = path.join(probeDir, `sleeping-restore-started-${signal}`);
+      const restore = await writeProbeFile(`sleeping-restore-${signal}.sh`, [
+        '#!/bin/sh',
+        'sleep 30 &',
+        `: > ${JSON.stringify(started)}`,
+        'wait',
+        'exit 0'
+      ]);
+      const probe: Probe = { name: `during-restore-${signal}`, signal, dump: realDump, afterFile: started, env: { BACKUP_RESTORE_SCRIPT: restore } };
+      const result = await runSignalProbe(probe);
+      await expectStoppedCleanly(probe, result);
+      expect(result.killedBy, `${signal}: the script exited through its trap (it was not killed by the signal)`).toBeNull();
     }, 120_000);
 
     it('a child that misses the first TERM (as one forked by bash that has not yet exec\'d) is reached by the TERM sent again', async () => {

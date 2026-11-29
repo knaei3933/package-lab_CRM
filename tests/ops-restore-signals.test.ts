@@ -1,0 +1,325 @@
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+/**
+ * p7/sigterm2 Low-4 and Low-5: TERM, INT and HUP stop run-restore-drill.sh and restore-verification.sh, whenever they arrive (before
+ * the restore job, while it is being started, at the moment the traps are put back, while it runs), in bounded time, with
+ * 143/130/129, leaving no process of the run, and (drill) the EXIT cleanup drops the drill database only after the tree has stopped.
+ * Nothing here connects to a database: createdb, dropdb, psql, pg_restore, gpg, gpgconf, gpg-connect-agent and gpg-agent are
+ * stand-ins on PATH, the URLs name 127.0.0.1:1 (nothing listens there) and the drill runs a stand-in restore-verification.sh.
+ * A process of a run is one whose environment holds that run's own token (KANEI_SIGNAL_PROBE), so nothing else is ever touched.
+ */
+const repo = process.cwd();
+const drillSource = process.env.DRILL_SCRIPT ?? path.join(repo, 'scripts/run-restore-drill.sh');
+const restoreScript = process.env.RESTORE_SCRIPT ?? path.join(repo, 'scripts/restore-verification.sh');
+const HUNG_AFTER_MS = 25_000; // a run not over by then counts as hung; it and its processes are then killed
+const STOP_BOUND_MS = 8_000; // from the signal to the end of the script (the stand-ins that are waited for take at most 2 s)
+
+let dir = '';
+let bin = '';
+let drillScript = '';
+let tmp = '';
+let input = '';
+
+async function writeExecutable(file: string, lines: string[]) {
+  await writeFile(file, lines.join('\n') + '\n', { mode: 0o700 });
+  await chmod(file, 0o700);
+}
+
+beforeAll(async () => {
+  dir = await mkdtemp(path.join(tmpdir(), 'kanei-sig-'));
+  bin = path.join(dir, 'bin');
+  tmp = path.join(dir, 'tmp');
+  input = path.join(dir, 'input');
+  for (const folder of [bin, tmp, input, path.join(dir, 'keyring'), path.join(dir, 'source'), path.join(dir, 'drill-scripts'), path.join(dir, 'runs')]) {
+    await mkdir(folder, { recursive: true, mode: 0o700 });
+  }
+  for (const name of ['database.dump.gpg', 'documents.tar.gpg', 'manifest.json.gpg']) await writeFile(path.join(input, name), 'x\n');
+  // the alive/gone state of the pid in file $1 (a zombie counts as gone), for the stand-in dropdb's record
+  const state = 'state() { if [ ! -s "$1" ]; then echo none; return; fi; s=$(cut -d" " -f3 "/proc/$(cat "$1")/stat" 2>/dev/null); if [ -n "$s" ] && [ "$s" != Z ]; then echo alive; else echo gone; fi; }';
+  await writeExecutable(path.join(bin, 'createdb'), [
+    '#!/bin/sh',
+    'echo "createdb" >> "$FAKE_DIR/calls"',
+    'if [ -n "${FAKE_CREATEDB_SLEEP:-}" ]; then : > "$FAKE_DIR/createdb-started"; sleep "$FAKE_CREATEDB_SLEEP"; fi',
+    'exit 0'
+  ]);
+  await writeExecutable(path.join(bin, 'dropdb'), [
+    '#!/bin/sh',
+    state,
+    'echo "dropdb restore=$(state "$FAKE_DIR/restore.pid") child=$(state "$FAKE_DIR/restore-child.pid")" >> "$FAKE_DIR/calls"',
+    'exit 0'
+  ]);
+  await writeExecutable(path.join(bin, 'psql'), [
+    '#!/bin/sh',
+    'if [ -n "${FAKE_PSQL_SLEEP:-}" ]; then : > "$FAKE_DIR/psql-started"; sleep "$FAKE_PSQL_SLEEP"; fi',
+    'echo 0'
+  ]);
+  // gpg: the database / documents decryption is quick (nothing written), "stuck" (1 MiB to a pipe nobody reads, then 30 s) or
+  // "busy" (30 s). The decrypted file is the last argument.
+  await writeExecutable(path.join(bin, 'gpg'), [
+    '#!/bin/sh',
+    'for last; do :; done',
+    'case "$last" in',
+    '  *database*) mode=${FAKE_GPG_DATABASE:-quick}; part=database ;;',
+    '  *documents*) mode=${FAKE_GPG_DOCUMENTS:-quick}; part=documents ;;',
+    '  *) mode=quick; part=other ;;',
+    'esac',
+    'case "$mode" in',
+    '  stuck) : > "$FAKE_DIR/gpg-$part-started"; head -c 1048576 /dev/zero; exec sleep 30 ;;',
+    '  busy) : > "$FAKE_DIR/gpg-$part-started"; exec sleep 30 ;;',
+    'esac',
+    'exit 0'
+  ]);
+  await writeExecutable(path.join(bin, 'pg_restore'), [
+    '#!/bin/sh',
+    'if [ "${FAKE_PG_RESTORE:-}" = stuck ]; then : > "$FAKE_DIR/pg-restore-started"; exec sleep 30; fi',
+    'cat > /dev/null'
+  ]);
+  for (const name of ['gpgconf', 'gpg-connect-agent', 'gpg-agent']) await writeExecutable(path.join(bin, name), ['#!/bin/sh', 'exit 0']);
+  // the drill runs restore-verification.sh from its own folder: a copy of the drill (and of the shared stop functions) next to a
+  // stand-in restore proof that says it started, then takes 30 s in a child it does not stop when it ends
+  drillScript = path.join(dir, 'drill-scripts', 'run-restore-drill.sh');
+  await writeExecutable(drillScript, [readFileSync(drillSource, 'utf8')]);
+  const lib = path.join(path.dirname(drillSource), 'lib');
+  if (existsSync(lib)) await cp(lib, path.join(dir, 'drill-scripts', 'lib'), { recursive: true });
+  await writeExecutable(path.join(dir, 'drill-scripts', 'restore-verification.sh'), [
+    '#!/bin/sh',
+    'echo $$ > "$FAKE_DIR/restore.pid"',
+    'sleep 30 &',
+    'echo $! > "$FAKE_DIR/restore-child.pid"',
+    ': > "$FAKE_DIR/restore-started"',
+    'wait',
+    'exit 0'
+  ]);
+});
+
+afterAll(async () => {
+  if (dir) await rm(dir, { recursive: true, force: true });
+});
+
+/** The pids (not zombies) whose environment holds this run's token. */
+function processesWithToken(token: string): number[] {
+  const found: number[] = [];
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry) || Number(entry) === process.pid) continue;
+    let environ: Buffer;
+    try { environ = readFileSync(`/proc/${entry}/environ`); } catch { continue; }
+    if (environ.includes(`KANEI_SIGNAL_PROBE=${token}\0`)) found.push(Number(entry));
+  }
+  return found;
+}
+
+function programOf(pid: number): string {
+  try {
+    const args = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
+    return args.slice(0, 2).map(arg => path.basename(arg)).join(' ');
+  } catch { return '?'; }
+}
+
+async function stracePath(): Promise<string> {
+  const { execFileSync } = await import('node:child_process');
+  try { return execFileSync('sh', ['-c', 'command -v strace'], { encoding: 'utf8' }).trim(); } catch { throw new Error('strace is required for this test'); }
+}
+
+type Target = 'drill' | 'restore';
+type Run = {
+  name: string; target: Target; signal: NodeJS.Signals; env?: Record<string, string>;
+  /** the signal is sent to the script once this file (in the run's folder) exists */
+  afterFile?: string;
+  /** or injected by strace at the when-th call of the script's own process */
+  inject?: { call: 'setpgid' | 'rt_sigaction'; when: number };
+  traceSigaction?: boolean;
+};
+
+function environmentFor(run: Run, runDir: string, token: string): NodeJS.ProcessEnv {
+  const common = {
+    PATH: `${bin}:${process.env.PATH ?? '/usr/bin:/bin'}`, HOME: dir, LANG: 'C', TMPDIR: tmp, KANEI_PREFLIGHT_TMPDIR: tmp,
+    FAKE_DIR: runDir, KANEI_SIGNAL_PROBE: token,
+    RESTORE_CONFIRM_TOKEN: 'kanei-restore-confirm-20261119',
+    BACKUP_DATABASE_GPG: path.join(input, 'database.dump.gpg'), BACKUP_DOCUMENTS_GPG: path.join(input, 'documents.tar.gpg'),
+    BACKUP_MANIFEST_GPG: path.join(input, 'manifest.json.gpg'), RESTORE_GPG_HOMEDIR: path.join(dir, 'keyring'),
+    RESTORE_SOURCE_STORAGE_DIR: path.join(dir, 'source')
+  };
+  if (run.target === 'drill') {
+    return { ...common, RESTORE_DATABASE_URL: 'postgresql://drill@127.0.0.1:1/kanei_restore_drill_signals', DRILL_REPORT: path.join(runDir, 'report', 'drill.json'), ...(run.env ?? {}) };
+  }
+  return {
+    ...common, RESTORE_DATABASE_URL: 'postgresql://restore@127.0.0.1:1/kanei_restore_signals_probe', RESTORE_TARGET_DB: 'kanei_restore_signals_probe',
+    RESTORED_STORAGE_DIR: path.join(runDir, 'restored'), RESTORE_REPORT: path.join(runDir, 'restore.json'), PG_RESTORE_CMD: path.join(bin, 'pg_restore'),
+    ...(run.env ?? {})
+  };
+}
+
+async function runAndSignal(run: Run) {
+  const token = randomUUID();
+  const runDir = path.join(dir, 'runs', run.name);
+  await rm(runDir, { recursive: true, force: true });
+  await mkdir(path.join(runDir, 'restored'), { recursive: true, mode: 0o700 });
+  const script = run.target === 'drill' ? drillScript : restoreScript;
+  const traceFile = path.join(runDir, 'strace.txt');
+  const command = run.inject ? await stracePath() : script;
+  const args = run.inject
+    ? ['-ttt', '-o', traceFile, '-s', '16', '-e', run.traceSigaction || run.inject.call === 'rt_sigaction' ? 'trace=setpgid,rt_sigaction' : 'trace=setpgid',
+      '-e', `inject=${run.inject.call}:signal=${run.signal}:when=${run.inject.when}`, script]
+    : [];
+  const workBefore = (await readdir(tmp)).sort();
+  let stderr = '';
+  const child = spawn(command, args, { cwd: repo, env: environmentFor(run, runDir, token), stdio: ['ignore', 'pipe', 'pipe'] });
+  child.stdout.on('data', () => undefined);
+  child.stderr.on('data', chunk => { stderr += String(chunk); });
+  let leftAtExit: string[] = [];
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => child.once('exit', (code, signal) => {
+    // what of the run is still there at the very moment the script has ended (no grace: the stop waits for the tree)
+    leftAtExit = processesWithToken(token).filter(pid => pid !== child.pid).map(programOf).sort();
+    resolve({ code, signal });
+  }));
+  let signalledAt = Date.now();
+  if (run.afterFile) {
+    const marker = path.join(runDir, run.afterFile);
+    for (let tenth = 0; tenth < 300 && !existsSync(marker); tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
+    expect(existsSync(marker), `${run.name}: the stand-in started (${run.afterFile})`).toBe(true);
+    signalledAt = Date.now();
+    child.kill(run.signal);
+  }
+  const outcome = await Promise.race([exited, new Promise<null>(resolve => setTimeout(() => resolve(null), HUNG_AFTER_MS))]);
+  const endedAt = Date.now();
+  const trace = run.inject && existsSync(traceFile) ? await readFile(traceFile, 'utf8') : '';
+  if (run.inject) {
+    const injected = new RegExp(`^(\\d+\\.\\d+) --- ${run.signal} \\{si_signo=${run.signal}, si_code=SI_KERNEL\\} ---$`, 'm').exec(trace);
+    if (injected) signalledAt = Math.round(Number(injected[1]) * 1000);
+  }
+  const hungLeft = outcome === null ? processesWithToken(token).map(programOf).sort() : [];
+  // A failing run must not leave its processes to the rest of the file.
+  for (const pid of processesWithToken(token)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+  try { child.kill('SIGKILL'); } catch { /* gone */ }
+  const { code, signal } = await exited;
+  const workAfter = (await readdir(tmp)).sort();
+  const calls = existsSync(path.join(runDir, 'calls')) ? (await readFile(path.join(runDir, 'calls'), 'utf8')).split('\n').filter(Boolean) : [];
+  return {
+    hung: outcome === null, hungLeft, elapsedMs: endedAt - signalledAt, leftAtExit, stderr, trace, calls, killedBy: signal,
+    code: signal ? 128 + ({ SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 } as Record<string, number>)[signal]! : code,
+    newWorkFolders: workAfter.filter(name => !workBefore.includes(name))
+  };
+}
+
+const CODES = { SIGTERM: 143, SIGINT: 130, SIGHUP: 129 } as const;
+
+function expectStoppedCleanly(run: Run, result: Awaited<ReturnType<typeof runAndSignal>>) {
+  expect(result.hung, `${run.name}: the script ended by itself (it did not hang); left: ${result.hungLeft.join(', ') || 'none'}`).toBe(false);
+  expect(result.killedBy, `${run.name}: the script exited through its trap, it was not killed by the signal`).toBeNull();
+  expect(result.code, `${run.name}: exit code`).toBe(CODES[run.signal as keyof typeof CODES]);
+  expect(result.elapsedMs, `${run.name}: from the signal to the end of the script`).toBeLessThan(STOP_BOUND_MS);
+  expect(result.leftAtExit, `${run.name}: no process of the run is left when the script has ended`).toEqual([]);
+  expect(result.stderr, `${run.name}: nothing of the tree outlived the stop wait`).not.toContain('still running after');
+  expect(result.newWorkFolders, `${run.name}: the script's work folder was removed`).toEqual([]);
+  if (run.target === 'drill') {
+    // the reset before createdb, then the EXIT cleanup's drop, which ran when the restore proof and its child had already stopped
+    const drops = result.calls.filter(line => line.startsWith('dropdb '));
+    expect(drops, `${run.name}: dropdb calls (the reset, then the cleanup)`).toHaveLength(2);
+    expect(drops[1], `${run.name}: the cleanup's dropdb ran after the restore proof and its child had stopped`).not.toContain('alive');
+  }
+}
+
+/** The setpgid and rt_sigaction lines of a trace, in order. */
+function traceCalls(trace: string) {
+  return [...trace.matchAll(/^\d+\.\d+ (setpgid|rt_sigaction)\((\w+), ([^,)]*)/gm)].map(match => ({ call: match[1]!, first: match[2]!, second: match[3]! }));
+}
+
+/** The N-th setpgid of a trace: [child, group]. */
+function setpgidCall(trace: string, n: number): [number, number] | null {
+  const call = traceCalls(trace).filter(entry => entry.call === 'setpgid')[n - 1];
+  return call ? [Number(call.first), Number(call.second)] : null;
+}
+
+/** The number (among the rt_sigaction calls) of the first rt_sigaction for `signal` after the afterSetpgid-th setpgid and before the next. */
+function firstSigactionAfter(trace: string, signal: NodeJS.Signals, afterSetpgid: number): number | null {
+  let setpgids = 0;
+  let sigactions = 0;
+  for (const entry of traceCalls(trace)) {
+    if (entry.call === 'setpgid') { setpgids += 1; if (setpgids > afterSetpgid) return null; continue; }
+    sigactions += 1;
+    if (setpgids === afterSetpgid && entry.first === signal) return sigactions;
+  }
+  return null;
+}
+
+/** The injected run hit the call it was meant for: the when-th rt_sigaction sets `signal`, and the injection is the next trace line. */
+function expectInjectedAtSigaction(name: string, trace: string, signal: NodeJS.Signals, when: number, afterSetpgid: number) {
+  expect(firstSigactionAfter(trace, signal, afterSetpgid), `${name}: rt_sigaction ${when} of this run is the target call`).toBe(when);
+  const lines = trace.split('\n');
+  const sigactions = lines.map((text, index) => ({ text, index })).filter(({ text }) => /^\d+\.\d+ rt_sigaction\(/.test(text));
+  const target = sigactions[when - 1];
+  expect(target?.text, `${name}: call ${when} sets ${signal}`).toMatch(new RegExp(`^\\d+\\.\\d+ rt_sigaction\\(${signal}, `));
+  expect(lines[target!.index + 1], `${name}: injected right after that call`).toMatch(new RegExp(`^\\d+\\.\\d+ --- ${signal} \\{si_signo=${signal}, si_code=SI_KERNEL\\} ---$`));
+}
+
+/**
+ * Runs `make(when)` with the signal injected at rt_sigaction number `when`, aimed at the first rt_sigaction for `signal` after the
+ * afterSetpgid-th setpgid (the number read from the baseline trace). The number of rt_sigaction calls before it is not the same in
+ * every run (bash sets and restores a SIGINT handler around a foreground wait only when the child has not ended yet), so a run that
+ * missed (its trace shows the target at another number) is not judged and the next run aims at that number; up to 8 runs. The
+ * judged run is the last one, and the caller asserts it hit the target (expectInjectedAtSigaction).
+ */
+async function runAimedAtSigaction(baseline: string, signal: NodeJS.Signals, afterSetpgid: number, make: (when: number) => Run) {
+  let when = firstSigactionAfter(baseline, signal, afterSetpgid);
+  expect(when, `the baseline trace has an rt_sigaction(${signal}) after setpgid ${afterSetpgid}`).not.toBeNull();
+  let run = make(when!);
+  let result = await runAndSignal(run);
+  const missed: string[] = [];
+  for (let attempt = 1; attempt < 8 && firstSigactionAfter(result.trace, signal, afterSetpgid) !== when; attempt += 1) {
+    const seen = firstSigactionAfter(result.trace, signal, afterSetpgid);
+    missed.push(`${when}->${seen ?? 'not reached'}`);
+    if (seen !== null) when = seen;
+    run = make(when!);
+    result = await runAndSignal(run);
+  }
+  return { run, result, when: when!, missed };
+}
+
+function expectInjectedAtJobStart(name: string, trace: string, signal: NodeJS.Signals, when: number) {
+  const call = setpgidCall(trace, when);
+  expect(call, `${name}: setpgid call ${when} is in the trace (the job is started in its own process group)`).not.toBeNull();
+  expect(call![0], `${name}: call ${when} makes a new group (the job leader)`).toBe(call![1]);
+  expect(trace, `${name}: the signal was injected`).toMatch(new RegExp(`--- ${signal} \\{si_signo=${signal}, si_code=SI_KERNEL\\} ---`));
+}
+
+describe('run-restore-drill.sh stops on TERM, INT and HUP at any moment (p7/sigterm2 Low-4)', () => {
+  it('SIGTERM before the restore proof (while createdb runs): 143, the drill database dropped by the cleanup, nothing left', async () => {
+    const run: Run = { name: 'drill-before', target: 'drill', signal: 'SIGTERM', afterFile: 'createdb-started', env: { FAKE_CREATEDB_SLEEP: '2' } };
+    expectStoppedCleanly(run, await runAndSignal(run));
+  }, 60_000);
+
+  it('SIGTERM while the restore proof job is being started (its setpgid): 143, nothing left, the cleanup after the stop', async () => {
+    const run: Run = { name: 'drill-start', target: 'drill', signal: 'SIGTERM', inject: { call: 'setpgid', when: 1 } };
+    const result = await runAndSignal(run);
+    expectInjectedAtJobStart(run.name, result.trace, run.signal, 1);
+    expectStoppedCleanly(run, result);
+  }, 60_000);
+
+  describe('at the moment the traps are put back after the restore proof job has started', () => {
+    let baseline = '';
+    beforeAll(async () => {
+      const run: Run = { name: 'drill-resume-baseline', target: 'drill', signal: 'SIGTERM', inject: { call: 'setpgid', when: 1 }, traceSigaction: true };
+      const result = await runAndSignal(run);
+      expectStoppedCleanly(run, result);
+      baseline = result.trace;
+    }, 60_000);
+
+    it.each(['SIGTERM', 'SIGHUP'] as const)('%s there goes through the stop: its code, nothing left, the cleanup after the stop', async (signal) => {
+      const { run, result, when, missed } = await runAimedAtSigaction(baseline, signal, 1,
+        at => ({ name: `drill-resume-${signal}`, target: 'drill', signal, inject: { call: 'rt_sigaction', when: at } }));
+      expectInjectedAtSigaction(`${run.name} (missed runs: ${missed.join(', ') || 'none'})`, result.trace, signal, when, 1);
+      expectStoppedCleanly(run, result);
+    }, 60_000);
+  });
+
+  it.each(['SIGTERM', 'SIGINT', 'SIGHUP'] as const)('%s while the restore proof runs: its code at once (not when the proof ends), the proof and its child stopped before the cleanup drops the database', async (signal) => {
+    const run: Run = { name: `drill-during-${signal}`, target: 'drill', signal, afterFile: 'restore-started' };
+    expectStoppedCleanly(run, await runAndSignal(run));
+  }, 60_000);
+});
