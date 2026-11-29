@@ -6385,7 +6385,9 @@ export function createApp({
             code: 'CHANGE_REQUEST_NUMERIC_FIELD_REQUIRED'
           }, 422);
         }
-        if ((key === 'impactQuantity' || key === 'actualCost') && value < 0) {
+        // p7/decide (owner decision 2026-11-29): the impact amount is 0 or more,
+        // like the other two. Stored negative rows from before stay readable.
+        if (value < 0) {
           return context.json({
             error: `${key} は0以上です`,
             code: 'CHANGE_REQUEST_NUMERIC_FIELD_INVALID'
