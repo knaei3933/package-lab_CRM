@@ -30,9 +30,12 @@
 #                                  the tree is still running when the time is up, that is written to stderr and the script exits.
 #   Signals: TERM (143), INT (130) and HUP (129, e.g. the terminal is closed) stop the whole process tree the same way, whenever they
 #   arrive: one that comes while the dump or document pipeline is being started is handled as soon as it has started, and TERM is sent
-#   again every half second of the stop wait (a child that got it before its exec did not see it). SIGKILL cannot be
-#   trapped: the jobs of this script run in their own process groups, so a SIGKILL sent to the script's group leaves pg_dump and gpg
-#   running. When it runs under systemd the cgroup (KillMode=control-group, the default) stops them; elsewhere stop the jobs too.
+#   again every half second of the stop wait (a child that got it before its exec did not see it). To stop a run, send TERM (or INT,
+#   HUP) once to the script's pid: its trap stops the whole tree and its jobs' groups. SIGKILL cannot be trapped and is not the way:
+#   the jobs of this script run in their own process groups, so a SIGKILL to the script (or to its group, kill -- -<pgid>) leaves
+#   pg_dump and gpg running. Under systemd the cgroup (KillMode=control-group, the default) stops them; elsewhere a forced stop is
+#   by scope (systemd-run --scope) or, for a script started with setsid, by session once its processes are checked (pkill -KILL -s
+#   <sid>), see ops/BACKUP_RESTORE_OPERATIONS.md. The EXIT cleanup ignores TERM, INT and HUP (p7/sigterm3 Low-3).
 # Exit codes: 2 = refused or failed before/during publication, 3 = backup published
 #   but retention cleanup failed (the published set is kept).
 # Credentials stay only in child-process environments and are never written to
