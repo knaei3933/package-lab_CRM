@@ -391,6 +391,7 @@ describe('backup-kanei.sh without the shared stop functions (p7/sigterm3 Low-1)'
     if (shape === 'copy') await copyFile(real, script);
     else await symlink(real, script);
     const env = {
+      NODE_ENV: 'test' as const, // the type requires it; nothing else of the test runner's environment is passed on but PATH
       PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: solo, LANG: 'C', TMPDIR: work,
       DATABASE_URL: 'postgresql://kanei@127.0.0.1:1/kanei_stop_lib_missing', DOCUMENT_STORAGE_DIR: path.join(solo, 'documents'),
       BACKUP_ROOT: path.join(solo, 'backup-root'), BACKUP_SECONDARY_ROOT: path.join(solo, 'secondary'),
