@@ -33,6 +33,9 @@ describe('amountToken ignores ids and digests (fixed values, no randomness)', ()
     expect(auditorAnswer).not.toMatch(amountToken('480000'));
     expect(auditorAnswer).not.toMatch(amountToken('987654'));
     expect(auditorAnswer).not.toMatch(amountsOrPatterns(['480000', '987654'], /totalAmount/, /snapshotSha256/));
+    // p7-lowfix-accept2 L-B: upper-case hex (`A-F`) touches the amount too (mutant H10, `HEX` without `A-F`).
+    expect(auditorAnswer.replace(DIGEST_WITH_AMOUNT, DIGEST_WITH_AMOUNT.toUpperCase())).toContain(DIGEST_WITH_AMOUNT.toUpperCase());
+    expect(auditorAnswer.replace(DIGEST_WITH_AMOUNT, DIGEST_WITH_AMOUNT.toUpperCase())).not.toMatch(amountToken('480000'));
   });
 });
 
