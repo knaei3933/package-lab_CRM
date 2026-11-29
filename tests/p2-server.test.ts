@@ -765,6 +765,8 @@ describe('p7/decide L-2: maker PO amounts are checked when the paper is written,
     ['four decimals', { currency: 'JPY', totalAmount: '12.3456' }],
     ['an exponent', { currency: 'JPY', totalAmount: '1e9' }],
     ['40 digits', { currency: 'JPY', totalAmount: '1'.repeat(40) }],
+    // p7-decide-accept2 Low-1: one digit over the 12 integer digits (mutant B2, \d{1,13}).
+    ['13 integer digits', { currency: 'JPY', totalAmount: '1000000000000' }],
     ['full-width digits and separators', { currency: 'JPY', totalAmount: '１，０００' }],
     ['an unknown currency', { currency: 'ZZZ', totalAmount: '1000' }],
     ['a lower-case currency', { currency: 'jpy', totalAmount: '1000' }],
@@ -785,7 +787,7 @@ describe('p7/decide L-2: maker PO amounts are checked when the paper is written,
     expect(await papersOf(chain.orderId)).toHaveLength(0);
   });
 
-  it('a plain amount in a listed currency is written; PATCH refuses the same 9 shapes on that draft', async () => {
+  it('a plain amount in a listed currency is written; PATCH refuses the same 10 shapes on that draft and takes the maximum', async () => {
     const created = await createPaper(chain.orderId, { recipientAddress: PAPER_RECIPIENT, amounts: { currency: 'USD', totalAmount: '312000.50' } });
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     const [paper] = await papersOf(chain.orderId);
@@ -798,6 +800,11 @@ describe('p7/decide L-2: maker PO amounts are checked when the paper is written,
       expect([name, refused.status, refused.body.code]).toEqual([name, 422, 'INVALID_MAKER_PO_AMOUNTS']);
     }
     expect(await counts()).toEqual(before);
+    // p7-decide-accept2 Low-1: the maximum itself (12 integer digits, 2 decimals) is taken.
+    const atMax = await patch('admin', `/api/maker-purchase-orders/${created.body.id}/amounts`, { amounts: { currency: 'JPY', totalAmount: '999999999999.99' }, expectedSnapshotSha256 });
+    expect(atMax.status, JSON.stringify(atMax.body)).toBe(200);
+    const [updated] = await papersOf(chain.orderId);
+    expect((updated!.snapshot as any).amounts).toEqual({ currency: 'JPY', totalAmount: '999999999999.99' });
   });
 });
 
