@@ -9,6 +9,7 @@ import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:cry
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import * as db from '@kanei/db';
 import * as api from '../apps/api/src/password.js';
@@ -32,6 +33,7 @@ async function verifyOfBefore(password: string, stored: string): Promise<boolean
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
+const PARSE_ERROR_LINE = "import { x from '@kanei/api';";
 const INPUTS = ['composite-admin-pass', 'p7-sigterm6 パスワード ✓', 'x', 'a'.repeat(200)];
 const STORED_SHAPE = /^scrypt:[A-Za-z0-9+/]{22}==:[A-Za-z0-9+/]{86}==$/;
 
@@ -103,10 +105,34 @@ describe('the password hash lives in packages/db and its stored form did not cha
       "const q = /'/;\nconst g = '/*';\nimport { x } from '@kanei/api';\nconst h = '*/';",
       "const p = <p>it's</p>; const g = '/*'; import { x } from '@kanei/web';",
       "const r = /[//]/; import { x } from '@kanei/api';",
-      // The price of scan (b): a code line with a trailing comment that quotes an import is caught (it passed before).
-      "const re = /\\/\\//; // import { x } from '@kanei/web';"
+      // p7/sigterm10 (p7-sigterm9-accept Low-2): a block comment at the head of the line, then a regex with `//` or a quote
+      // (N4b, N4c), and the other forms the syntax tree gives.
+      "/* c */ const r = /[//]/; import { x } from '@kanei/api';",
+      "/* c */ const q = /\"/; const u = \"http://x/\"; import { x } from '@kanei/api';",
+      "export * from '@kanei/api';",
+      "export * as api from 'apps/api/src/password.js';",
+      "export { x } from '../apps/web/lib/a';",
+      "import x = require('@kanei/api');",
+      "import type X = require('../apps/api/src/a');",
+      "type T = import('@kanei/api').X;",
+      'const m = require(`@kanei/api`);',
+      "const m = import('@kanei/web/next.config.mjs');",
+      "const m = require?.('@kanei/api');",
+      // A name that is not plain characters is counted (strict; packages/ has none).
+      'const m = require(name);',
+      'const m = await import(name);',
+      'const p = require.resolve(name);',
+      'const m = await import(`../apps/${name}/src/a.js`);',
+      'const m = require();',
+      // A file that does not parse is counted, never passed in silence.
+      PARSE_ERROR_LINE
     ];
-    for (const line of caught) expect(appImportsIn(line, names), line).not.toEqual([]);
+    for (const line of caught) {
+      const hits = appImportsIn(line, names);
+      expect(hits, line).not.toEqual([]);
+      // p7/sigterm10: each line is caught by what it names, not by a parse error (except the one line that is meant to be one).
+      expect(hits.some(hit => hit.startsWith('parse error')), line).toBe(line === PARSE_ERROR_LINE);
+    }
     const passed = [
       "import { hashPassword } from './password.js';",
       "import { x } from '@kanei/core';",
@@ -120,22 +146,47 @@ describe('the password hash lives in packages/db and its stored form did not cha
       "/* import { x } from '@kanei/api'; */",
       "/**\n * const m = require('apps/api/src/password.js');\n */",
       "  // indented: import { x } from '@kanei/api';",
-      "  /*\n   * inside a block comment: import { x } from '@kanei/api';\n   */"
+      "  /*\n   * inside a block comment: import { x } from '@kanei/api';\n   */",
+      // p7/sigterm10 (p7-sigterm9-accept Low-2): with the syntax tree, the characters of an import inside a comment, a string
+      // or a template are not an import (N1–N3, and O-1, which scan (b) of p7/sigterm9 used to catch).
+      "/*\n  inside a block comment with no star: import { x } from '@kanei/api';\n*/",
+      "const s = \"import { x } from '@kanei/api';\";",
+      "const t = `text\nimport { x } from '@kanei/api';\n`;",
+      "const re = /\\/\\//; // import { x } from '@kanei/web';",
+      "const m = require('./local.js'); const p = require.resolve('node:path'); const n = await import('@kanei/db');"
     ];
     for (const line of passed) expect(appImportsIn(line, names), line).toEqual([]);
+  });
+
+  it('p7/sigterm10: each file kind is parsed as its own kind (.ts takes <T>casts, .tsx and .jsx take JSX)', async () => {
+    const names = await appWorkspaceNames();
+    const cast = "const v = <string>raw; import { x } from '@kanei/api';";
+    expect(appImportsIn(cast, names, 'a.ts')).toEqual(['@kanei/api']);
+    expect(appImportsIn(cast, names, 'a.mts')).toEqual(['@kanei/api']);
+    expect(appImportsIn(cast, names, 'a.cts')).toEqual(['@kanei/api']);
+    const jsx = "const p = <p>Don't</p>; const m = require('@kanei/api');";
+    expect(appImportsIn(jsx, names, 'a.tsx')).toEqual(['@kanei/api']);
+    expect(appImportsIn(jsx, names, 'a.jsx')).toEqual(['@kanei/api']);
+    for (const kind of ['a.js', 'a.mjs', 'a.cjs']) expect(appImportsIn("const m = require('apps/api/src/a.js');", names, kind)).toEqual(['apps/api/src/a.js']);
+    expect(appImportsIn(cast, names, 'a.tsx')[0], 'a cast does not parse as TSX').toMatch(/^parse error/);
+    expect(scriptKindOf('a.d.ts')).toBe(ts.ScriptKind.TS);
+    expect(() => scriptKindOf('a.vue')).toThrow();
   });
 
   it('no source file of packages/ imports apps/ (the seed CLI took the hash from apps/api before)', async () => {
     const names = await appWorkspaceNames();
     const root = path.join(process.cwd(), 'packages');
     const offenders: string[] = [];
+    let scanned = 0;
     for (const entry of await readdir(root, { recursive: true, withFileTypes: true })) {
       if (!entry.isFile() || !/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(entry.name) || entry.parentPath.includes('node_modules')) continue;
       const file = path.join(entry.parentPath, entry.name);
-      for (const specifier of appImportsIn(await readFile(file, 'utf8'), names)) {
+      scanned += 1;
+      for (const specifier of appImportsIn(await readFile(file, 'utf8'), names, entry.name)) {
         offenders.push(`${path.relative(process.cwd(), file)} → ${specifier}`);
       }
     }
+    expect(scanned, 'source files of packages/ were scanned (p7/sigterm10)').toBeGreaterThan(0);
     expect(offenders).toEqual([]);
   });
 });
@@ -155,57 +206,61 @@ async function appWorkspaceNames(): Promise<string[]> {
 }
 
 /**
- * p7/sigterm7 (p7-sigterm6-accept O-C): the module specifiers in `text` (from '…', import '…', import(…), require(…)) that name
- * apps/: a workspace name of apps/ (or a path under it), or a path with an `apps` segment — `apps/…`, `../apps/…`, `./apps/…`,
- * `/…/apps/…`. Before, only a specifier with `/apps/` in it was seen: `@kanei/api` and `apps/…` passed.
+ * p7/sigterm7 (p7-sigterm6-accept O-C): the module specifiers in `text` that name apps/: a workspace name of apps/ (or a path
+ * under it), or a path with an `apps` segment — `apps/…`, `../apps/…`, `./apps/…`, `/…/apps/…`. Before, only a specifier with
+ * `/apps/` in it was seen: `@kanei/api` and `apps/…` passed.
+ * p7/sigterm10 (p7-sigterm9-accept Low-2): the specifiers are read from the TypeScript syntax tree (ts.createSourceFile, with the
+ * ScriptKind of the file's extension), not from the characters, so a comment, string, template or regex literal can neither
+ * hide a real import (N4b, N4c) nor fake one (N1–N3, O-1). Read: import … from / import '…' / import type, export … from /
+ * export * from, import x = require('…'), require('…'), require.resolve('…'), dynamic import('…') and import('…') types. A
+ * name that is a string or a template without substitutions is judged by its characters; any other name of require(…),
+ * import(…) or require.resolve(…) is returned as a hit (strict; packages/ has none). A file with parse errors is returned as
+ * a hit too (never passed in silence). The rule for which names count is the one of before.
  */
-function appImportsIn(text: string, names: string[]): string[] {
-  // p7/sigterm8 (p7-sigterm7-accept L-2): comments are removed first (a comment that quotes an old import is not an import), and
-  // require.resolve(…) is seen too.
-  // p7/sigterm9 (p7-sigterm8-accept L-D): withoutComments does not understand a regex literal that holds a quote (/"/, /'/) or
-  // `//` (/[//]/), nor a JSX text with an apostrophe, and then blanks a real import. So two scans run and a hit in either one
-  // counts: (a) the code with its comments removed, (b) the raw lines whose head (after blanks) is not `//`, `/*` or `*`.
-  // The price of (b): a code line with a trailing comment that quotes an import is caught too (packages/ has none).
-  const specifiersIn = (code: string) =>
-    [...code.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*|\brequire\.resolve\s*\(\s*)(['"`])([^'"`]+)\1/g)]
-      .map(match => match[2] ?? '');
-  const codeLines = text.split('\n').filter(line => !/^\s*(\/\/|\/\*|\*)/.test(line)).join('\n');
-  const specifiers = [...new Set([...specifiersIn(withoutComments(text)), ...specifiersIn(codeLines)])];
-  return specifiers.filter(specifier =>
+function appImportsIn(text: string, names: string[], fileName = 'inline.tsx'): string[] {
+  const file = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, scriptKindOf(fileName));
+  const problems: string[] = [];
+  const errors = (file as unknown as { parseDiagnostics?: readonly unknown[] }).parseDiagnostics ?? [];
+  if (errors.length > 0) problems.push(`parse error (${errors.length} diagnostics)`);
+  const specifiers: string[] = [];
+  const lineOf = (node: ts.Node) => file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1;
+  const take = (kind: string, node: ts.Node, argument: ts.Node | undefined) => {
+    if (argument !== undefined && (ts.isStringLiteral(argument) || ts.isNoSubstitutionTemplateLiteral(argument))) {
+      specifiers.push(argument.text);
+    } else {
+      problems.push(`non-literal ${kind} (line ${lineOf(node)})`);
+    }
+  };
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node)) take('import', node, node.moduleSpecifier);
+    else if (ts.isExportDeclaration(node) && node.moduleSpecifier !== undefined) take('export from', node, node.moduleSpecifier);
+    else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+      take('import = require', node, node.moduleReference.expression);
+    } else if (ts.isImportTypeNode(node)) {
+      take('import() type', node, ts.isLiteralTypeNode(node.argument) ? node.argument.literal : undefined);
+    } else if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      if (callee.kind === ts.SyntaxKind.ImportKeyword) take('import()', node, node.arguments[0]);
+      else if (ts.isIdentifier(callee) && callee.text === 'require') take('require()', node, node.arguments[0]);
+      else if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && callee.expression.text === 'require' &&
+        callee.name.text === 'resolve') take('require.resolve()', node, node.arguments[0]);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  const hits = [...new Set(specifiers)].filter(specifier =>
     names.some(name => specifier === name || specifier.startsWith(`${name}/`)) || /(^|\/)apps(\/|$)/.test(specifier));
+  return [...problems, ...hits];
 }
 
-/**
- * p7/sigterm8 (p7-sigterm7-accept L-2): `text` with its `//` and `/* *\/` comments blanked out (newlines kept). A `//` or `/*`
- * inside a '…', "…" or `…` string is left alone, and a backslash skips the next character everywhere (so a regex literal such
- * as /\/\// is not taken for a comment). A regex literal that holds a bare quote is not understood; packages/ has none.
- */
-function withoutComments(text: string): string {
-  let out = '';
-  let quote = '';
-  for (let index = 0; index < text.length; index += 1) {
-    const char = text[index]!;
-    const next = text[index + 1] ?? '';
-    if (char === '\\') {
-      out += char + next;
-      index += 1;
-    } else if (quote) {
-      if (char === quote) quote = '';
-      out += char;
-    } else if (char === "'" || char === '"' || char === '`') {
-      quote = char;
-      out += char;
-    } else if (char === '/' && next === '/') {
-      const end = text.indexOf('\n', index);
-      index = (end === -1 ? text.length : end) - 1;
-    } else if (char === '/' && next === '*') {
-      const end = text.indexOf('*/', index + 2);
-      const stop = end === -1 ? text.length : end + 2;
-      out += text.slice(index, stop).replace(/[^\n]/g, ' ');
-      index = stop - 1;
-    } else {
-      out += char;
-    }
+/** p7/sigterm10: the ScriptKind of a file name's extension (.d.ts is .ts); an extension outside the scanned list throws. */
+function scriptKindOf(fileName: string): ts.ScriptKind {
+  const extension = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.exec(fileName)?.[1];
+  switch (extension) {
+    case 'ts': case 'mts': case 'cts': return ts.ScriptKind.TS;
+    case 'tsx': return ts.ScriptKind.TSX;
+    case 'js': case 'mjs': case 'cjs': return ts.ScriptKind.JS;
+    case 'jsx': return ts.ScriptKind.JSX;
+    default: throw new Error(`not a scanned file kind: ${fileName}`);
   }
-  return out;
 }
