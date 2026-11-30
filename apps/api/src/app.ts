@@ -302,10 +302,17 @@ const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 /** p7/seven: the signed-in person's own password change. */
 const OWN_PASSWORD_PATH = '/api/me/password';
 const OWN_PASSWORD_CONFIRM_PATH = '/api/me/password/confirm';
-// A syntactically valid scrypt record for the fixed decoy password. It is not
-// an account credential and cannot authenticate; verification is only timing
-// filler for unknown usernames.
-const UNKNOWN_ACCOUNT_PASSWORD_HASH = 'scrypt:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==';
+// The timing filler for a username that has no active account (unknown, stopped
+// or deleted): a stored value of exactly the shape hashPassword writes
+// (`scrypt:` + a 16-byte salt + `:` + a 64-byte key, canonical base64, 120
+// characters), all zero bytes. verifyPassword takes it through one full scrypt,
+// as for a real account, so the response time does not tell whether the name
+// exists. No password derives an all-zero key, so it cannot authenticate.
+// p7/sigterm8 (p7-sigterm7-accept H-1): the value of before had a 32-byte salt
+// and a 226-byte key; the strict verifyPassword of p7/sigterm7 refuses that
+// shape before scrypt, which made unknown names fast and real names slow.
+// Exported for tests/login-decoy-sigterm8.test.ts only.
+export const UNKNOWN_ACCOUNT_PASSWORD_HASH = `scrypt:${Buffer.alloc(16).toString('base64')}:${Buffer.alloc(64).toString('base64')}`;
 
 const ALL_FILM_SUPPLY_ORDER_STATES: readonly string[] = [
   ...FILM_SUPPLY_ORDER_STATES,
@@ -1369,8 +1376,9 @@ export function createApp({
     const now = new Date();
 
     const [user] = await db.select().from(users).where(eq(users.username, body.username)).limit(1);
-    // Unknown accounts perform the same scrypt work as existing accounts. This
-    // keeps response timing from becoming a username oracle.
+    // Unknown, stopped and deleted accounts perform the same scrypt work as
+    // existing accounts (the decoy has the exact stored shape, see its comment).
+    // This keeps response timing from becoming a username oracle.
     const credentialMatches = user !== undefined && user.isActive && user.deletedAt === null
       ? await verifyPassword(body.password, user.passwordHash)
       : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);
