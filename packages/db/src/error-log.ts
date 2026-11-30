@@ -7,8 +7,11 @@
 import pg from 'pg';
 
 const SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/;
-// p7/sigterm5 item 7: the code of another error (Node's EPIPE, ECONNREFUSED, ERR_…): capitals, digits and _ only, bounded
-const OTHER_CODE_PATTERN = /^[0-9A-Z][0-9A-Z_]{1,47}$/;
+// p7/sigterm5 item 7: the code of another error (Node's EPIPE, ECONNREFUSED, ERR_…): capitals, digits and _ only, bounded.
+// p7/sigterm6 (p7-sigterm5-accept L-1): it starts with a capital letter, as every code of Node and of this app does. A value of
+// digits only (`09012345678`, a phone number's shape) set as the `code` of an error is not written; nor is a 5-character code that
+// starts with a digit on an error that is not pg's DatabaseError (that one is written as sqlstate=, from the server's error only).
+const OTHER_CODE_PATTERN = /^[A-Z][0-9A-Z_]{1,47}$/;
 const ERROR_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
 /** The error, its `cause`s and the `errors` of an AggregateError, outermost first (bounded). */
