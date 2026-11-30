@@ -52,7 +52,8 @@ stop_wait_seconds() {
 }
 
 # p7/sigterm4 Low-4: the limit of a bounded cleanup step (run_bounded, wait_bounded) from an operator setting. limit_seconds <NAME>
-# <default>: the value of the variable NAME when it is whole seconds from 1 to 3600 (digits only, leading zeros read as decimal), the
+# <default>: the value of the variable NAME when it is whole seconds from 1 to 3600 written with 1 to 4 digits (leading zeros count
+# as digits and are read as decimal: 0045 is 45, 00045 is refused), the
 # default when it is unset or empty; anything else is ignored (one line on stderr says so) and the default is used. Read once at the
 # start of a script, so the line comes before any work.
 limit_seconds() {

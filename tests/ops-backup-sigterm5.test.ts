@@ -220,3 +220,35 @@ describe('a long alert text given to an alert command that reads nothing holds n
     expect(lines[1], 'no process substitution and no pipe feeds the alert command').not.toMatch(/<\(|\|/);
   });
 });
+
+describe('what the runbook says of the second settings and of a left alert is what the scripts do (p7/sigterm5 item 8)', () => {
+  // p7-sigterm4-accept out-of-scope 3 and 4: the runbook said "whole seconds 1-3600, leading zeros read as decimal" but not that
+  // only 1 to 4 digits are read (00000001 is refused), nor that an alert command left running keeps the script's stdout and stderr.
+  it.each([
+    ['0045', '45', false], ['0001', '1', false], ['3600', '3600', false], ['00045', '60', true], ['00000001', '60', true], ['03600', '60', true]
+  ] as const)('limit_seconds %j gives %s (warns: %s): 1 to 4 digits, leading zeros counted', async (raw, expected, warns) => {
+    const file = await harness(`digits-${raw}`, [
+      'value=$(limit_seconds PROBE_LIMIT 60 2> "${0%.sh}.err")',
+      'echo "value=$value"',
+      'echo "warned=$(grep -c "must be whole seconds" "${0%.sh}.err")"'
+    ]);
+    const stdout = await run(file, { PROBE_LIMIT: raw });
+    expect(stdout).toContain(`value=${expected}\n`);
+    expect(stdout).toContain(`warned=${warns ? 1 : 0}\n`);
+  });
+
+  it('§11 states the 1-4 digit rule, the TimeoutStopSec sums, and that a left alert keeps the output (pipe readers wait)', async () => {
+    const runbook = await readFile(path.join(process.cwd(), 'ops/BACKUP_RESTORE_OPERATIONS.md'), 'utf8');
+    const section = runbook.slice(runbook.indexOf('## 11.'), runbook.indexOf('\n## ', runbook.indexOf('## 11.') + 1));
+    expect(section).toContain('数字だけの 1〜4 けた（前の 0 もけたに数える）で、値が 1〜3600');
+    expect(section).toContain('`00045`・`00000001` のような 5 けた以上は、値が 3600 以下でも使われず、既定にもどる');
+    expect(section).toContain('既定で 10＋30＋5＋60＋30＋10＋35＝180 秒');
+    expect(section).toContain('既定で 10＋60＋50＝120 秒');
+    expect(section).toContain('`backup-kanei.sh 2>&1 | logger`');
+    expect(section).toContain('受け手は、スクリプトが終わっても、残った通知が終わるまで EOF を待つ');
+    // the units hold the sums the runbook names
+    for (const [unit, seconds] of [['kanei-backup.service', '180s'], ['kanei-restore-drill.service', '120s']] as const) {
+      expect(await readFile(path.join(process.cwd(), 'ops/systemd', unit), 'utf8')).toMatch(new RegExp(`^TimeoutStopSec=${seconds}$`, 'm'));
+    }
+  });
+});

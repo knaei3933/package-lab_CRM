@@ -15,7 +15,9 @@
 #   BACKUP_DAILY_KEEP              default: 7
 #   BACKUP_WEEKLY_KEEP             default: 4
 #   BACKUP_MIN_FREE_MB             default: 1024
-#   BACKUP_ALERT_CMD               command reading "<subject>\n<body>" on stdin
+#   BACKUP_ALERT_CMD               command reading "<subject>\n<body>" on stdin. One left running past its limit keeps this
+#                                  script's stdout and stderr: a reader of them through a pipe (`| logger`, a cron mail) waits
+#                                  until it ends. Close its output in the command (exec >/dev/null 2>&1; …) or run under systemd.
 #   BACKUP_DF_CMD                  df-compatible command; test injection only
 #   BACKUP_PRUNE_ENABLED           default: true
 #   TMPDIR                         private work area for encrypted intermediates; free space is
@@ -25,8 +27,11 @@
 #   BACKUP_DROPDB_TIMEOUT_SECONDS  limit of the EXIT cleanup's drop of the verification database; default: 60
 #   BACKUP_ALERT_TIMEOUT_SECONDS   limit of each BACKUP_ALERT_CMD run (failure, refusal and success alerts); default: 30
 #   BACKUP_SNAPSHOT_CLOSE_TIMEOUT_SECONDS  limit of the wait for the snapshot holder to end (then TERM and 5 s more); default: 30
-#                                  These three: whole seconds 1-3600 (digits only); anything else is ignored, the default is
-#                                  used and one line says so on stderr. A step past its limit is named on stderr and left running.
+#                                  These three: whole seconds 1-3600 written with 1 to 4 digits (leading zeros count: 0045 is 45,
+#                                  00045 is refused); anything else is ignored, the default is used and one line says so on stderr.
+#                                  A step past its limit is named on stderr and left running. Raising them, raise the unit's
+#                                  TimeoutStopSec too: >= STOP_WAIT + SNAPSHOT_CLOSE + 5 + DROPDB + ALERT + 10 + 35 (default 180 s;
+#                                  ops/BACKUP_RESTORE_OPERATIONS.md §11).
 #   BACKUP_STOP_WAIT_SECONDS       on SIGTERM/SIGINT (or a failed stage) the script sends TERM to its whole process tree
 #                                  (children and their descendants) and waits up to this many whole seconds for that tree
 #                                  to end before it exits, so the run lock is free when the script is. Digits only, 0-3600;

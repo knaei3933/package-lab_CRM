@@ -8,7 +8,9 @@
 # Optional:
 #   RESTORE_DB_ADMIN_DATABASE  maintenance database used to create/drop target
 #   TMPDIR                     drill work root
-#   BACKUP_DROPDB_TIMEOUT_SECONDS  limit of the EXIT cleanup's drop of the drill database (1-3600 whole seconds, default 60)
+#   BACKUP_DROPDB_TIMEOUT_SECONDS  limit of the EXIT cleanup's drop of the drill database (1-3600 whole seconds written with 1 to
+#                                  4 digits, leading zeros count; default 60). Raising it, raise the unit's TimeoutStopSec too:
+#                                  >= BACKUP_STOP_WAIT_SECONDS + this + 50 (default 120 s; ops/BACKUP_RESTORE_OPERATIONS.md §11)
 # The target database name must be empty and use kanei_restore_drill_*.
 set -euo pipefail
 umask 077
