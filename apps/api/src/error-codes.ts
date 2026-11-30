@@ -1,3 +1,5 @@
+import { databaseErrorLogFields, errorCauseChain as errorChain } from '@kanei/db';
+
 /**
  * P0 R09: every refusal the API sends carries a stable `code`, and its `error`
  * text is Japanese a person can act on — no English core message, no enum or
@@ -452,44 +454,13 @@ export function normalizeRefusalBody(status: number, body: Record<string, unknow
 }
 
 const SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/;
-const ERROR_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
-
-/** The error, its `cause`s and the `errors` of an AggregateError, outermost first (bounded). */
-function errorChain(error: unknown): object[] {
-  const found: object[] = [];
-  const queue: unknown[] = [error];
-  while (queue.length > 0 && found.length < 8) {
-    const current = queue.shift();
-    if (current === null || typeof current !== 'object' || found.includes(current)) continue;
-    found.push(current);
-    const candidate = current as { cause?: unknown; errors?: unknown };
-    queue.push(candidate.cause);
-    if (Array.isArray(candidate.errors)) queue.push(...candidate.errors.slice(0, 4));
-  }
-  return found;
-}
 
 /**
- * p7/sigterm4 item 8: what may be logged of a database error. drizzle's error message is `Failed query: <sql> params: <values>`, and a
- * PostgreSQL message can quote an input value: the session lookup binds the session token's hash, the login the user name, customer
- * queries addresses and phone numbers. So a log line names only the SQLSTATE (the first 5-character code in the chain, `none`
- * without one) and the class names of the errors in the chain (`DrizzleQueryError<-DatabaseError`): never a message, query or value.
+ * p7/sigterm4 item 8: what may be logged of a database error (the SQLSTATE and the class names of the errors in the chain, never a
+ * message, query or value). p7/sigterm5 item 5: the function lives in @kanei/db (packages/db/src/error-log.ts), so the seed CLI and
+ * the API's startup use the same one; it is re-exported here for the API's routes.
  */
-export function databaseErrorLogFields(error: unknown): string {
-  let sqlstate = 'none';
-  const names: string[] = [];
-  for (const entry of errorChain(error)) {
-    const code = (entry as { code?: unknown }).code;
-    if (sqlstate === 'none' && typeof code === 'string' && SQLSTATE_PATTERN.test(code)) sqlstate = code;
-    const constructorName = (entry as { constructor?: { name?: unknown } }).constructor?.name;
-    const ownName = (entry as { name?: unknown }).name;
-    const name = typeof constructorName === 'string' && ERROR_NAME_PATTERN.test(constructorName) && constructorName !== 'Object'
-      ? constructorName
-      : typeof ownName === 'string' && ERROR_NAME_PATTERN.test(ownName) ? ownName : 'unknown';
-    names.push(name);
-  }
-  return `sqlstate=${sqlstate} error=${names.length > 0 ? names.join('<-') : 'unknown'}`;
-}
+export { databaseErrorLogFields };
 
 /** p7/sigterm4 item 8: true when the error (or one in its chain) came from the database driver or drizzle. */
 export function isDatabaseError(error: unknown): boolean {

@@ -2,7 +2,7 @@ import 'dotenv/config';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import { eq } from 'drizzle-orm';
-import { createDatabase, uuidv7 } from './index.js';
+import { createDatabase, databaseErrorLogFields, uuidv7 } from './index.js';
 import { accounts, projectAssignments, projects, users } from './schema.js';
 import { hashPassword } from '../../../apps/api/src/password.js';
 
@@ -136,9 +136,17 @@ export async function seedCompositeData(
 // Run as a CLI only; importing this module must not mutate a database.
 const invokedDirectly = process.argv[1] !== undefined
   && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+// p7/sigterm5 item 5: a failure is logged by its codes and error names only (databaseErrorLogFields). drizzle's message holds the
+// query and its bound values (the seed user names, password hashes), and the error was printed whole. A missing DATABASE_URL is
+// said in plain words (it holds no value).
 if (invokedDirectly) {
-  seedCompositeData().catch((error) => {
-    console.error(error);
+  if (!process.env.DATABASE_URL) {
+    console.error('[seed] Composite seeding requires DATABASE_URL (never guess a database)');
     process.exitCode = 1;
-  });
+  } else {
+    seedCompositeData().catch((error) => {
+      console.error(`[seed] composite seeding failed: ${databaseErrorLogFields(error)}`);
+      process.exitCode = 1;
+    });
+  }
 }

@@ -4,13 +4,19 @@
  * captured; the fixed probe values must not appear in any of them. Nothing here writes to a database: the failures come from a
  * query on a table that does not exist (on the isolated test database) and from a closed local port.
  */
-import { format } from 'node:util';
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import net from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { format, promisify } from 'node:util';
 import { sql } from 'drizzle-orm';
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDatabase } from '@kanei/db';
 import { createApp } from '../apps/api/src/app.js';
 import { SESSION_COOKIE } from '../apps/api/src/auth.js';
 
+const execFileAsync = promisify(execFile);
 const testUrl = process.env.DATABASE_URL!;
 if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(testUrl)) {
   throw new Error('db-error-log-sigterm5 tests require kanei_crm_mvp_test');
@@ -92,4 +98,60 @@ describe('a database error deep in the cause chain is still logged by its codes 
     expect(logged, 'one 500 line').toHaveLength(1);
     expect(logged[0]).toMatch(/^\[api\] INTERNAL_ERROR database sqlstate=42P01 error=Error<-DrizzleQueryError<-DatabaseError$/);
   });
+});
+
+describe('the seed CLI and the API startup log a database error by its codes only (p7/sigterm5 item 5)', () => {
+  // p7-sigterm4-accept out-of-scope 6: packages/db/src/seed.ts printed a failure with console.error(error), i.e. drizzle's message
+  // with the query and its bound values (the seed user names); apps/api/src/server.ts did not catch a database error of the startup
+  // preflight, so Node printed it with the query text. Both are run here as the CLIs they are (tsx), from an empty folder (no .env is
+  // read), against a closed local port: the output has no query, no seed value, and the line of codes; the exit code is 1.
+  const repo = process.cwd();
+  const tsx = path.join(repo, 'node_modules', '.bin', 'tsx');
+  let closedPort = 0;
+  let work = '';
+
+  beforeAll(async () => {
+    const probe = net.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', () => resolve()));
+    closedPort = (probe.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    work = await mkdtemp(path.join(tmpdir(), 'kanei-sg5cli-'));
+    await mkdir(path.join(work, 'documents'), { mode: 0o700 });
+  });
+
+  afterAll(async () => {
+    if (work) await rm(work, { recursive: true, force: true });
+  });
+
+  function refusedUrl() {
+    const url = new URL(testUrl);
+    url.port = String(closedPort);
+    url.pathname = '/none';
+    return url.toString();
+  }
+
+  async function runCli(file: string, env: Record<string, string>) {
+    const environment: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: work, LANG: 'C', TMPDIR: tmpdir(), NODE_ENV: 'test', ...env };
+    return execFileAsync(tsx, [path.join(repo, file)], { cwd: work, env: environment, timeout: 60_000 })
+      .then(value => ({ code: 0, out: `${value.stdout}\n${value.stderr}` }),
+        (error: { code?: number; stdout?: string; stderr?: string }) => ({ code: error.code ?? -1, out: `${error.stdout ?? ''}\n${error.stderr ?? ''}` }));
+  }
+
+  it('seed: a refused database ends with 1 and one "[seed] … sqlstate=… error=…" line, no query and no seed user name', async () => {
+    const result = await runCli('packages/db/src/seed.ts', { DATABASE_URL: refusedUrl() });
+    expect(result.code, 'the seed fails').toBe(1);
+    expect(result.out, 'no seed value').not.toMatch(/admin_composite|staff_composite|viewer_composite|composite-(admin|staff|viewer)-pass/);
+    expectNothingSecretLogged('the seed CLI', result.out);
+    expect(result.out).toMatch(/^\[seed\] composite seeding failed: sqlstate=\w+( code=[0-9A-Z_]+)? error=[A-Za-z][A-Za-z0-9_]*(<-[A-Za-z][A-Za-z0-9_]*)*$/m);
+  }, 90_000);
+
+  it('API startup: a refused database at the schema preflight ends with 1 and one "[api] refusing to start" line of codes, no query', async () => {
+    const result = await runCli('apps/api/src/server.ts', {
+      DATABASE_URL: refusedUrl(), DOCUMENT_STORAGE_DIR: path.join(work, 'documents'), API_PORT: '3690', API_HOST: '127.0.0.1'
+    });
+    expect(result.code, 'the API does not start, with the code of before').toBe(1);
+    expectNothingSecretLogged('the API startup', result.out);
+    expect(result.out, 'no stack of the uncaught error').not.toMatch(/to_regclass|__drizzle_migrations|\n\s+at /);
+    expect(result.out).toMatch(/^\[api\] refusing to start: the schema preflight could not read the database: sqlstate=\w+( code=[0-9A-Z_]+)? error=[A-Za-z][A-Za-z0-9_]*(<-[A-Za-z][A-Za-z0-9_]*)*$/m);
+  }, 90_000);
 });

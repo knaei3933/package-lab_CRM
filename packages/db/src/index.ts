@@ -1,5 +1,6 @@
 export * from './schema.js';
 export * from './ids.js';
+export { databaseErrorLogFields, errorCauseChain } from './error-log.js';
 export {
   createDatabase,
   DEFAULT_DB_CONNECT_TIMEOUT_MS,

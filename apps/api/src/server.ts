@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import { serve } from '@hono/node-server';
-import { createDatabase } from '@kanei/db';
+import { createDatabase, databaseErrorLogFields } from '@kanei/db';
 import { createApp } from './app.js';
 import { loadApiEnv } from './env.js';
 import { validateDocumentStorageRoot } from './document-storage.js';
@@ -13,7 +13,16 @@ await validateDocumentStorageRoot();
 const { db, pool } = createDatabase(env.databaseUrl);
 // P2 review M-4: refuse to listen on a database that has not been migrated for
 // this build (deployment order: migrations first, then the API).
-const schema = await checkSchemaPreflight(db);
+// p7/sigterm5 item 5: a database error of the preflight (unreachable, refused, a failed query) is caught and logged by its codes and
+// error names only; uncaught, Node printed drizzle's message with the query. The exit code stays 1 (as for the uncaught rejection).
+let schema: Awaited<ReturnType<typeof checkSchemaPreflight>>;
+try {
+  schema = await checkSchemaPreflight(db);
+} catch (error) {
+  console.error(`[api] refusing to start: the schema preflight could not read the database: ${databaseErrorLogFields(error)}`);
+  await pool.end().catch(() => undefined);
+  process.exit(1);
+}
 if (!schema.ok) {
   console.error(`[api] refusing to start: ${schema.message}`);
   await pool.end();
