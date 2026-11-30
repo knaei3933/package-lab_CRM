@@ -90,7 +90,13 @@ describe('the password hash lives in packages/db and its stored form did not cha
       "const m = await import('@kanei/api');",
       "const m = await import(`../apps/api/src/password.js`);",
       "const m = require('apps/api/src/password.js');",
-      'import type { X } from "@kanei/api";'
+      'import type { X } from "@kanei/api";',
+      // p7/sigterm8 (accept L-2): require.resolve, and code after a string that holds `//` or `/*`.
+      "const p = require.resolve('@kanei/api');",
+      "const p = require.resolve( `../apps/web/next.config.js` );",
+      "const u = 'http://127.0.0.1/'; import { x } from '@kanei/api';",
+      'const g = "/*"; import { x } from "apps/api/src/a.js"; const h = "*/";',
+      "/* a block comment */ import { x } from '@kanei/web';"
     ];
     for (const line of caught) expect(appImportsIn(line, names), line).not.toEqual([]);
     const passed = [
@@ -100,7 +106,12 @@ describe('the password hash lives in packages/db and its stored form did not cha
       "import { x } from 'apps-helper';",
       "import { x } from './myapps/a';",
       "import { x } from 'node:path';",
-      "// a comment that names apps/api/src/password.ts is not an import"
+      "// a comment that names apps/api/src/password.ts is not an import",
+      // p7/sigterm8 (accept L-2, mutant F1): a comment that quotes an old import is not an import.
+      "// before p7/sigterm6 this was: import { hashPassword } from '@kanei/api';",
+      "/* import { x } from '@kanei/api'; */",
+      "/**\n * const m = require('apps/api/src/password.js');\n */",
+      "const re = /\\/\\//; // import { x } from '@kanei/web';"
     ];
     for (const line of passed) expect(appImportsIn(line, names), line).toEqual([]);
   });
@@ -110,7 +121,7 @@ describe('the password hash lives in packages/db and its stored form did not cha
     const root = path.join(process.cwd(), 'packages');
     const offenders: string[] = [];
     for (const entry of await readdir(root, { recursive: true, withFileTypes: true })) {
-      if (!entry.isFile() || !/\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(entry.name) || entry.parentPath.includes('node_modules')) continue;
+      if (!entry.isFile() || !/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(entry.name) || entry.parentPath.includes('node_modules')) continue;
       const file = path.join(entry.parentPath, entry.name);
       for (const specifier of appImportsIn(await readFile(file, 'utf8'), names)) {
         offenders.push(`${path.relative(process.cwd(), file)} → ${specifier}`);
@@ -140,7 +151,46 @@ async function appWorkspaceNames(): Promise<string[]> {
  * `/…/apps/…`. Before, only a specifier with `/apps/` in it was seen: `@kanei/api` and `apps/…` passed.
  */
 function appImportsIn(text: string, names: string[]): string[] {
-  const specifiers = [...text.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)(['"`])([^'"`]+)\1/g)].map(match => match[2] ?? '');
+  // p7/sigterm8 (p7-sigterm7-accept L-2): comments are removed first (a comment that quotes an old import is not an import), and
+  // require.resolve(…) is seen too.
+  const code = withoutComments(text);
+  const specifiers = [...code.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*|\brequire\.resolve\s*\(\s*)(['"`])([^'"`]+)\1/g)]
+    .map(match => match[2] ?? '');
   return specifiers.filter(specifier =>
     names.some(name => specifier === name || specifier.startsWith(`${name}/`)) || /(^|\/)apps(\/|$)/.test(specifier));
+}
+
+/**
+ * p7/sigterm8 (p7-sigterm7-accept L-2): `text` with its `//` and `/* *\/` comments blanked out (newlines kept). A `//` or `/*`
+ * inside a '…', "…" or `…` string is left alone, and a backslash skips the next character everywhere (so a regex literal such
+ * as /\/\// is not taken for a comment). A regex literal that holds a bare quote is not understood; packages/ has none.
+ */
+function withoutComments(text: string): string {
+  let out = '';
+  let quote = '';
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index]!;
+    const next = text[index + 1] ?? '';
+    if (char === '\\') {
+      out += char + next;
+      index += 1;
+    } else if (quote) {
+      if (char === quote) quote = '';
+      out += char;
+    } else if (char === "'" || char === '"' || char === '`') {
+      quote = char;
+      out += char;
+    } else if (char === '/' && next === '/') {
+      const end = text.indexOf('\n', index);
+      index = (end === -1 ? text.length : end) - 1;
+    } else if (char === '/' && next === '*') {
+      const end = text.indexOf('*/', index + 2);
+      const stop = end === -1 ? text.length : end + 2;
+      out += text.slice(index, stop).replace(/[^\n]/g, ' ');
+      index = stop - 1;
+    } else {
+      out += char;
+    }
+  }
+  return out;
 }
