@@ -609,9 +609,14 @@ expected_rows_file="$work/expected-table-rows.json"
 # coproc descendants alike, with one signal to that group. Each job's group is remembered while it runs (remember_job_group, and
 # forget_job_group once its `wait` has returned), so the stop also reaches a process of the job that has left the tree (its parent
 # ended at the TERM after forking it: p7-sigterm2-accept Low-1).
+# p7/sigterm5 item 1: the coproc's shell EXECs the holder (env execs node in turn), so SNAPSHOT_PID is node itself. Before, bash
+# 5.1 forked node and waited in a shell of this script around it: that shell held the run lock fd 9 (the `9>&- 8>&-` was on node
+# only), close_snapshot's TERM reached only that shell (it ended, node did not get the TERM and kept running, its stdin still open
+# when a copy of the write end was held elsewhere), and the "still running 5s after TERM (pid …)" line named the shell, or never
+# came. With exec, the TERM, the wait and the pid on stderr are node's, and no process of the coproc holds fd 9 or 8.
 set -m
 coproc SNAPSHOT {
-  env PGHOST="$connection_host" PGPORT="$connection_port" PGDATABASE="$connection_database" \
+  exec env PGHOST="$connection_host" PGPORT="$connection_port" PGDATABASE="$connection_database" \
     PGUSER="$connection_user" PGPASSWORD="$connection_password" \
     PGCONNECT_TIMEOUT="${BACKUP_PGCONNECT_TIMEOUT:-10}" \
     node --input-type=module -e "$snapshot_js" "$expected_rows_file" 9>&- 8>&-
