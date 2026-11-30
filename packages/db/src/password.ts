@@ -3,6 +3,7 @@
  * does not import the API (packages/db → apps/api). The API's password.ts re-exports these two, so its callers did not change. The
  * code is the one of before, character for character: scrypt (Node's defaults N=16384, r=8, p=1), a 16-byte random salt, a 64-byte
  * key, stored as `scrypt:<salt base64>:<key base64>`. Only node:crypto is used (no package dependency was added).
+ * p7/sigterm7: verifyPassword below was made strict (see its comment); hashPassword is still the one of before.
  */
 import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
@@ -16,11 +17,29 @@ export async function hashPassword(password: string): Promise<string> {
   return `scrypt:${salt.toString('base64')}:${key.toString('base64')}`;
 }
 
+/**
+ * p7/sigterm7 (p7-sigterm6-accept O-A): only the exact shape hashPassword writes is taken — the prefix `scrypt`, three parts, a
+ * salt of 16 bytes and a key of 64 bytes, each in the canonical base64 that Buffer#toString('base64') gives back. Anything else
+ * is false (never an exception). The key is always derived at 64 bytes, never at the length of the stored value: before, a key
+ * part that decoded to 0 bytes (`=`, `!!`) verified with any password, and a key cut short verified with the right one, because
+ * scrypt's first bytes do not depend on the length asked for. hashPassword above is unchanged, so every stored value it wrote
+ * (120 characters) verifies as before. The old `actual.length === expected.length` (always true, accept O-B) is gone: both are
+ * 64 bytes here.
+ */
+const SALT_LENGTH = 16;
+
+function decodeExact(encoded: string, length: number): Buffer | null {
+  const bytes = Buffer.from(encoded, 'base64');
+  return bytes.length === length && bytes.toString('base64') === encoded ? bytes : null;
+}
+
 export async function verifyPassword(password: string, stored: string): Promise<boolean> {
-  const [algorithm, encodedSalt, encodedKey] = stored.split(':');
-  if (algorithm !== 'scrypt' || !encodedSalt || !encodedKey) return false;
-  const salt = Buffer.from(encodedSalt, 'base64');
-  const expected = Buffer.from(encodedKey, 'base64');
-  const actual = await scrypt(password, salt, expected.length) as Buffer;
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
+  if (typeof stored !== 'string') return false;
+  const parts = stored.split(':');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const salt = decodeExact(parts[1], SALT_LENGTH);
+  const expected = decodeExact(parts[2], KEY_LENGTH);
+  if (!salt || !expected) return false;
+  const actual = await scrypt(password, salt, KEY_LENGTH) as Buffer;
+  return timingSafeEqual(actual, expected);
 }
