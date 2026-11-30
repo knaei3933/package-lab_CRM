@@ -24,6 +24,17 @@
  *  (i') the answer is `timingSafeEqual(<A>, <B>)` where A is the name of `const <A> = await scrypt(` and B the name of
  *       `const <B> = decodeExact(encodedKey`, read from those declarations (not fixed), and A is not B.
  * The rules of before keep running unchanged on the text without comments (so a string in the region still counts there).
+ *
+ * p7/sigterm11 (p7-sigterm10-accept Low-A): a getter on Buffer.prototype read by a bare `actual.keyMismatch;` inside
+ * `try { … } catch { return false; }` (no call, no assignment in the region) passed every rule above. Two more rules are read
+ * from the TypeScript syntax tree (so comments and the insides of strings never count):
+ *  (iii) in the statements right under the body of verifyPassword, the statement right after the one `const <A> = await
+ *        scrypt(…)` is `return timingSafeEqual(<A>, <B>);` (B an identifier other than A) and it is the last one — no statement
+ *        between the two (`try`, an expression, a block, `if`, `;` all count), and neither of them inside a `try`, block or `if`;
+ *  (iv)  the file holds no identifier or property name `prototype`, `defineProperty`, `defineProperties`, `setPrototypeOf`,
+ *        `getPrototypeOf`, `__proto__`, `__defineGetter__`, `__defineSetter__`, `Proxy`, `Reflect`, `Symbol`, `globalThis` or
+ *        `then`, no getter or setter declaration (object literal or class), and no `x[<not a string>]` read (password.ts has none
+ *        of them today), so nothing can hang code on a key that the statements of (iii) would run.
  */
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -93,6 +104,9 @@ function constantTimeViolations(source: string): string[] {
   if (/\b(const|let|var)\s*[{[][^=;]*\btimingSafeEqual\b[^=;]*[}\]]\s*=/.test(code)) broken.push('timingSafeEqual is not declared by destructuring');
   if (/(^|[^.\w$])timingSafeEqual\s*=(?!=)/m.test(code)) broken.push('timingSafeEqual is never assigned');
 
+  // p7/sigterm11 (accept Low-A): (iii) the shape of the body, (iv) no hook on a key, both from the syntax tree.
+  broken.push(...bodyShapeViolations(source), ...keyHookViolations(source));
+
   // p7/sigterm10 (accept Low-1): (i) no call and no assignment in the region, (i') the two arguments by their declarations.
   const tokens = codeOnly(source);
   if (tokens === null) return [...broken, 'password.ts parses without errors'];
@@ -124,6 +138,98 @@ function constantTimeViolations(source: string): string[] {
 
 function parseDiagnosticsOf(file: ts.SourceFile): readonly unknown[] {
   return (file as unknown as { parseDiagnostics?: readonly unknown[] }).parseDiagnostics ?? [];
+}
+
+const SHAPE_DECLARED = 'verifyPassword is one function declaration with a body (syntax tree)';
+const SHAPE_SCRYPT = 'one `const <A> = await scrypt(…)` statement right under the body of verifyPassword';
+const SHAPE_ANSWER = 'the statement right after the scrypt one is the last, `return timingSafeEqual(<A>, <B>);`';
+const HOOK_RULE = 'no prototype, property-definition, Proxy, Reflect, Symbol, globalThis or then name in password.ts';
+const ACCESSOR_RULE = 'no getter or setter declaration in password.ts';
+const DYNAMIC_KEY_RULE = 'no x[<not a string>] read in password.ts';
+const HOOK_NAMES = new Set([
+  'prototype', 'defineProperty', 'defineProperties', 'setPrototypeOf', 'getPrototypeOf', '__proto__', '__defineGetter__',
+  '__defineSetter__', 'Proxy', 'Reflect', 'Symbol', 'globalThis', 'then'
+]);
+
+function parsePasswordTs(source: string): ts.SourceFile {
+  return ts.createSourceFile('password.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+}
+
+/** `expression` without the parentheses and `as T` around it. */
+function withoutParensAndAs(expression: ts.Expression): ts.Expression {
+  let current = expression;
+  while (ts.isParenthesizedExpression(current) || ts.isAsExpression(current)) current = current.expression;
+  return current;
+}
+
+/** The name A of a statement `const A = await scrypt(…)` (one declaration, `as T` and parentheses allowed), else null. */
+function scryptNameOf(statement: ts.Statement): string | null {
+  if (!ts.isVariableStatement(statement)) return null;
+  const list = statement.declarationList;
+  if ((list.flags & ts.NodeFlags.BlockScoped) !== ts.NodeFlags.Const || list.declarations.length !== 1) return null;
+  const declaration = list.declarations[0]!;
+  if (!ts.isIdentifier(declaration.name) || declaration.initializer === undefined) return null;
+  const awaited = withoutParensAndAs(declaration.initializer);
+  if (!ts.isAwaitExpression(awaited)) return null;
+  const call = withoutParensAndAs(awaited.expression);
+  return ts.isCallExpression(call) && ts.isIdentifier(call.expression) && call.expression.text === 'scrypt' ? declaration.name.text : null;
+}
+
+/** True when `statement` is exactly `return timingSafeEqual(<derived>, <B>);` with B an identifier other than derived. */
+function isTimingSafeAnswer(statement: ts.Statement | undefined, derived: string): boolean {
+  if (statement === undefined || !ts.isReturnStatement(statement) || statement.expression === undefined) return false;
+  const call = statement.expression;
+  if (!ts.isCallExpression(call) || call.questionDotToken !== undefined || !ts.isIdentifier(call.expression)) return false;
+  if (call.expression.text !== 'timingSafeEqual' || call.arguments.length !== 2) return false;
+  const [left, right] = call.arguments;
+  return left !== undefined && right !== undefined && ts.isIdentifier(left) && ts.isIdentifier(right) &&
+    left.text === derived && right.text !== derived;
+}
+
+/**
+ * p7/sigterm11 (iii): in the statements right under the body of verifyPassword, the one `const <A> = await scrypt(…)` is
+ * followed right away by `return timingSafeEqual(<A>, <B>);`, which is the last statement. Names are read, never fixed.
+ */
+function bodyShapeViolations(source: string): string[] {
+  const file = parsePasswordTs(source);
+  const functions = file.statements.filter((statement): statement is ts.FunctionDeclaration =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === 'verifyPassword');
+  const body = functions.length === 1 ? functions[0]!.body : undefined;
+  if (body === undefined) return [SHAPE_DECLARED];
+  const statements = body.statements;
+  const at = statements.flatMap((statement, index) => (scryptNameOf(statement) === null ? [] : [index]));
+  if (at.length !== 1) return [SHAPE_SCRYPT];
+  const index = at[0]!;
+  const derived = scryptNameOf(statements[index]!)!;
+  return isTimingSafeAnswer(statements[index + 1], derived) && index + 2 === statements.length ? [] : [SHAPE_ANSWER];
+}
+
+/** True when a string literal stands where a property name stands (`x['k']`, `{ 'k': … }`, `[ 'k' ]: …`). */
+function isPropertyNameString(node: ts.StringLiteralLike): boolean {
+  const parent = node.parent;
+  if (ts.isElementAccessExpression(parent)) return parent.argumentExpression === node;
+  if (ts.isComputedPropertyName(parent)) return true;
+  const named = ts.isPropertyAssignment(parent) || ts.isMethodDeclaration(parent) || ts.isPropertyDeclaration(parent) ||
+    ts.isPropertySignature(parent) || ts.isMethodSignature(parent) || ts.isGetAccessorDeclaration(parent) ||
+    ts.isSetAccessorDeclaration(parent);
+  return named && (parent as ts.NamedDeclaration).name === node;
+}
+
+/**
+ * p7/sigterm11 (iv): no name that reaches a prototype or defines a key with code behind it, no getter or setter, and no read by
+ * a key that is not a string, anywhere in the file. Identifiers and property names only: comments and strings never count.
+ */
+function keyHookViolations(source: string): string[] {
+  const broken = new Set<string>();
+  const visit = (node: ts.Node): void => {
+    if ((ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) && HOOK_NAMES.has(node.text)) broken.add(HOOK_RULE);
+    if (ts.isStringLiteralLike(node) && isPropertyNameString(node) && HOOK_NAMES.has(node.text)) broken.add(HOOK_RULE);
+    if (ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)) broken.add(ACCESSOR_RULE);
+    if (ts.isElementAccessExpression(node) && !ts.isStringLiteralLike(node.argumentExpression)) broken.add(DYNAMIC_KEY_RULE);
+    ts.forEachChild(node, visit);
+  };
+  visit(parsePasswordTs(source));
+  return [...broken];
 }
 
 const LITERAL_KINDS = new Set<ts.SyntaxKind>([
@@ -240,7 +346,9 @@ describe('verifyPassword compares keys in constant time, whatever the names (p7/
     const text = replaceOnce(await realSource(), RETURN_LINE,
       '  // if (!sameKey(actual, expected)) return false; check?.(a); expected = actual;\n  /* f(x) (g)(y) h`z` */\n' +
       "  void 'sameKey(actual, expected) check?.(a) expected = actual';\n  `f(x) ${0} g?.(y)`;\n" + RETURN_LINE);
-    expect(constantTimeViolations(text), 'broken rules').toEqual([]);
+    // p7/sigterm11: the two statements that hold the string and the template now break (iii) — and only (iii), so no rule
+    // of before (nor (iv)) counts the characters inside them.
+    expect(constantTimeViolations(text), 'broken rules').toEqual([SHAPE_ANSWER]);
   });
 
   it('p7/sigterm10: the rules read the two names from their declarations (other names keep the rules)', async () => {
@@ -268,5 +376,77 @@ describe('verifyPassword compares keys in constant time, whatever the names (p7/
     expect(/\.length\s*!==/.test(verifyPasswordBody(withoutComments(real))?.split('scrypt(')[1] ?? ''), 'no length check after scrypt today').toBe(false);
     const text = replaceOnce(real, RETURN_LINE, '  if (actual.length !== expected.length) return false;\n' + RETURN_LINE);
     expect(constantTimeViolations(text), 'broken rules').toContain('no comparison operator between scrypt and timingSafeEqual');
+  });
+
+  // p7/sigterm11 (p7-sigterm10-accept Low-A): the shape of the body and the hooks on a key, from the syntax tree.
+  const SCRYPT_LINE = '  const actual = await scrypt(password, salt, KEY_LENGTH) as Buffer;\n';
+  const TOP = 'const KEY_LENGTH = 64;\n';
+  const between = (statements: string) => (text: string) => replaceOnce(text, RETURN_LINE, statements + RETURN_LINE);
+  const atTop = (statements: string) => (text: string) => replaceOnce(text, TOP, TOP + statements);
+  const GETTER_ON_BUFFER = "let probeKey: Buffer | null = null;\nObject.defineProperty(Buffer.prototype, 'keyMismatch', {\n" +
+    '  configurable: true,\n  get(this: Buffer): boolean {\n' +
+    "    for (let index = 0; index < this.length; index += 1) if (this[index] !== probeKey?.[index]) throw new Error('mismatch');\n" +
+    '    return false;\n  }\n});\n';
+  const EARLY_FALSE = '  try {\n    // @ts-expect-error probe\n    actual.keyMismatch;\n  } catch {\n    return false;\n  }\n';
+  const lowAVariants: [string, string[], (text: string) => string][] = [
+    // (the `get()` of a property descriptor is a method named get, not a getter declaration: defineProperty is what counts)
+    ['N-getter (getter on Buffer.prototype + try { actual.keyMismatch; } catch { return false; })', [SHAPE_ANSWER, HOOK_RULE, DYNAMIC_KEY_RULE],
+      text => between(EARLY_FALSE)(atTop(GETTER_ON_BUFFER)(replaceOnce(text, SCRYPT_LINE, '  probeKey = expected;\n' + SCRYPT_LINE)))],
+    ['the try { actual.keyMismatch; } catch { return false; } alone', [SHAPE_ANSWER], between(EARLY_FALSE)],
+    ['void +actual; (valueOf)', [SHAPE_ANSWER], between('  void +actual;\n')],
+    ['await actual; (then)', [SHAPE_ANSWER], between('  await actual;\n')],
+    ['new Probe; (no parentheses)', [SHAPE_ANSWER], between('  new Probe;\n')],
+    ['an expression statement', [SHAPE_ANSWER], between('  actual.length;\n')],
+    ['an empty block', [SHAPE_ANSWER], between('  {}\n')],
+    ['if (false) {}', [SHAPE_ANSWER], between('  if (false) {}\n')],
+    ['an empty statement', [SHAPE_ANSWER], between('  ;\n')],
+    ['a statement after the answer', [SHAPE_ANSWER], text => replaceOnce(text, RETURN_LINE, RETURN_LINE + '  return false;\n')],
+    ['the answer inside an if', [SHAPE_ANSWER], text => replaceOnce(text, RETURN_LINE,
+      '  if (actual) return timingSafeEqual(actual, expected);\n  return false;\n')],
+    ['the two statements inside try { … } catch { return false; }', [SHAPE_SCRYPT], text => replaceOnce(
+      replaceOnce(text, SCRYPT_LINE, '  try {\n' + SCRYPT_LINE), RETURN_LINE, RETURN_LINE + '  } catch {\n    return false;\n  }\n')],
+    ['the two statements inside a block', [SHAPE_SCRYPT], text => replaceOnce(
+      replaceOnce(text, SCRYPT_LINE, '  {\n' + SCRYPT_LINE), RETURN_LINE, RETURN_LINE + '  }\n')],
+    ['the key derived with let', [SHAPE_SCRYPT], text => replaceOnce(text, 'const actual = await scrypt(', 'let actual = await scrypt(')],
+    ['Object.defineProperty(Buffer.prototype, …) at the top only', [HOOK_RULE],
+      atTop("Object.defineProperty(Buffer.prototype, 'keyMismatch', { configurable: true, value: 0 });\n")],
+    ['Reflect', [HOOK_RULE], atTop("Reflect.set(Buffer, 'keyMismatch', 0);\n")],
+    ['Proxy', [HOOK_RULE], atTop('const Wrapped = new Proxy(Buffer, {});\nvoid Wrapped;\n')],
+    ['__proto__', [HOOK_RULE], atTop('const base = { __proto__: null };\nvoid base;\n')],
+    ['setPrototypeOf', [HOOK_RULE], atTop('Object.setPrototypeOf(Buffer, Object);\n')],
+    ['getPrototypeOf(…).then', [HOOK_RULE], atTop('Object.getPrototypeOf(Buffer.alloc(0)).then = undefined;\n')],
+    ["a hook name as a string key (x['prototype'])", [HOOK_RULE], atTop("void (Buffer as unknown as Record<string, unknown>)['prototype'];\n")],
+    ['Symbol', [HOOK_RULE], atTop("const tag = Symbol('k');\nvoid tag;\n")],
+    ['globalThis', [HOOK_RULE], atTop('void globalThis;\n')],
+    ['a getter in an object literal', [ACCESSOR_RULE], atTop('const box = { get key(): number { return 0; } };\nvoid box;\n')],
+    ['a setter in a class', [ACCESSOR_RULE], atTop('class Box { set key(value: number) { void value; } }\nvoid Box;\n')],
+    ['a read by a key that is not a string', [DYNAMIC_KEY_RULE],
+      atTop('const pick = (key: string) => (Buffer as unknown as Record<string, unknown>)[key];\nvoid pick;\n')]
+  ];
+
+  for (const [name, rules, make] of lowAVariants) {
+    it(`p7/sigterm11 breaks ${rules.map(rule => `"${rule}"`).join(' and ')}: ${name}`, async () => {
+      const broken = constantTimeViolations(make(await realSource()));
+      for (const rule of rules) expect(broken, `${name}: broken rules`).toContain(rule);
+    });
+  }
+
+  it('p7/sigterm11: the real file keeps (iii) and (iv) on their own', async () => {
+    const real = await realSource();
+    expect(bodyShapeViolations(real), 'shape').toEqual([]);
+    expect(keyHookViolations(real), 'hooks').toEqual([]);
+  });
+
+  it('p7/sigterm11: the hook names, getters and keys inside comments and strings do not break a rule', async () => {
+    const words = 'prototype defineProperty defineProperties setPrototypeOf getPrototypeOf __proto__ __defineGetter__ Proxy Reflect Symbol globalThis then get x() set x(v) a[k]';
+    const text = atTop(`// ${words}\n/* ${words} */\nconst NOTE = '${words}';\nvoid NOTE;\nconst TEMPLATE = \`${words} \${KEY_LENGTH}\`;\nvoid TEMPLATE;\n`)(
+      between(`  // Object.defineProperty(Buffer.prototype, 'k', { get() {} }); try { actual.k; } catch { return false; }\n  /* ${words} */\n`)(await realSource()));
+    expect(constantTimeViolations(text), 'broken rules').toEqual([]);
+  });
+
+  it('p7/sigterm11: scrypt called over several lines keeps every rule', async () => {
+    const text = replaceOnce(await realSource(), 'actual = await scrypt(password, salt, KEY_LENGTH) as Buffer',
+      'actual = await scrypt(\n    password,\n    salt,\n    KEY_LENGTH\n  ) as Buffer');
+    expect(constantTimeViolations(text), 'broken rules').toEqual([]);
   });
 });
