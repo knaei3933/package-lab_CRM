@@ -46,6 +46,8 @@ async function run(file: string, extra: Record<string, string> = {}) {
   const { stdout } = await execFileAsync('bash', [file], {
     env: { ...process.env, STOP_TREE_LIB: LIB, BACKUP_SCRIPT: BACKUP, FAKE_BIN: bin, ...extra }, timeout: 60_000
   });
+  // the harness prints pids, counts and times only
+  console.info(`${path.basename(file)}:\n${stdout}`);
   return stdout;
 }
 

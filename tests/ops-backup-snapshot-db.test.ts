@@ -111,6 +111,8 @@ describe('close_snapshot stops the real snapshot holder and its transaction (p7/
         },
         timeout: 60_000
       });
+      // the harness prints pids, counts and times only
+      console.info(`real-holder.sh:\n${stdout}`);
       expect(stdout).toContain('lock: taken');
       expect(stdout).toContain('snapshot js: found');
       expect(stdout, 'the holder exported its snapshot').toContain('line: snapshot');
