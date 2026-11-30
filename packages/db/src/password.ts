@@ -36,9 +36,10 @@ function decodeExact(encoded: string, length: number): Buffer | null {
 export async function verifyPassword(password: string, stored: string): Promise<boolean> {
   if (typeof stored !== 'string') return false;
   const parts = stored.split(':');
-  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
-  const salt = decodeExact(parts[1], SALT_LENGTH);
-  const expected = decodeExact(parts[2], KEY_LENGTH);
+  const [algorithm, encodedSalt, encodedKey] = parts;
+  if (parts.length !== 3 || algorithm !== 'scrypt' || encodedSalt === undefined || encodedKey === undefined) return false;
+  const salt = decodeExact(encodedSalt, SALT_LENGTH);
+  const expected = decodeExact(encodedKey, KEY_LENGTH);
   if (!salt || !expected) return false;
   const actual = await scrypt(password, salt, KEY_LENGTH) as Buffer;
   return timingSafeEqual(actual, expected);

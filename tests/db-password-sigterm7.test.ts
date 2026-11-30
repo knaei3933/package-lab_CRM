@@ -27,7 +27,7 @@ async function hashOf52a92d5(password: string): Promise<string> {
 /** A stored value split into its raw salt and key bytes, so the malformed cases below are made from a real hash of PASSWORD. */
 async function realParts() {
   const stored = await hashOf52a92d5(PASSWORD);
-  const [, encodedSalt, encodedKey] = stored.split(':');
+  const [, encodedSalt = '', encodedKey = ''] = stored.split(':');
   return { stored, encodedSalt, encodedKey, salt: Buffer.from(encodedSalt, 'base64'), key: Buffer.from(encodedKey, 'base64') };
 }
 

@@ -140,7 +140,7 @@ async function appWorkspaceNames(): Promise<string[]> {
  * `/…/apps/…`. Before, only a specifier with `/apps/` in it was seen: `@kanei/api` and `apps/…` passed.
  */
 function appImportsIn(text: string, names: string[]): string[] {
-  const specifiers = [...text.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)(['"`])([^'"`]+)\1/g)].map(match => match[2]);
+  const specifiers = [...text.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)(['"`])([^'"`]+)\1/g)].map(match => match[2] ?? '');
   return specifiers.filter(specifier =>
     names.some(name => specifier === name || specifier.startsWith(`${name}/`)) || /(^|\/)apps(\/|$)/.test(specifier));
 }
