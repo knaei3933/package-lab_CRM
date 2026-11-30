@@ -1382,6 +1382,12 @@ export function createApp({
     const credentialMatches = user !== undefined && user.isActive && user.deletedAt === null
       ? await verifyPassword(body.password, user.passwordHash)
       : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);
+    // p7/sigterm9 (p7-sigterm8-accept L-B, defense in depth): whether the account
+    // may sign in is decided again, apart from the password check, so a password
+    // check that answers true for the decoy (or any future slip in the ternary
+    // above) cannot open a session for an unknown, stopped or deleted account.
+    // It is plain field reads after the one scrypt: no early return, same timing.
+    const accountUsable = user !== undefined && user.isActive && user.deletedAt === null;
 
     // The guard lookup, password work, and append-only failure write share one
     // identity lock. Parallel guesses cannot all pass the count check.
@@ -1389,7 +1395,8 @@ export function createApp({
       const gate = await loginGuardGate(tx, { enforceSourceLimit, sourceEntityId, guardEntityId, remoteAddress, now });
       if (gate.locked) return { outcome: 'locked' as const, retryAfterSeconds: gate.retryAfterSeconds };
 
-      if (!credentialMatches) {
+      // A session needs both: the password check and the account check.
+      if (!credentialMatches || !accountUsable || user === undefined) {
         await recordAuditEvent(tx, {
           projectId: null,
           actorUserId: null,
@@ -1408,7 +1415,7 @@ export function createApp({
         });
         return { outcome: 'invalid_credentials' as const };
       }
-      return { outcome: 'authenticated' as const, userId: user!.id, role: user!.role, displayName: user!.displayName };
+      return { outcome: 'authenticated' as const, userId: user.id, role: user.role, displayName: user.displayName };
     });
     if (outcome.outcome === 'locked') {
       return context.json({
