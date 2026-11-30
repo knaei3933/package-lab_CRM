@@ -96,7 +96,15 @@ describe('the password hash lives in packages/db and its stored form did not cha
       "const p = require.resolve( `../apps/web/next.config.js` );",
       "const u = 'http://127.0.0.1/'; import { x } from '@kanei/api';",
       'const g = "/*"; import { x } from "apps/api/src/a.js"; const h = "*/";',
-      "/* a block comment */ import { x } from '@kanei/web';"
+      "/* a block comment */ import { x } from '@kanei/web';",
+      // p7/sigterm9 (accept L-D): a regex literal with a quote or `//`, or a JSX apostrophe, before a real import (X1–X5).
+      "const q = /\"/; const u = \"http://x/\"; import { x } from '@kanei/api';",
+      "const p = <p>Don't</p>; const u = 'http://x/'; const m = require('@kanei/api');",
+      "const q = /'/;\nconst g = '/*';\nimport { x } from '@kanei/api';\nconst h = '*/';",
+      "const p = <p>it's</p>; const g = '/*'; import { x } from '@kanei/web';",
+      "const r = /[//]/; import { x } from '@kanei/api';",
+      // The price of scan (b): a code line with a trailing comment that quotes an import is caught (it passed before).
+      "const re = /\\/\\//; // import { x } from '@kanei/web';"
     ];
     for (const line of caught) expect(appImportsIn(line, names), line).not.toEqual([]);
     const passed = [
@@ -111,7 +119,8 @@ describe('the password hash lives in packages/db and its stored form did not cha
       "// before p7/sigterm6 this was: import { hashPassword } from '@kanei/api';",
       "/* import { x } from '@kanei/api'; */",
       "/**\n * const m = require('apps/api/src/password.js');\n */",
-      "const re = /\\/\\//; // import { x } from '@kanei/web';"
+      "  // indented: import { x } from '@kanei/api';",
+      "  /*\n   * inside a block comment: import { x } from '@kanei/api';\n   */"
     ];
     for (const line of passed) expect(appImportsIn(line, names), line).toEqual([]);
   });
@@ -153,9 +162,15 @@ async function appWorkspaceNames(): Promise<string[]> {
 function appImportsIn(text: string, names: string[]): string[] {
   // p7/sigterm8 (p7-sigterm7-accept L-2): comments are removed first (a comment that quotes an old import is not an import), and
   // require.resolve(…) is seen too.
-  const code = withoutComments(text);
-  const specifiers = [...code.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*|\brequire\.resolve\s*\(\s*)(['"`])([^'"`]+)\1/g)]
-    .map(match => match[2] ?? '');
+  // p7/sigterm9 (p7-sigterm8-accept L-D): withoutComments does not understand a regex literal that holds a quote (/"/, /'/) or
+  // `//` (/[//]/), nor a JSX text with an apostrophe, and then blanks a real import. So two scans run and a hit in either one
+  // counts: (a) the code with its comments removed, (b) the raw lines whose head (after blanks) is not `//`, `/*` or `*`.
+  // The price of (b): a code line with a trailing comment that quotes an import is caught too (packages/ has none).
+  const specifiersIn = (code: string) =>
+    [...code.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*|\brequire\.resolve\s*\(\s*)(['"`])([^'"`]+)\1/g)]
+      .map(match => match[2] ?? '');
+  const codeLines = text.split('\n').filter(line => !/^\s*(\/\/|\/\*|\*)/.test(line)).join('\n');
+  const specifiers = [...new Set([...specifiersIn(withoutComments(text)), ...specifiersIn(codeLines)])];
   return specifiers.filter(specifier =>
     names.some(name => specifier === name || specifier.startsWith(`${name}/`)) || /(^|\/)apps(\/|$)/.test(specifier));
 }
