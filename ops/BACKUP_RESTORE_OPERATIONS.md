@@ -133,7 +133,7 @@ BACKUP_ROOT=/... BACKUP_SECONDARY_ROOT=/... BACKUP_STATE_DIR=/... \
    /opt/kanei-crm/scripts/run-restore-drill.sh
    ```
    （環境ファイルは root 0600 にする。値をコマンド履歴に貼らない。）
-3. 成功・失敗どちらでも、script は drill DB と work/restored folder を cleanup する。失敗時は `DRILL_REPORT` を診断のために残す。訓練の `RESTORE_GPG_HOMEDIR` は、バックアップの鍵束と分ける（§11。訓練は終わったあとも鍵束の gpg-agent を残す）。
+3. 成功・失敗どちらでも、script は drill DB と work/restored folder を cleanup する。失敗時は `DRILL_REPORT` を診断のために残す。訓練の `RESTORE_GPG_HOMEDIR` は、バックアップの鍵束と分ける（§11。訓練は始めと終わりに鍵束の gpg-agent を止める）。
 5. 本番規模に近づけるには、まず drill DB を migrate してから `scripts/create-synthetic-restore-data.mjs` を使う。`--projects --documents-per-project --bytes` で大きさを決め、文書を一時 source root に作る。その集合を `backup-kanei.sh` で暗号化し、上記訓練を走らせる。
 6. レポートの `rto_seconds` は実行機械の参考値である。本番 NAS の値としては報告しない。本番値を出すには、本番同等の CPU・I/O・データ量・ネットワーク分離で別の承認付き訓練が必要である。
 
@@ -157,7 +157,7 @@ BACKUP_ROOT=/... BACKUP_SECONDARY_ROOT=/... BACKUP_STATE_DIR=/... \
 
 - `backup.lock`（`BACKUP_STATE_DIR` 内）を最初に取る。続けて `TMPDIR` 内の `.kanei-backup-tmp.lock` も取る。掃除は `TMPDIR` を単位に作業フォルダを消すため、ロックも同じ単位で持つ（掃除の側を「pid が生きていない・年齢」で絞る案より、実装が単純で、2 つの実行が互いの作業フォルダに触れない保証が強い）。`BACKUP_STATE_DIR` がちがっても `TMPDIR` が同じ後着は、`another backup is using this TMPDIR`・終了コード 2 で断られ、状態・保存先・作業フォルダに何もしない。別の `TMPDIR` を使えば並行できる。ロックのファイル（2 つとも）が別のユーザーの持ち物なら（`TMPDIR` を共有の `/tmp` にしたとき、ほかのユーザーが先に作った場合など）、`refused: <パス> is owned by another user`・終了コード 2 で断る。`TMPDIR` のロックのときは、ほかの断りと同じく失敗として記録し、通知する（静かには断らない）。
 - 並行させるなら鍵束も分ける（`BACKUP_GPG_HOMEDIR` も実行ごとに別にする。実行の終わりに鍵束の gpg-agent を止めるため）。並行で鍵束を共有すると `verification keyring has no secret key`・`isolated restore verification failed` で落ちることがある（鍵束はこわれていない。もう一度走らせる）。
-- 月例の復元訓練（`run-restore-drill.sh`、`kanei-restore-drill.timer`）の `RESTORE_GPG_HOMEDIR` は、夜のバックアップ（`kanei-backup.timer`）の `BACKUP_GPG_HOMEDIR` と別の鍵束にする（同じ鍵束を使うなら、2 つの timer が重ならないようにする）。`restore-verification.sh` も `backup-kanei.sh` も、はじめにその鍵束の gpg-agent を止めるので、同じ鍵束で重なると互いの agent を止める（次の gpg が `--no-options` で起こしなおすので鍵束はこわれないが、agent に鍵をたのんでいる短い間の復号は落ちうる）。単独の復元の確かめ（訓練の `restore-verification.sh` もふくむ）は、終わったあとも鍵束の gpg-agent（`--no-options` で起きた物）を残す。走りの終わりに鍵束の gpg-agent を止めるのは `backup-kanei.sh` の `cleanup` だけ。
+- 月例の復元訓練（`run-restore-drill.sh`、`kanei-restore-drill.timer`）の `RESTORE_GPG_HOMEDIR` は、夜のバックアップ（`kanei-backup.timer`）の `BACKUP_GPG_HOMEDIR` と別の鍵束にする（同じ鍵束を使うなら、2 つの timer が重ならないようにする）。`restore-verification.sh` も `backup-kanei.sh` も、はじめにその鍵束の gpg-agent を止めるので、同じ鍵束で重なると互いの agent を止める（次の gpg が `--no-options` で起こしなおすので鍵束はこわれないが、agent に鍵をたのんでいる短い間の復号は落ちうる）。単独の復元の確かめ（訓練の `restore-verification.sh` もふくむ）も、p7/sigterm5 item 6 からは、終わりに鍵束の gpg-agent（`--no-options` で起きた物）を止める（成功・失敗・信号のどれでも。`gpgconf --homedir "$RESTORE_GPG_HOMEDIR" --kill gpg-agent`、その鍵束だけ）。前は終わったあとも残した。走りの終わりに鍵束の gpg-agent を止めるのは `backup-kanei.sh` の `cleanup` と `restore-verification.sh` の `cleanup`（drill は自分では止めず、その中の `restore-verification.sh` が止める）。同じ鍵束で重なると、訓練の終わりの止めもバックアップの agent を止めうるので、鍵束を分けることはいっそう大事になる。
 - ロックのファイルの形による断り（どれも終了コード 2、`backup stage` に進まず、`last-success.json`・保存先・作業フォルダを変えない。`<パス>` は `$BACKUP_STATE_DIR/backup.lock` か `$TMPDIR/.kanei-backup-tmp.lock`）。`TMPDIR` のロックでは `last-attempt.json` に失敗と理由を記録して通知する。`backup.lock` では `BACKUP_ALERT_CMD` へ 1 回だけ通知し（件名 `KANEI backup FAILED <時刻>`、本文に理由と `last-attempt.json was not written`）、`last-attempt.json` は書かない（ロックを持っていないので、走っている実行の記録を上書きしうるため）:
   - `refused: <パス> is a symbolic link` → だれが link を置いたかを調べる（link の先のファイルは変えていない）。link を消し、ふつうのファイルが無い状態にすれば、次の実行が作りなおす。
   - `refused: <パス> is not a regular file` → ディレクトリ・FIFO などが置かれている。中身を確かめてから別の場所へ移す（FIFO は開かずに断るので、待ちつづけない）。

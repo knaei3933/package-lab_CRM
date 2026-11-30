@@ -219,9 +219,10 @@ describe('backup lock files', () => {
     expect(line).toContain('鍵束はこわれていない');
   });
 
-  // fix7 L-2: the restore proof stops its keyring's agent first and leaves it at the end; the backup stops it in cleanup. §11 and §8
-  // tell to give the monthly drill a keyring of its own (or timers that do not overlap), and that the restore proof leaves the agent.
-  it('tells in §11 and §8 to give the drill its own keyring and that the restore proof leaves the agent, as the scripts do (fix7 L-2)', () => {
+  // fix7 L-2: the restore proof stops its keyring's agent first; the backup stops it in cleanup. §11 and §8 tell to give the monthly
+  // drill a keyring of its own (or timers that do not overlap). p7/sigterm5 item 6: the restore proof's cleanup stops its keyring's
+  // agent too (before, it left it), and §11 and §8 say so.
+  it('tells in §11 and §8 to give the drill its own keyring and that the restore proof stops the agent at its end too, as the scripts do (fix7 L-2, p7/sigterm5 item 6)', () => {
     const scripts = path.dirname(script);
     const runbook = readFileSync(path.join(process.cwd(), 'ops/BACKUP_RESTORE_OPERATIONS.md'), 'utf8');
     const sectionOf = (heading: string) => runbook.slice(runbook.indexOf(heading), runbook.indexOf('\n## ', runbook.indexOf(heading) + 1));
@@ -229,20 +230,25 @@ describe('backup lock files', () => {
     expect(line, 'the drill keyring line in §11').toBeDefined();
     for (const words of ['`run-restore-drill.sh`', '`kanei-restore-drill.timer`', '`kanei-backup.timer`', '`RESTORE_GPG_HOMEDIR`', '`BACKUP_GPG_HOMEDIR`',
       '別の鍵束にする', '2 つの timer が重ならないようにする', 'はじめにその鍵束の gpg-agent を止める',
-      '終わったあとも鍵束の gpg-agent（`--no-options` で起きた物）を残す', '`backup-kanei.sh` の `cleanup` だけ']) {
+      '終わりに鍵束の gpg-agent（`--no-options` で起きた物）を止める', '`backup-kanei.sh` の `cleanup` と `restore-verification.sh` の `cleanup`']) {
       expect(line, `says ${words}`).toContain(words);
     }
     const drillStep = sectionOf('## 8.').split('\n').find(text => text.includes('訓練の `RESTORE_GPG_HOMEDIR`'));
     expect(drillStep, 'the §8 step points to §11').toContain('バックアップの鍵束と分ける（§11');
-    expect(drillStep).toContain('終わったあとも鍵束の gpg-agent を残す');
+    expect(drillStep).toContain('始めと終わりに鍵束の gpg-agent を止める');
 
     // the code the lines describe
     const code = (name: string) => readFileSync(path.join(scripts, name), 'utf8').split('\n').filter(text => !/^\s*#/.test(text));
     const restore = code('restore-verification.sh');
     const restoreGpgconf = restore.filter(text => /\bgpgconf\s/.test(text));
-    expect(restoreGpgconf, 'the restore proof\'s only gpgconf is the stop at its start').toEqual(['  gpgconf --homedir "$home" --kill gpg-agent >/dev/null 2>&1 || return 1']);
+    expect(restoreGpgconf, 'the restore proof\'s gpgconf: the stop at its start and the stop in its cleanup, of its keyring only').toEqual([
+      '    gpgconf --homedir "$RESTORE_GPG_HOMEDIR" --kill gpg-agent >/dev/null 2>&1 &',
+      '  gpgconf --homedir "$home" --kill gpg-agent >/dev/null 2>&1 || return 1'
+    ]);
     expect(restore.filter(text => /stop_keyring_agent "\$/.test(text)), 'it stops RESTORE_GPG_HOMEDIR\'s agent once').toEqual(['if ! stop_keyring_agent "$RESTORE_GPG_HOMEDIR"; then']);
-    expect(restore.find(text => /^cleanup\(\)/.test(text)), 'its cleanup stops no agent').not.toMatch(/gpgconf|gpg-agent/);
+    const restoreText = restore.join('\n');
+    expect(restoreText.slice(restoreText.indexOf('cleanup() {'), restoreText.indexOf('\n}', restoreText.indexOf('cleanup() {'))), 'the restore proof\'s cleanup stops its keyring\'s agent')
+      .toContain('gpgconf --homedir "$RESTORE_GPG_HOMEDIR" --kill gpg-agent');
     const backup = code('backup-kanei.sh').join('\n');
     expect(backup.slice(backup.indexOf('cleanup() {'), backup.indexOf('\n}', backup.indexOf('cleanup() {'))), 'the backup\'s cleanup stops its keyring\'s agent')
       .toContain('gpgconf --homedir "$BACKUP_GPG_HOMEDIR" --kill gpg-agent');
@@ -309,7 +315,7 @@ describe('backup lock files', () => {
       expect(body).toMatch(/stop_keyring_agent\(\) \{[^}]*gpg-connect-agent --homedir "\$home" --no-autostart 'GETINFO pid' \/bye/);
       // gpgconf --kill is used on no other homedir
       expect(code.filter(({ text }) => /gpgconf\s/.test(text) && !text.includes(`gpgconf --homedir "$home" --kill gpg-agent`)
-        && !text.includes('gpgconf --homedir "$BACKUP_GPG_HOMEDIR" --kill gpg-agent')).map(({ text }) => text)).toEqual([]);
+        && !text.includes(`gpgconf --homedir "$${homeVariable}" --kill gpg-agent`)).map(({ text }) => text)).toEqual([]);
     });
   }
 
