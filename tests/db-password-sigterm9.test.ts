@@ -14,9 +14,20 @@
  *       it, and the file never declares or assigns that name (const/let/var/function/class, destructuring, `=`).
  * The same checker runs on the real file and on in-memory variants of it, so its reach is shown without editing the product.
  * Failure messages name the rule only, never a source line.
+ *
+ * p7/sigterm10 (p7-sigterm9-accept Low-1): an early false through a helper function (`if (!sameKey(actual, expected)) return
+ * false;` with `sameKey` further down the file) and a compare of a key with itself (`timingSafeEqual(actual, actual)`) passed
+ * the rules above. Two more rules are read from the source with its comments and the insides of its strings, templates and
+ * regex literals blanked out by the TypeScript parser (so their characters never count):
+ *  (i)  + the region (after `scrypt(` up to the one `timingSafeEqual(`) holds no call at all — no `(` after a name (keywords
+ *       such as `if (` count too), after `)`, `]` or `>`, no `?.(` and no tagged template — and no assignment;
+ *  (i') the answer is `timingSafeEqual(<A>, <B>)` where A is the name of `const <A> = await scrypt(` and B the name of
+ *       `const <B> = decodeExact(encodedKey`, read from those declarations (not fixed), and A is not B.
+ * The rules of before keep running unchanged on the text without comments (so a string in the region still counts there).
  */
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 
 const PASSWORD_TS = 'packages/db/src/password.ts';
@@ -81,7 +92,68 @@ function constantTimeViolations(source: string): string[] {
   if (/\b(const|let|var|function|class)\s+timingSafeEqual\b/.test(code)) broken.push('timingSafeEqual is not declared in the file');
   if (/\b(const|let|var)\s*[{[][^=;]*\btimingSafeEqual\b[^=;]*[}\]]\s*=/.test(code)) broken.push('timingSafeEqual is not declared by destructuring');
   if (/(^|[^.\w$])timingSafeEqual\s*=(?!=)/m.test(code)) broken.push('timingSafeEqual is never assigned');
+
+  // p7/sigterm10 (accept Low-1): (i) no call and no assignment in the region, (i') the two arguments by their declarations.
+  const tokens = codeOnly(source);
+  if (tokens === null) return [...broken, 'password.ts parses without errors'];
+  const tokenBody = verifyPasswordBody(tokens);
+  if (tokenBody === null) return [...broken, 'verifyPassword is declared once (parsed)'];
+  const derived = [...tokenBody.matchAll(/\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+scrypt\s*\(/g)];
+  const stored = [...tokenBody.matchAll(/\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*decodeExact\s*\(\s*encodedKey\b/g)];
+  if (derived.length === 1) {
+    const from = derived[0]!.index + derived[0]![0].length;
+    const to = tokenBody.indexOf('timingSafeEqual(', from);
+    const region = tokenBody.slice(from, to < 0 ? tokenBody.length : to);
+    if (/(?:[A-Za-z_$][\w$]*|[)\]>])\s*(?:\?\.\s*)?\(|[\w$)\]]\s*`/.test(region)) broken.push('no call between scrypt and timingSafeEqual');
+    if (/(^|[^=!<>])=(?![=>])/.test(region)) broken.push('no assignment between scrypt and timingSafeEqual');
+  }
+  if (derived.length !== 1 || stored.length !== 1) {
+    broken.push('one `const <derived> = await scrypt(` and one `const <stored> = decodeExact(encodedKey`');
+  } else {
+    const derivedName = derived[0]![1]!;
+    const storedName = stored[0]![1]!;
+    const quote = (name: string) => name.replace(/\$/g, '\\$');
+    const pair = new RegExp(`^timingSafeEqual\\(\\s*${quote(derivedName)}\\s*,\\s*${quote(storedName)}\\s*\\)$`);
+    const answers = [...tokenBody.matchAll(/\breturn\b([^;]*);/g)].map(match => (match[1] ?? '').trim()).filter(value => value !== 'false');
+    if (derivedName === storedName || answers.length !== 1 || !pair.test(answers[0] ?? '')) {
+      broken.push('the answer is timingSafeEqual(<scrypt key>, <decodeExact(encodedKey) key>)');
+    }
+  }
   return broken;
+}
+
+function parseDiagnosticsOf(file: ts.SourceFile): readonly unknown[] {
+  return (file as unknown as { parseDiagnostics?: readonly unknown[] }).parseDiagnostics ?? [];
+}
+
+const LITERAL_KINDS = new Set<ts.SyntaxKind>([
+  ts.SyntaxKind.StringLiteral, ts.SyntaxKind.NoSubstitutionTemplateLiteral, ts.SyntaxKind.TemplateHead, ts.SyntaxKind.TemplateMiddle,
+  ts.SyntaxKind.TemplateTail, ts.SyntaxKind.RegularExpressionLiteral, ts.SyntaxKind.JsxText
+]);
+
+/**
+ * p7/sigterm10: `source` with only its tokens kept, at their places (null when it does not parse). Comments and the other
+ * blanks become spaces (newlines kept); a string, template piece or regex literal keeps its first and last character only.
+ */
+function codeOnly(source: string): string | null {
+  const file = ts.createSourceFile('password.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  if (parseDiagnosticsOf(file).length > 0) return null;
+  const out = source.replace(/[^\n]/g, ' ').split('');
+  const visit = (node: ts.Node): void => {
+    if (node.kind >= ts.SyntaxKind.FirstJSDocNode && node.kind <= ts.SyntaxKind.LastJSDocNode) return;
+    const children = node.getChildren(file);
+    if (children.length > 0) {
+      for (const child of children) visit(child);
+      return;
+    }
+    const start = node.getStart(file);
+    for (let index = start; index < node.end; index += 1) {
+      const keep = !LITERAL_KINDS.has(node.kind) || index === start || index === node.end - 1;
+      if (keep) out[index] = source[index]!;
+    }
+  };
+  visit(file);
+  return out.join('');
 }
 
 async function realSource(): Promise<string> {
@@ -130,10 +202,60 @@ describe('verifyPassword compares keys in constant time, whatever the names (p7/
     });
   }
 
+  // p7/sigterm10 (p7-sigterm9-accept Low-1): each of these breaks one of the two new rules by name.
+  const NO_CALL = 'no call between scrypt and timingSafeEqual';
+  const PAIR = 'the answer is timingSafeEqual(<scrypt key>, <decodeExact(encodedKey) key>)';
+  const newRuleVariants: [string, string, (text: string) => string][] = [
+    ['LC-helperFn (early false through a helper function further down)', NO_CALL, text => replaceOnce(text, RETURN_LINE,
+      '  if (!sameKey(actual, expected)) return false;\n' + RETURN_LINE) +
+      '\nfunction sameKey(left: Buffer, right: Buffer): boolean {\n  for (let index = 0; index < left.length; index += 1) if (left[index] !== right[index]) return false;\n  return true;\n}\n'],
+    ['LC-selfCompare (timingSafeEqual(actual, actual))', PAIR, text => replaceOnce(text, RETURN_LINE, '  return timingSafeEqual(actual, actual);\n')],
+    ['stored key compared with itself (timingSafeEqual(expected, expected))', PAIR, text => replaceOnce(text, RETURN_LINE,
+      '  return timingSafeEqual(expected, expected);\n')],
+    ['arguments swapped', PAIR, text => replaceOnce(text, RETURN_LINE, '  return timingSafeEqual(expected, actual);\n')],
+    ['a bare call statement (no if)', NO_CALL, text => replaceOnce(text, RETURN_LINE, '  sameKey(actual, expected);\n' + RETURN_LINE)],
+    ['an optional call ?.(', NO_CALL, text => replaceOnce(text, RETURN_LINE, '  ;keyCheck?.(actual, expected);\n' + RETURN_LINE)],
+    ['a call after ) ((check)(a, b))', NO_CALL, text => replaceOnce(text, RETURN_LINE, '  ;(sameKey)(actual, expected);\n' + RETURN_LINE)],
+    ['a tagged template', NO_CALL, text => replaceOnce(text, RETURN_LINE, '  ;probe`${actual}${expected}`;\n' + RETURN_LINE)],
+    ['a call inside the scrypt arguments', NO_CALL, text => replaceOnce(text, 'const actual = await scrypt(password, salt, KEY_LENGTH)',
+      'const actual = await scrypt(password, salt, check(expected))')],
+    ['the stored key reassigned to the derived one (let + =)', 'no assignment between scrypt and timingSafeEqual', text => replaceOnce(
+      replaceOnce(text, 'const expected = decodeExact(encodedKey', 'let expected = decodeExact(encodedKey'),
+      RETURN_LINE, '  expected = actual;\n' + RETURN_LINE)]
+  ];
+
+  for (const [name, rule, make] of newRuleVariants) {
+    it(`p7/sigterm10 breaks "${rule}": ${name}`, async () => {
+      expect(constantTimeViolations(make(await realSource())), `${name}: broken rules`).toContain(rule);
+    });
+  }
+
   it('comments that hold ===, .equals, Buffer.compare or a[i] do not break a rule', async () => {
     const text = replaceOnce(await realSource(), RETURN_LINE,
       '  // a === b, x.equals(y), Buffer.compare(a, b) === 0, a[i] !== b[i], for (;;)\n  /* === .equals( compare( [0] */\n' + RETURN_LINE);
     expect(constantTimeViolations(text), 'broken rules').toEqual([]);
+  });
+
+  it('p7/sigterm10: a call, ?.( or = inside a comment, a string or a template between scrypt and timingSafeEqual does not break a rule', async () => {
+    const text = replaceOnce(await realSource(), RETURN_LINE,
+      '  // if (!sameKey(actual, expected)) return false; check?.(a); expected = actual;\n  /* f(x) (g)(y) h`z` */\n' +
+      "  void 'sameKey(actual, expected) check?.(a) expected = actual';\n  `f(x) ${0} g?.(y)`;\n" + RETURN_LINE);
+    expect(constantTimeViolations(text), 'broken rules').toEqual([]);
+  });
+
+  it('p7/sigterm10: the rules read the two names from their declarations (other names keep the rules)', async () => {
+    const text = (await realSource()).replace(/\bactual\b/g, 'derivedKey').replace(/\bexpected\b/g, 'storedKey');
+    expect(text.includes('timingSafeEqual(derivedKey, storedKey)'), 'renamed fixture').toBe(true);
+    expect(constantTimeViolations(text), 'broken rules').toEqual([]);
+    const self = text.replace('timingSafeEqual(derivedKey, storedKey)', 'timingSafeEqual(derivedKey, derivedKey)');
+    expect(constantTimeViolations(self), 'broken rules').toContain('the answer is timingSafeEqual(<scrypt key>, <decodeExact(encodedKey) key>)');
+  });
+
+  it('p7/sigterm10: the real file has no call between scrypt and timingSafeEqual, and a file that does not parse breaks a rule', async () => {
+    const real = await realSource();
+    expect(constantTimeViolations(real), 'broken rules').not.toContain('no call between scrypt and timingSafeEqual');
+    expect(constantTimeViolations(real.replace(RETURN_LINE, '  return timingSafeEqual(actual, expected;\n')), 'broken rules')
+      .toContain('password.ts parses without errors');
   });
 
   it("node's crypto imported as 'crypto' (no node: prefix) also keeps the rules", async () => {
