@@ -4,7 +4,11 @@
  * <values>`, and a PostgreSQL message can quote an input value (a user name, a session token's hash, an address). A log line names
  * only codes and the class names of the errors in the chain (`DrizzleQueryError<-DatabaseError`): never a message, query or value.
  */
+import pg from 'pg';
+
 const SQLSTATE_PATTERN = /^[0-9A-Z]{5}$/;
+// p7/sigterm5 item 7: the code of another error (Node's EPIPE, ECONNREFUSED, ERR_…): capitals, digits and _ only, bounded
+const OTHER_CODE_PATTERN = /^[0-9A-Z][0-9A-Z_]{1,47}$/;
 const ERROR_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 
 /** The error, its `cause`s and the `errors` of an AggregateError, outermost first (bounded). */
@@ -22,13 +26,24 @@ export function errorCauseChain(error: unknown): object[] {
   return found;
 }
 
-/** `sqlstate=<the first 5-character code in the chain, or none> error=<the class names of the chain>`. */
+/**
+ * `sqlstate=<the SQLSTATE of the first error the PostgreSQL server sent (pg's DatabaseError) in the chain, or none>`, then
+ * ` code=<the first code of another error of the chain>` when there is one, then ` error=<the class names of the chain>`.
+ * p7/sigterm5 item 7: before, any 5-character code was written as the SQLSTATE (`sqlstate=EPIPE` for Node's broken pipe).
+ */
 export function databaseErrorLogFields(error: unknown): string {
   let sqlstate = 'none';
+  let otherCode = '';
   const names: string[] = [];
   for (const entry of errorCauseChain(error)) {
     const code = (entry as { code?: unknown }).code;
-    if (sqlstate === 'none' && typeof code === 'string' && SQLSTATE_PATTERN.test(code)) sqlstate = code;
+    if (typeof code === 'string') {
+      if (entry instanceof pg.DatabaseError) {
+        if (sqlstate === 'none' && SQLSTATE_PATTERN.test(code)) sqlstate = code;
+      } else if (!otherCode && OTHER_CODE_PATTERN.test(code)) {
+        otherCode = code;
+      }
+    }
     const constructorName = (entry as { constructor?: { name?: unknown } }).constructor?.name;
     const ownName = (entry as { name?: unknown }).name;
     const name = typeof constructorName === 'string' && ERROR_NAME_PATTERN.test(constructorName) && constructorName !== 'Object'
@@ -36,5 +51,5 @@ export function databaseErrorLogFields(error: unknown): string {
       : typeof ownName === 'string' && ERROR_NAME_PATTERN.test(ownName) ? ownName : 'unknown';
     names.push(name);
   }
-  return `sqlstate=${sqlstate} error=${names.length > 0 ? names.join('<-') : 'unknown'}`;
+  return `sqlstate=${sqlstate}${otherCode ? ` code=${otherCode}` : ''} error=${names.length > 0 ? names.join('<-') : 'unknown'}`;
 }

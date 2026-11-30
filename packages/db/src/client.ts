@@ -2,6 +2,7 @@ import { drizzle } from 'drizzle-orm/node-postgres';
 import { getTableName } from 'drizzle-orm';
 import { Pool } from 'pg';
 import * as schema from './schema.js';
+import { databaseErrorLogFields } from './error-log.js';
 
 // Tables the database itself keeps append-only with BEFORE UPDATE / BEFORE DELETE
 // triggers (migrations 0001, 0003, 0005, 0007 and 0010). The triggers stay
@@ -141,11 +142,10 @@ export function createDatabase(databaseUrl: string | DatabaseConnection, options
   // An idle client that loses its connection emits 'error' on the pool; without
   // a listener that would crash the process instead of failing one request.
   // p7/sigterm4 item 8: logged by SQLSTATE and name only; a PostgreSQL message can quote a value.
+  // p7/sigterm5 item 7: the same fields as every other database error log (error-log.ts): sqlstate= only for an error the server
+  // sent, code= for a socket error (ECONNRESET, EPIPE), the error names of the chain.
   pool.on('error', (error) => {
-    const code = (error as { code?: unknown }).code;
-    const sqlstate = typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : 'none';
-    const name = /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(error.constructor?.name ?? '') ? error.constructor.name : 'unknown';
-    console.error(`[db] idle client error: sqlstate=${sqlstate} error=${name}`);
+    console.error(`[db] idle client error: ${databaseErrorLogFields(error)}`);
   });
   return { db: guardAppendOnlyWrites(drizzle(pool, { schema })), pool };
 }

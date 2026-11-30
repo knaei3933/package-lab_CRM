@@ -15,6 +15,7 @@ import net from 'node:net';
 import { format } from 'node:util';
 import { sql } from 'drizzle-orm';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import pg from 'pg';
 import { createDatabase } from '@kanei/db';
 import { createApp } from '../apps/api/src/app.js';
 import { SESSION_COOKIE } from '../apps/api/src/auth.js';
@@ -141,7 +142,8 @@ describe('a database error is logged without the query and its bound values (p7/
     expectNothingSecretLogged('a refused query with personal values');
     const logged = lines.filter(line => line.includes('[api] DB_UNAVAILABLE'));
     expect(logged, 'one outage line').toHaveLength(1);
-    expect(logged[0]).toMatch(/^\[api\] DB_UNAVAILABLE sqlstate=(none|[0-9A-Z]{5}) error=[A-Za-z][A-Za-z0-9_]*(<-[A-Za-z][A-Za-z0-9_]*)*$/);
+    // p7/sigterm5 item 7: a refused connection has no SQLSTATE (no server answered); its socket code is code=, not sqlstate=
+    expect(logged[0]).toMatch(/^\[api\] DB_UNAVAILABLE sqlstate=none code=[0-9A-Z_]+ error=[A-Za-z][A-Za-z0-9_]*(<-[A-Za-z][A-Za-z0-9_]*)*$/);
   });
 
   it('a statement cancelled by statement_timeout (DB_TIMEOUT) with the probe values bound: 503 DB_TIMEOUT, SQLSTATE 57014, no values logged', async () => {
@@ -177,8 +179,9 @@ describe('a database error is logged without the query and its bound values (p7/
   it('an idle pool client error is logged by SQLSTATE and name, not its message', async () => {
     const { pool } = refusedDatabase();
     lines = [];
-    pool.emit('error', Object.assign(new Error(`terminating connection; key=${PROBE_TOKEN_HASH} mail=${PROBE_MAIL}`), { code: '57P01' }));
+    // p7/sigterm5 item 7: a SQLSTATE is written only for an error the server sent (pg's DatabaseError, as for an admin shutdown)
+    pool.emit('error', Object.assign(new pg.DatabaseError(`terminating connection; key=${PROBE_TOKEN_HASH} mail=${PROBE_MAIL}`, 0, 'error'), { code: '57P01' }));
     expectNothingSecretLogged('an idle client error');
-    expect(lines.join('\n')).toMatch(/\[db\] idle client error: sqlstate=57P01 error=Error/);
+    expect(lines.join('\n')).toMatch(/\[db\] idle client error: sqlstate=57P01 error=DatabaseError$/m);
   });
 });

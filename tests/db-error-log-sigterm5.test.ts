@@ -12,7 +12,8 @@ import path from 'node:path';
 import { format, promisify } from 'node:util';
 import { sql } from 'drizzle-orm';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createDatabase } from '@kanei/db';
+import pg from 'pg';
+import { createDatabase, databaseErrorLogFields } from '@kanei/db';
 import { createApp } from '../apps/api/src/app.js';
 import { SESSION_COOKIE } from '../apps/api/src/auth.js';
 
@@ -97,6 +98,46 @@ describe('a database error deep in the cause chain is still logged by its codes 
     const logged = lines.filter(line => line.includes('[api] INTERNAL_ERROR'));
     expect(logged, 'one 500 line').toHaveLength(1);
     expect(logged[0]).toMatch(/^\[api\] INTERNAL_ERROR database sqlstate=42P01 error=Error<-DrizzleQueryError<-DatabaseError$/);
+  });
+});
+
+describe('sqlstate= is written only for an error the PostgreSQL server sent; another code is code= (p7/sigterm5 item 7)', () => {
+  // p7-sigterm4-accept out-of-scope 5: any 5-character code of the chain was written as the SQLSTATE, so Node's broken pipe was
+  // logged as `sqlstate=EPIPE`. The server's errors are pg's DatabaseError; every other code (EPIPE, ECONNREFUSED, a 5-character
+  // code set on a plain Error) is `code=`, still without any message or value.
+  it.each([
+    { what: 'a server error (pg DatabaseError 42P01)', error: () => Object.assign(new pg.DatabaseError(`relation of ${PROBE_MAIL} does not exist`, 0, 'error'), { code: '42P01' }), expected: 'sqlstate=42P01 error=DatabaseError' },
+    { what: 'Node\'s EPIPE on a plain Error', error: () => Object.assign(new Error(`write EPIPE ${PROBE_MAIL}`), { code: 'EPIPE' }), expected: 'sqlstate=none code=EPIPE error=Error' },
+    { what: 'a 5-character code on a plain Error (not from the server)', error: () => Object.assign(new Error('x'), { code: '57P01' }), expected: 'sqlstate=none code=57P01 error=Error' },
+    { what: 'ECONNREFUSED inside an AggregateError', error: () => new AggregateError([Object.assign(new Error(`connect ECONNREFUSED ${PROBE_PHONE}`), { code: 'ECONNREFUSED' })], 'x'), expected: 'sqlstate=none code=ECONNREFUSED error=AggregateError<-Error' },
+    { what: 'a code that looks like a value is not written', error: () => Object.assign(new Error('x'), { code: PROBE_MAIL }), expected: 'sqlstate=none error=Error' },
+    { what: 'a server error behind a socket error: both', error: () => new Error('x', { cause: Object.assign(new Error('y'), { code: 'ECONNRESET', cause: Object.assign(new pg.DatabaseError('z', 0, 'error'), { code: '57P01' }) }) }), expected: 'sqlstate=57P01 code=ECONNRESET error=Error<-Error<-DatabaseError' }
+  ])('$what: $expected', ({ error, expected }) => {
+    const fields = databaseErrorLogFields(error());
+    expect(fields).toBe(expected);
+    expectNothingSecretLogged('the fields', fields);
+  });
+
+  it('the real refused query (DrizzleQueryError <- AggregateError): sqlstate=none and its socket code as code=', async () => {
+    // a local port that was just free (listened on, then closed): the connection is refused at once (port 1 times out on WSL)
+    const probe = net.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', () => resolve()));
+    const closedPort = (probe.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    const { db, pool } = createDatabase((() => { const url = new URL(testUrl); url.port = String(closedPort); url.pathname = '/none'; return url.toString(); })(), { connectionTimeoutMillis: 2_000 });
+    pools.push(pool);
+    const failure = await db.execute(sql`select ${PROBE_MAIL}::text`).then(() => null, (error: unknown) => error);
+    expect(failure).not.toBeNull();
+    expect(databaseErrorLogFields(failure)).toMatch(/^sqlstate=none code=E[A-Z]+ error=DrizzleQueryError(<-[A-Za-z]+)+$/);
+  });
+
+  it('the idle client error of the pool (a socket EPIPE): "[db] idle client error: sqlstate=none code=EPIPE error=Error"', () => {
+    const { pool } = createDatabase((() => { const url = new URL(testUrl); url.port = '1'; url.pathname = '/none'; return url.toString(); })());
+    pools.push(pool);
+    lines = [];
+    pool.emit('error', Object.assign(new Error(`write EPIPE ${PROBE_MAIL}`), { code: 'EPIPE' }));
+    expectNothingSecretLogged('an idle client socket error');
+    expect(lines.join('\n')).toMatch(/^\[db\] idle client error: sqlstate=none code=EPIPE error=Error$/m);
   });
 });
 
