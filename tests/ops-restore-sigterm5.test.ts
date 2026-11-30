@@ -224,3 +224,97 @@ async function agentsOf(home: string) {
   for (let tenth = 0; tenth < 20 && found.some(alive); tenth += 1) await new Promise(resolve => setTimeout(resolve, 100));
   return found.filter(alive);
 }
+
+describe('the restore proof stops its keyring agent when it ends, whichever way (p7/sigterm5 item 6)', () => {
+  // p7-sigterm4-accept out-of-scope 7: restore-verification.sh stopped the agent of RESTORE_GPG_HOMEDIR at its start only, so the
+  // agent its gpg started outlived a drill. The cleanup now stops it too (gpgconf --homedir RESTORE_GPG_HOMEDIR --kill gpg-agent,
+  // bounded): on success, on failure and on a signal; a failing stop does not change the exit code. Here gpgconf writes down its
+  // calls (the stand-ins of the restore proof's steps: success needs neither a database nor gpg).
+  const stopCall = () => `gpgconf --homedir ${keyring} --kill gpg-agent`;
+
+  it.each([
+    { ending: 'success', env: {}, code: 0 },
+    { ending: 'failure (pg_restore fails)', env: { FAKE_PG_RESTORE: 'fail' }, code: 1 },
+    { ending: 'SIGTERM during the database decryption', env: { FAKE_GPG_DATABASE: 'busy' }, code: 143, afterFile: 'gpg-database-started' },
+    { ending: 'success, the stop at the end fails', env: { FAKE_GPGCONF_END: 'fail' }, code: 0 }
+  ])('$ending: the keyring agent is stopped at the start and at the end, for RESTORE_GPG_HOMEDIR only; code $code', async ({ ending, env, code, afterFile }) => {
+    const name = `agent-${ending.replace(/[^a-z]+/gi, '-')}`;
+    const result = await runScript({ name, target: 'restore', env, ...(afterFile ? { afterFile } : {}) });
+    expect(result.hung, `${name}: ended`).toBe(false);
+    expect(result.code, `${name}: exit code`).toBe(code);
+    const stops = result.calls.filter(line => line.startsWith('gpgconf '));
+    expect(stops, `${name}: one stop before the restore proof and one in its cleanup, both of RESTORE_GPG_HOMEDIR`).toEqual([stopCall(), stopCall()]);
+    expect(result.newWorkFolders, `${name}: no work folder left`).toEqual([]);
+  }, 60_000);
+});
+
+describe('the real keyring agent the restore proof starts does not outlive it (p7/sigterm5 item 6)', () => {
+  // The real gpg (its agent started by the decryptions with --agent-program '<gpg-agent>|--no-options'), with a keyring of its own
+  // and small encrypted inputs; the database, the schema preflight and the integrity checks are stand-ins (fake repository).
+  let realBin = '';
+  let home = '';
+  let other = '';
+  let real = { database: '', documents: '', manifest: '' };
+  const homes: string[] = [];
+
+  beforeAll(async () => {
+    realBin = path.join(dir, 'real-bin');
+    await mkdir(realBin, { recursive: true, mode: 0o700 });
+    await writeExecutable(path.join(realBin, 'psql'), ['#!/bin/sh', 'echo 0']);
+    // the stand-in pg_restore reads the decrypted stream; FAKE_PG_RESTORE=fail fails, =busy says it started and sleeps
+    await writeExecutable(path.join(realBin, 'pg_restore'), [
+      '#!/bin/sh',
+      'if [ "${FAKE_PG_RESTORE:-}" = busy ]; then : > "$FAKE_DIR/pg-restore-started"; exec sleep 30; fi',
+      'cat > /dev/null',
+      'if [ "${FAKE_PG_RESTORE:-}" = fail ]; then exit 1; fi',
+      'exit 0'
+    ]);
+    // gpg homes are short (the agent's socket path is limited): directly under TMPDIR
+    home = await mkdtemp(path.join(tmpdir(), 'g5-'));
+    other = await mkdtemp(path.join(tmpdir(), 'g5o-'));
+    homes.push(home, other);
+    await execFileAsync('gpg', ['--batch', '--homedir', home, '--passphrase', '', '--quick-generate-key', 'Sg5 Probe <sg5@test.invalid>', 'future-default', 'default', '0'], { timeout: 60_000 });
+    const plain = path.join(dir, 'plain');
+    await mkdir(path.join(plain, 'docs'), { recursive: true, mode: 0o700 });
+    await writeFile(path.join(plain, 'docs', 'a.txt'), 'probe\n');
+    await execFileAsync('tar', ['--create', '--file', path.join(plain, 'documents.tar'), '--directory', path.join(plain, 'docs'), '.']);
+    await writeFile(path.join(plain, 'database.dump'), 'probe database stream\n');
+    await writeFile(path.join(plain, 'manifest.json'), '{}\n');
+    const encrypt = async (name: string) => {
+      const out = path.join(dir, `${name}.gpg`);
+      await execFileAsync('gpg', ['--batch', '--homedir', home, '--trust-model', 'always', '--recipient', 'sg5@test.invalid', '--output', out, '--encrypt', path.join(plain, name)], { timeout: 30_000 });
+      return out;
+    };
+    real = { database: await encrypt('database.dump'), documents: await encrypt('documents.tar'), manifest: await encrypt('manifest.json') };
+    await execFileAsync('gpgconf', ['--homedir', home, '--kill', 'gpg-agent'], { timeout: 10_000 });
+  }, 120_000);
+
+  afterAll(async () => {
+    for (const keyringHome of homes) {
+      await execFileAsync('gpgconf', ['--homedir', keyringHome, '--kill', 'gpg-agent'], { timeout: 10_000 }).catch(() => undefined);
+      await rm(keyringHome, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it.each([
+    { ending: 'success', env: {}, code: 0 },
+    { ending: 'failure (pg_restore fails)', env: { FAKE_PG_RESTORE: 'fail' }, code: 1 },
+    { ending: 'SIGTERM during pg_restore', env: { FAKE_PG_RESTORE: 'busy' }, code: 143, afterFile: 'pg-restore-started' }
+  ])('$ending: no agent of RESTORE_GPG_HOMEDIR is left; the agent of another keyring still runs', async ({ ending, env, code, afterFile }) => {
+    await new Promise(resolve => execFile('gpg-connect-agent', ['--homedir', other, '/bye'], { timeout: 30_000 }, resolve));
+    expect((await agentsOf(other)).length, 'an agent of another keyring runs').toBe(1);
+    const name = `real-agent-${ending.replace(/[^a-z]+/gi, '-')}`;
+    const result = await runScript({
+      name, target: 'restore', pathPrefix: realBin, agentHome: home, ...(afterFile ? { afterFile } : {}),
+      env: {
+        PATH: `${realBin}:${process.env.PATH ?? '/usr/bin:/bin'}`, RESTORE_GPG_HOMEDIR: home, PG_RESTORE_CMD: path.join(realBin, 'pg_restore'),
+        BACKUP_DATABASE_GPG: real.database, BACKUP_DOCUMENTS_GPG: real.documents, BACKUP_MANIFEST_GPG: real.manifest, ...env
+      }
+    });
+    expect(result.hung, `${name}: ended`).toBe(false);
+    expect(result.code, `${name}: exit code (stderr: ${result.stderr.split('\n').filter(Boolean).slice(-3).join(' | ')})`).toBe(code);
+    expect(result.agentsLeft, `${name}: at the script's end, the agent of RESTORE_GPG_HOMEDIR had been stopped by the cleanup`).toEqual([]);
+    expect((await agentsOf(other)).length, `${name}: only RESTORE_GPG_HOMEDIR's agent is stopped`).toBe(1);
+    await execFileAsync('gpgconf', ['--homedir', other, '--kill', 'gpg-agent'], { timeout: 10_000 });
+  }, 90_000);
+});

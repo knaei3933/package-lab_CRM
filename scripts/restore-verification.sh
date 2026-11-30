@@ -51,7 +51,19 @@ restore_status=0
 # cleanup_once's first step is the `trap '' TERM INT HUP`.
 cleanup() {
   restore_status=$1
+  set +e
   [[ -z "$work" ]] || rm -rf -- "$work"
+  # p7/sigterm5 item 6 (p7-sigterm4-accept out-of-scope 7): the agent of THIS keyring only (gpgconf --homedir RESTORE_GPG_HOMEDIR; never
+  # another homedir), started by the decryptions, is stopped at the end too, whichever way the script ends (success, failure, a
+  # signal: the cleanup runs for all three). Before, it was stopped at the start only and outlived a drill. Bounded (10 s, as in
+  # backup-kanei.sh: still running then, it is named on stderr and left). Its result never changes the exit code.
+  if [[ -n "${RESTORE_GPG_HOMEDIR:-}" && -d "$RESTORE_GPG_HOMEDIR" ]]; then
+    gpgconf --homedir "$RESTORE_GPG_HOMEDIR" --kill gpg-agent >/dev/null 2>&1 &
+    agent_stop_pid=$!
+    if ! wait_bounded "$agent_stop_pid" 10 && kill -0 "$agent_stop_pid" 2>/dev/null; then
+      echo "keyring gpg-agent stop still running after 10s (pid ${agent_stop_pid}); it was left running" >&2
+    fi
+  fi
   exit "$restore_status"
 }
 trap 'cleanup_once $?' EXIT
