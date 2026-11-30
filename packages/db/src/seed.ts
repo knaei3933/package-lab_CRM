@@ -4,7 +4,8 @@ import { resolve } from 'node:path';
 import { eq } from 'drizzle-orm';
 import { createDatabase, databaseErrorLogFields, uuidv7 } from './index.js';
 import { accounts, projectAssignments, projects, users } from './schema.js';
-import { hashPassword } from '../../../apps/api/src/password.js';
+// p7/sigterm6 (p7-sigterm5-accept O-1): from this package, no longer from apps/api (packages/db does not import the API)
+import { hashPassword } from './password.js';
 
 export interface CompositeSeedResult {
   userIds: Record<'admin_composite' | 'staff_composite' | 'viewer_composite', string>;

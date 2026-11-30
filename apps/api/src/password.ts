@@ -1,8 +1,4 @@
-import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto';
-import { promisify } from 'node:util';
-
-const scrypt = promisify(scryptCallback);
-const KEY_LENGTH = 64;
+import { randomBytes } from 'node:crypto';
 
 /**
  * The one-time password shape used by account creation and this bootstrap tool.
@@ -12,17 +8,6 @@ export function generateInitialPassword(): string {
   return Buffer.from(randomBytes(18)).toString('base64url');
 }
 
-export async function hashPassword(password: string): Promise<string> {
-  const salt = randomBytes(16);
-  const key = await scrypt(password, salt, KEY_LENGTH) as Buffer;
-  return `scrypt:${salt.toString('base64')}:${key.toString('base64')}`;
-}
-
-export async function verifyPassword(password: string, stored: string): Promise<boolean> {
-  const [algorithm, encodedSalt, encodedKey] = stored.split(':');
-  if (algorithm !== 'scrypt' || !encodedSalt || !encodedKey) return false;
-  const salt = Buffer.from(encodedSalt, 'base64');
-  const expected = Buffer.from(encodedKey, 'base64');
-  const actual = await scrypt(password, salt, expected.length) as Buffer;
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
-}
+// p7/sigterm6 (p7-sigterm5-accept O-1): the hash lives in packages/db (the seed CLI uses it without importing the API); the same
+// two functions, re-exported here so app.ts, user-routes.ts, scripts/bootstrap-admin.ts and the tests import them as before.
+export { hashPassword, verifyPassword } from '@kanei/db';
