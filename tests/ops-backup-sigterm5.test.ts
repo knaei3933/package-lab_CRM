@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -10,6 +10,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
  * p7/sigterm5: the backup script's own pieces, cut out of scripts/backup-kanei.sh and run under scripts/lib/stop-tree.sh with known
  * stand-ins (no database, no gpg). A harness holds a flock on fd 9 as the backup holds its run lock, and every process this file
  * starts writes its pid to a file of the harness, so the finally blocks stop only those.
+ * p7/sigterm6 (p7-sigterm5-accept L-2): the harness holds a flock on fd 8 too (a second lock file), as the backup holds its TMPDIR
+ * lock there; lock_holders gives the holders of both, tree_snapshot the processes under the harness's own pid, and fd_report each
+ * one's pipes and fds into its TMPDIR (/proc/<pid>/fd).
  */
 const execFileAsync = promisify(execFile);
 const LIB = process.env.STOP_TREE_LIB ?? path.join(process.cwd(), 'scripts/lib/stop-tree.sh');
@@ -24,15 +27,26 @@ function prelude(): string[] {
     'dur="20.$$"',
     '. "${STOP_TREE_LIB:?}"',
     'lock="${0%.sh}.lock"',
+    'lock8="${0%.sh}.lock8"',
     'pids="${0%.sh}.pids"',
     'all="${0%.sh}.all"',
-    ': > "$lock"; : > "$pids"; : > "$all"',
+    ': > "$lock"; : > "$lock8"; : > "$pids"; : > "$all"',
     'export FAKE_PID_FILE=$pids FAKE_SLEEP=$dur PATH="${FAKE_BIN:?}:$PATH"',
-    // holders: the pids other than this shell with an fd on the lock file. Called in this shell itself (not in a command
-    // substitution, whose subshell would hold the fd too); find runs with fd 9 closed and writes to a file read by builtins.
-    'lock_holders() { local h p; holders=; find /proc/[0-9]*/fd -maxdepth 1 -lname "$lock" > "${0%.sh}.holders" 2>/dev/null 9<&-; while IFS= read -r h; do p=${h#/proc/}; p=${p%%/*}; [[ "$p" == "$$" || " $holders " == *" $p "* ]] || holders+="$p "; done < "${0%.sh}.holders"; echo "$holders" >> "$all"; }',
+    // holders (fd 9's lock file) and holders8 (fd 8's): the pids other than this shell with an fd on that file. Called in this shell
+    // itself (not in a command substitution, whose subshell would hold the fds too); find runs with fds 9 and 8 closed and writes to
+    // a file read by builtins.
+    'lock_holders() { local h p f var; holders=; holders8=; for var in holders holders8; do if [[ $var == holders ]]; then f=$lock; else f=$lock8; fi; find /proc/[0-9]*/fd -maxdepth 1 -lname "$f" > "${0%.sh}.holders" 2>/dev/null 9<&- 8<&-; while IFS= read -r h; do p=${h#/proc/}; p=${p%%/*}; [[ "$p" == "$$" || " ${!var} " == *" $p "* ]] || printf -v "$var" "%s%s " "${!var}" "$p"; done < "${0%.sh}.holders"; done; echo "$holders" >> "$all"; echo "$holders8" >> "$all"; }',
+    // tree_snapshot: the pids under this shell (children, their children, …), one a line in <harness>.tree, read from /proc/*/stat
+    // by builtins (the 4th field after the command name in parentheses is the parent pid)
+    'tree_snapshot() { local f line p rest pp found=" $$ " grew=1; : > "${0%.sh}.tree"; while (( grew )); do grew=0; for f in /proc/[0-9]*/stat; do line=; read -r line 2>/dev/null < "$f" || continue; p=${line%% *}; rest=${line##*) }; rest=${rest#* }; pp=${rest%% *}; if [[ "$found" == *" $pp "* && "$found" != *" $p "* ]]; then found+="$p "; grew=1; echo "$p" >> "${0%.sh}.tree"; fi; done; done; }',
+    // fd_report: for each pid of the snapshot still running, "tree: pid=<pid> comm=<name> pipes=[<fd>,…] tmpfds=[<fd>[d],…]" (the fds
+    // on a pipe or a socket (node gives a child its stdio as a socket pair), the fds on a path under $TMPDIR, d when that file is
+    // deleted); fd numbers and names only, no path is printed
+    'fd_report() { local p fd target comm pipes tmpfds; while IFS= read -r p; do [[ -d /proc/$p ]] || continue; comm=; read -r comm 2>/dev/null < "/proc/$p/comm"; find "/proc/$p/fd" -mindepth 1 -maxdepth 1 -printf "%f %l\\n" > "${0%.sh}.fds" 2>/dev/null; sort -n -o "${0%.sh}.fds" "${0%.sh}.fds"; pipes=; tmpfds=; while read -r fd target; do if [[ "$target" == pipe:* || "$target" == socket:* ]]; then pipes+="$fd,"; fi; if [[ "$target" == "$TMPDIR"/* ]]; then if [[ "$target" == *" (deleted)" ]]; then tmpfds+="${fd}d,"; else tmpfds+="$fd,"; fi; fi; done < "${0%.sh}.fds"; echo "tree: pid=$p comm=$comm pipes=[$pipes] tmpfds=[$tmpfds]"; done < "${0%.sh}.tree"; }',
     'exec 9<"$lock"',
-    'flock -n 9 && echo "lock: taken"'
+    'exec 8<"$lock8"',
+    'flock -n 9 && echo "lock: taken"',
+    'flock -n 8 && echo "lock8: taken"'
   ];
 }
 
@@ -175,40 +189,73 @@ describe('a long alert text given to an alert command that reads nothing holds n
   // short text it ends at once, but a text longer than a pipe holds, given to a command that does not read it, keeps it writing,
   // and the run lock held, after the script has ended. Here: a 70 KB body, an alert command that sleeps without reading its stdin,
   // the 1 s limit, the lock fd closed as the script does when it exits.
-  it('70 KB body, the alert left past its limit: the pid named is the alert command, the lock is free, no process holds it', async () => {
-    const file = await harness('alert-long', [
+  // p7/sigterm6 (p7-sigterm5-accept L-2): the test looked at fd 9's holders only. Now the harness holds fd 8 too (the TMPDIR lock's
+  // place), the run has a TMPDIR of its own, and once the script has closed both fds it looks at (a) the holders of both lock files,
+  // (b) the files in that TMPDIR (bash writes a here-string longer than a pipe holds to a temporary file there, deleted at once) and
+  // (c) every process under the harness's own pid: its pipes and its fds into the TMPDIR (/proc/<pid>/fd). Two call forms: run_bounded
+  // with the fds closed on the call (as before), and send_alert itself (cut out of the script too), as the script calls it.
+  it.each([
+    { form: 'run_bounded', call: 'run_bounded 1 "probe alert" run_alert_command "subject" "$body" 9>&- 8>&- 2>> "${0%.sh}.err"', rc: '124' },
+    { form: 'send_alert', call: 'alert_timeout_seconds=1; send_alert "subject" "$body" 2>> "${0%.sh}.err"', rc: '0' }
+  ])('70 KB body by $form, the alert left past its limit: the pid named is the alert command; no fd 9, fd 8, TMPDIR file or pipe is left', async ({ form, call, rc }) => {
+    const tmp = path.join(dir, `tmp-${form}`);
+    await mkdir(tmp, { mode: 0o700 });
+    const file = await harness(`alert-long-${form}`, [
       'eval "$(awk \'/^run_alert_command\\(\\) \\{/,/^\\}/\' "${BACKUP_SCRIPT:?}")"',
+      'eval "$(awk \'/^send_alert\\(\\) \\{/,/^\\}/\' "$BACKUP_SCRIPT")"',
       'declare -F run_alert_command >/dev/null && echo "function: run_alert_command"',
+      'declare -F send_alert >/dev/null && echo "function: send_alert"',
       'BACKUP_ALERT_CMD=\'echo $$ >> "$FAKE_PID_FILE"; exec sleep "$FAKE_SLEEP"\'',
       'body=$(head -c 71680 /dev/zero | tr "\\0" x)',
       'echo "body bytes: ${#body}"',
       '# the EXIT cleanup\'s form: signals ignored, the step bounded, the lock fds closed on the call',
       'trap \'\' TERM INT HUP',
-      'run_bounded 1 "probe alert" run_alert_command "subject" "$body" 9>&- 8>&- 2>> "${0%.sh}.err"',
+      call,
       'echo "alert rc=$?"',
       'named=$(grep -o "(pid [0-9]*)" "${0%.sh}.err" | tr -dc "0-9")',
       'echo "named: [$named]"',
       'echo "alert pid: [$(head -n 1 "$pids")]"',
-      '# the script ends: its own lock fd is closed',
-      'exec 9<&-',
+      'echo "failed lines: $(grep -c "backup alert command failed" "${0%.sh}.err")"',
+      '# the script ends: its own lock fds are closed',
+      'exec 9<&- 8<&-',
       'sleep 0.3',
+      'tree_snapshot',
       'lock_holders',
       'echo "holders after: [${holders}]"',
-      'flock -n "$lock" true && echo "lock after: free" || echo "lock after: HELD"'
+      'echo "holders8 after: [${holders8}]"',
+      'fd_report',
+      'echo "tmp files: [$(ls -A "$TMPDIR" | tr "\\n" " ")]"',
+      'flock -n "$lock" true && echo "lock after: free" || echo "lock after: HELD"',
+      'flock -n "$lock8" true && echo "lock8 after: free" || echo "lock8 after: HELD"'
     ]);
     try {
-      const stdout = await run(file);
+      const stdout = await run(file, { TMPDIR: tmp });
+      expect(stdout).toContain('lock: taken');
+      expect(stdout, 'the harness holds fd 8 too').toContain('lock8: taken');
       expect(stdout).toContain('function: run_alert_command');
+      expect(stdout).toContain('function: send_alert');
       expect(stdout).toContain('body bytes: 71680');
-      expect(stdout, 'the alert command is left past its 1 s limit').toContain('alert rc=124');
+      expect(stdout, 'the alert command is left past its 1 s limit').toContain(`alert rc=${rc}\n`);
+      expect(stdout, 'send_alert says the alert failed; run_bounded alone does not').toContain(`failed lines: ${form === 'send_alert' ? 1 : 0}\n`);
       const alertPid = /^alert pid: \[(\d*)\]$/m.exec(stdout)?.[1];
       expect(alertPid, 'the alert command started').toMatch(/^\d+$/);
       expect(/^named: \[(\d*)\]$/m.exec(stdout)?.[1], 'the pid named on stderr is the alert command itself').toBe(alertPid);
-      expect(stdout, 'no process holds the run lock once the script has closed its own fd').toContain('holders after: []');
+      // (a) neither lock file has a holder once the script has closed its own fds
+      expect(stdout, 'no process holds the run lock (fd 9)').toContain('holders after: []');
+      expect(stdout, 'no process holds the TMPDIR lock (fd 8)').toContain('holders8 after: []');
       expect(stdout).toContain('lock after: free');
+      expect(stdout).toContain('lock8 after: free');
+      // (b) no file is left in the TMPDIR while the alert still runs
+      expect(stdout, 'no here-string temporary file is left in the TMPDIR').toContain('tmp files: []');
+      // (c) under the harness's pid only the alert command is left: its one pipe is fd 1 (the harness's stdout, a socket pair from node, as the script's
+      // stdout), its stdin the deleted here-string file; no other process holds a pipe or a file of the TMPDIR
+      const tree = [...stdout.matchAll(/^tree: pid=(\d+) comm=(\S*) pipes=\[([^\]]*)\] tmpfds=\[([^\]]*)\]$/gm)]
+        .map(match => ({ pid: match[1], comm: match[2], pipes: match[3], tmpfds: match[4] }));
+      expect(tree).toEqual([{ pid: alertPid, comm: 'sleep', pipes: '1,', tmpfds: '0d,' }]);
     } finally {
       await killLeft(file);
     }
+    expect(await readdir(tmp), 'after the run, the TMPDIR is empty').toEqual([]);
   }, 60_000);
 
   it('run_alert_command execs the alert command with the text as a here-string, the lock fds closed (its form is fixed)', async () => {
