@@ -167,3 +167,56 @@ describe('the snapshot holder of the coproc is node itself (p7/sigterm5 item 1)'
     }
   }, 60_000);
 });
+
+describe('a long alert text given to an alert command that reads nothing holds no run lock (p7/sigterm5 item 3, accept Low-1)', () => {
+  // p7-sigterm4-accept Low-1 (evidence/m1-long-hang.txt, m1-herestring-sizes.txt): run_alert_command gives the subject and body
+  // by a here-string, which bash 5.1 writes to a pipe (up to 64 KB) or a deleted temporary file (from 64 KB on): no process of its
+  // own. A process substitution (`< <(printf …)`, mutant K-procsub) is a forked subshell that keeps the copy of the lock fd; with a
+  // short text it ends at once, but a text longer than a pipe holds, given to a command that does not read it, keeps it writing,
+  // and the run lock held, after the script has ended. Here: a 70 KB body, an alert command that sleeps without reading its stdin,
+  // the 1 s limit, the lock fd closed as the script does when it exits.
+  it('70 KB body, the alert left past its limit: the pid named is the alert command, the lock is free, no process holds it', async () => {
+    const file = await harness('alert-long', [
+      'eval "$(awk \'/^run_alert_command\\(\\) \\{/,/^\\}/\' "${BACKUP_SCRIPT:?}")"',
+      'declare -F run_alert_command >/dev/null && echo "function: run_alert_command"',
+      'BACKUP_ALERT_CMD=\'echo $$ >> "$FAKE_PID_FILE"; exec sleep "$FAKE_SLEEP"\'',
+      'body=$(head -c 71680 /dev/zero | tr "\\0" x)',
+      'echo "body bytes: ${#body}"',
+      '# the EXIT cleanup\'s form: signals ignored, the step bounded, the lock fds closed on the call',
+      'trap \'\' TERM INT HUP',
+      'run_bounded 1 "probe alert" run_alert_command "subject" "$body" 9>&- 8>&- 2>> "${0%.sh}.err"',
+      'echo "alert rc=$?"',
+      'named=$(grep -o "(pid [0-9]*)" "${0%.sh}.err" | tr -dc "0-9")',
+      'echo "named: [$named]"',
+      'echo "alert pid: [$(head -n 1 "$pids")]"',
+      '# the script ends: its own lock fd is closed',
+      'exec 9<&-',
+      'sleep 0.3',
+      'lock_holders',
+      'echo "holders after: [${holders}]"',
+      'flock -n "$lock" true && echo "lock after: free" || echo "lock after: HELD"'
+    ]);
+    try {
+      const stdout = await run(file);
+      expect(stdout).toContain('function: run_alert_command');
+      expect(stdout).toContain('body bytes: 71680');
+      expect(stdout, 'the alert command is left past its 1 s limit').toContain('alert rc=124');
+      const alertPid = /^alert pid: \[(\d*)\]$/m.exec(stdout)?.[1];
+      expect(alertPid, 'the alert command started').toMatch(/^\d+$/);
+      expect(/^named: \[(\d*)\]$/m.exec(stdout)?.[1], 'the pid named on stderr is the alert command itself').toBe(alertPid);
+      expect(stdout, 'no process holds the run lock once the script has closed its own fd').toContain('holders after: []');
+      expect(stdout).toContain('lock after: free');
+    } finally {
+      await killLeft(file);
+    }
+  }, 60_000);
+
+  it('run_alert_command execs the alert command with the text as a here-string, the lock fds closed (its form is fixed)', async () => {
+    const script = await readFile(BACKUP, 'utf8');
+    const body = /^run_alert_command\(\) \{\n([\s\S]*?)\n\}$/m.exec(script)?.[1] ?? '';
+    const lines = body.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#'));
+    expect(lines, 'the guard, then one exec').toHaveLength(2);
+    expect(lines[1]).toBe('exec bash -c -- "$BACKUP_ALERT_CMD" 9>&- 8>&- <<< "$1"$\'\\n\'"$2"');
+    expect(lines[1], 'no process substitution and no pipe feeds the alert command').not.toMatch(/<\(|\|/);
+  });
+});
