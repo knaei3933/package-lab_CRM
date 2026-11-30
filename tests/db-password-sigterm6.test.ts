@@ -73,15 +73,74 @@ describe('the password hash lives in packages/db and its stored form did not cha
     }
   });
 
+  it('the import check sees every way to name apps/ (p7/sigterm7, accept O-C)', async () => {
+    const names = await appWorkspaceNames();
+    expect(names, 'the workspace names are read from apps/*/package.json').toEqual(expect.arrayContaining(['@kanei/api', '@kanei/web']));
+    const caught = [
+      "import { hashPassword } from '@kanei/api';",
+      "import { x } from '@kanei/api/src/password.js';",
+      "import { x } from '@kanei/web/lib/a';",
+      "import { x } from 'apps/api/src/password.js';",
+      "import { x } from '../apps/api/src/password.js';",
+      "import { x } from '../../../apps/api/src/password.js';",
+      "import { x } from './apps/api';",
+      "import { x } from '/root/repo/apps/api/src/password.js';",
+      "export { x } from 'apps/api/src/password.js';",
+      "import 'apps/api/src/side-effect.js';",
+      "const m = await import('@kanei/api');",
+      "const m = await import(`../apps/api/src/password.js`);",
+      "const m = require('apps/api/src/password.js');",
+      'import type { X } from "@kanei/api";'
+    ];
+    for (const line of caught) expect(appImportsIn(line, names), line).not.toEqual([]);
+    const passed = [
+      "import { hashPassword } from './password.js';",
+      "import { x } from '@kanei/core';",
+      "import { x } from '@kanei/apiary';",
+      "import { x } from 'apps-helper';",
+      "import { x } from './myapps/a';",
+      "import { x } from 'node:path';",
+      "// a comment that names apps/api/src/password.ts is not an import"
+    ];
+    for (const line of passed) expect(appImportsIn(line, names), line).toEqual([]);
+  });
+
   it('no source file of packages/ imports apps/ (the seed CLI took the hash from apps/api before)', async () => {
+    const names = await appWorkspaceNames();
     const root = path.join(process.cwd(), 'packages');
     const offenders: string[] = [];
     for (const entry of await readdir(root, { recursive: true, withFileTypes: true })) {
-      if (!entry.isFile() || !/\.(ts|tsx|mts|js|mjs)$/.test(entry.name) || entry.parentPath.includes('node_modules')) continue;
+      if (!entry.isFile() || !/\.(ts|tsx|mts|cts|js|mjs|cjs)$/.test(entry.name) || entry.parentPath.includes('node_modules')) continue;
       const file = path.join(entry.parentPath, entry.name);
-      const text = await readFile(file, 'utf8');
-      if (/from\s+['"][^'"]*\/apps\/|import\(\s*['"][^'"]*\/apps\//.test(text)) offenders.push(path.relative(process.cwd(), file));
+      for (const specifier of appImportsIn(await readFile(file, 'utf8'), names)) {
+        offenders.push(`${path.relative(process.cwd(), file)} → ${specifier}`);
+      }
     }
     expect(offenders).toEqual([]);
   });
 });
+
+/** The package names of the workspaces under apps/ (apps/*\/package.json `name`), e.g. @kanei/api and @kanei/web. */
+async function appWorkspaceNames(): Promise<string[]> {
+  const apps = path.join(process.cwd(), 'apps');
+  const names: string[] = [];
+  for (const entry of await readdir(apps, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    try {
+      const { name } = JSON.parse(await readFile(path.join(apps, entry.name, 'package.json'), 'utf8')) as { name?: unknown };
+      if (typeof name === 'string' && name) names.push(name);
+    } catch { /* a folder without package.json is not a workspace */ }
+  }
+  return names;
+}
+
+/**
+ * p7/sigterm7 (p7-sigterm6-accept O-C): the module specifiers in `text` (from '…', import '…', import(…), require(…)) that name
+ * apps/: a workspace name of apps/ (or a path under it), or a path with an `apps` segment — `apps/…`, `../apps/…`, `./apps/…`,
+ * `/…/apps/…`. Before, only a specifier with `/apps/` in it was seen: `@kanei/api` and `apps/…` passed.
+ */
+function appImportsIn(text: string, names: string[]): string[] {
+  const specifiers = [...text.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\brequire\s*\(\s*)(['"`])([^'"`]+)\1/g)].map(match => match[2]);
+  return specifiers.filter(specifier =>
+    names.some(name => specifier === name || specifier.startsWith(`${name}/`)) || /(^|\/)apps(\/|$)/.test(specifier));
+}
