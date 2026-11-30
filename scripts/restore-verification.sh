@@ -57,6 +57,8 @@ cleanup() {
   # another homedir), started by the decryptions, is stopped at the end too, whichever way the script ends (success, failure, a
   # signal: the cleanup runs for all three). Before, it was stopped at the start only and outlived a drill. Bounded (10 s, as in
   # backup-kanei.sh: still running then, it is named on stderr and left). Its result never changes the exit code.
+  # p7/sigterm6 (p7-sigterm5-accept L-4): this runs for a refusal before any work too (exit 2: the URL, a protected name, the
+  # restored storage folder, unreadable inputs, no gpg-agent), so with a shared keyring a refused run can stop another job's agent.
   if [[ -n "${RESTORE_GPG_HOMEDIR:-}" && -d "$RESTORE_GPG_HOMEDIR" ]]; then
     gpgconf --homedir "$RESTORE_GPG_HOMEDIR" --kill gpg-agent >/dev/null 2>&1 &
     agent_stop_pid=$!
