@@ -37,8 +37,12 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=lib/stop-tree.sh
 . "$script_dir/lib/stop-tree.sh"
 stop_tree_label='restore verification process tree'
-work=$(mktemp -d "${TMPDIR:-/tmp}/kanei-restore-XXXXXX")
-chmod 0700 "$work"
+# p7/sigterm5 item 2: the EXIT trap and the stop traps are set BEFORE the work folder is made, and the cleanup removes only the
+# folder this run made (work is empty until mktemp has returned its name). Before, a TERM between the mktemp and the traps took
+# bash's default action and left an empty kanei-restore-XXXXXX in TMPDIR. The mktemp itself runs with the signals only recorded
+# (defer_signals, scripts/lib/stop-tree.sh) until its name is in `work`: a signal that came while it ran is then handled (the
+# stop, then the cleanup that removes that folder), never in the moment between the folder being made and its name being known.
+work=
 restore_status=0
 # p7/sigterm3 Low-2: the cleanup ignores TERM, INT and HUP from its first step on (`trap ''`, which the rm inherits): the stop of a
 # caller (the drill or backup-kanei.sh sends TERM to its whole tree every half second) or a second signal no longer kills the rm half
@@ -47,11 +51,21 @@ restore_status=0
 # cleanup_once's first step is the `trap '' TERM INT HUP`.
 cleanup() {
   restore_status=$1
-  rm -rf "$work"
+  [[ -z "$work" ]] || rm -rf -- "$work"
   exit "$restore_status"
 }
 trap 'cleanup_once $?' EXIT
 install_stop_traps
+defer_signals
+if ! work=$(mktemp -d "${TMPDIR:-/tmp}/kanei-restore-XXXXXX"); then
+  work=
+  resume_signals
+  # the code stays the one set -e gave before (mktemp's 1); mktemp has said why on stderr
+  echo 'restore work folder could not be created under TMPDIR' >&2
+  exit 1
+fi
+resume_signals
+chmod 0700 "$work"
 parse_database_url="$work/connection.tsv"
 if ! node --input-type=module - "$parse_database_url" <<'NODE'
 import { writeFile } from 'node:fs/promises';

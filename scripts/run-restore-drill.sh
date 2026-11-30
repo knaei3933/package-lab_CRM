@@ -27,10 +27,11 @@ stop_tree_label='restore drill process tree'
 # p7/sigterm4 Low-4: the limit of the EXIT cleanup's dropdb (as in backup-kanei.sh; 1-3600 whole seconds, default 60).
 dropdb_timeout_seconds=$(limit_seconds BACKUP_DROPDB_TIMEOUT_SECONDS 60)
 work_root=${TMPDIR:-/tmp}
-work=$(mktemp -d "$work_root/kanei-restore-drill-XXXXXX")
-chmod 0700 "$work"
-restored_storage="$work/restored-documents"
-mkdir -p "$restored_storage"
+# p7/sigterm5 item 2: everything the cleanup reads is set, and the EXIT trap and the stop traps are set (below), BEFORE the work
+# folder is made; the cleanup removes only the folder this run made (work is empty until mktemp has returned its name). Before, a
+# TERM between the mktemp and the traps took bash's default action and left an empty kanei-restore-drill-XXXXXX in TMPDIR.
+work=
+restored_storage=
 target_password=
 target_database_created=false
 target_database=
@@ -81,13 +82,28 @@ cleanup() {
     run_bounded "$dropdb_timeout_seconds" 'restore drill database cleanup (dropdb)' drop_drill_database \
       || echo 'restore drill database cleanup failed; inspect PostgreSQL' >&2
   fi
-  rm -rf -- "$work"
+  [[ -z "$work" ]] || rm -rf -- "$work"
   exit "$cleanup_status"
 }
 trap 'cleanup_once $?' EXIT
 # The trap stops the tree and then exits 143 / 130 / 129, so cleanup runs only after the restore proof has stopped (before, a TERM
 # or INT waited for the foreground restore proof to end, and HUP had no trap: the database was dropped while the proof ran on).
 install_stop_traps
+# p7/sigterm5 item 2: the mktemp runs with the signals only recorded (defer_signals) until its name is in `work`, so a signal is
+# never handled in the moment between the folder being made and its name being known; it is handled right after (the stop, then
+# the cleanup, which removes the folder).
+defer_signals
+if ! work=$(mktemp -d "$work_root/kanei-restore-drill-XXXXXX"); then
+  work=
+  resume_signals
+  # the code stays the one set -e gave before (mktemp's 1); mktemp has said why on stderr
+  echo 'restore drill work folder could not be created under TMPDIR' >&2
+  exit 1
+fi
+resume_signals
+chmod 0700 "$work"
+restored_storage="$work/restored-documents"
+mkdir -p "$restored_storage"
 
 parse_target_url
 # The password lives only in this process environment and its children; no file is written.
