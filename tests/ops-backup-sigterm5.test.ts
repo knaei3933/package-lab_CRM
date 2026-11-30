@@ -19,6 +19,12 @@ const LIB = process.env.STOP_TREE_LIB ?? path.join(process.cwd(), 'scripts/lib/s
 const BACKUP = process.env.BACKUP_SCRIPT ?? path.join(process.cwd(), 'scripts/backup-kanei.sh');
 let dir = '';
 let bin = '';
+/**
+ * p7/sigterm7 (L-2a): the limit on one run of the 70 KB alert harness, once it stops its own alert. Measured before: the old form
+ * waited for the alert's own 20.<pid> s sleep (20.1–21.0 s, 20 runs); the new form ends after the 1 s alert limit and the snapshots
+ * (1.42–1.51 s, 20 runs at load 3.2–3.7). 10 s is over 6 times the slowest and 15 s under mutant K-orphan's 25 s sleep.
+ */
+const RUN_LIMIT_MS = 10_000;
 
 function prelude(): string[] {
   return [
@@ -43,6 +49,16 @@ function prelude(): string[] {
     // on a pipe or a socket (node gives a child its stdio as a socket pair), the fds on a path under $TMPDIR, d when that file is
     // deleted); fd numbers and names only, no path is printed
     'fd_report() { local p fd target comm pipes tmpfds; while IFS= read -r p; do [[ -d /proc/$p ]] || continue; comm=; read -r comm 2>/dev/null < "/proc/$p/comm"; find "/proc/$p/fd" -mindepth 1 -maxdepth 1 -printf "%f %l\\n" > "${0%.sh}.fds" 2>/dev/null; sort -n -o "${0%.sh}.fds" "${0%.sh}.fds"; pipes=; tmpfds=; while read -r fd target; do if [[ "$target" == pipe:* || "$target" == socket:* ]]; then pipes+="$fd,"; fi; if [[ "$target" == "$TMPDIR"/* ]]; then if [[ "$target" == *" (deleted)" ]]; then tmpfds+="${fd}d,"; else tmpfds+="$fd,"; fi; fi; done < "${0%.sh}.fds"; echo "tree: pid=$p comm=$comm pipes=[$pipes] tmpfds=[$tmpfds]"; done < "${0%.sh}.tree"; }',
+    // p7/sigterm7 (p7-sigterm6-accept L-2a): outside_report looks past the tree, at every /proc/<pid>/fd of the machine (read only; a
+    // pid it cannot read is skipped): the fds on this harness's own stdin, stdout or stderr (a socket or pipe of node; this shell and
+    // its parent node are left out) and on a path under this run's own $TMPDIR. One line a pid, "outside: pid=<pid> comm=<name>
+    // fds=[<fd>:<stdin|stdout|stderr|tmp|tmpd>,…]" (tmpd: that file is deleted); fd numbers and names only, no path is printed. A
+    // process cut off from its parent (a double fork) is not in the tree but still shows here.
+    'outside_report() { local t0 t1 t2 dirp fd target p kind comm last= fds=; t0=$(readlink "/proc/$$/fd/0"); t1=$(readlink "/proc/$$/fd/1"); t2=$(readlink "/proc/$$/fd/2"); find /proc/[0-9]*/fd -mindepth 1 -maxdepth 1 -printf "%h %f %l\\n" > "${0%.sh}.allfds" 2>/dev/null < /dev/null 9<&- 8<&-; : > "${0%.sh}.outside"; while read -r dirp fd target; do p=${dirp#/proc/}; p=${p%%/*}; [[ "$p" == "$$" || "$p" == "$PPID" ]] && continue; kind=; if [[ "$target" == socket:* || "$target" == pipe:* ]]; then if [[ "$target" == "$t1" ]]; then kind=stdout; elif [[ "$target" == "$t2" ]]; then kind=stderr; elif [[ "$target" == "$t0" ]]; then kind=stdin; fi; elif [[ "$target" == "$TMPDIR"/* ]]; then if [[ "$target" == *" (deleted)" ]]; then kind=tmpd; else kind=tmp; fi; fi; [[ -n "$kind" ]] && echo "$p $fd $kind" >> "${0%.sh}.outside"; done < "${0%.sh}.allfds"; sort -n -k1,1 -k2,2 -o "${0%.sh}.outside" "${0%.sh}.outside"; while read -r p fd kind; do if [[ -n "$last" && "$p" != "$last" ]]; then comm=; read -r comm 2>/dev/null < "/proc/$last/comm"; echo "outside: pid=$last comm=$comm fds=[$fds]"; fds=; fi; last=$p; fds+="$fd:$kind,"; done < "${0%.sh}.outside"; if [[ -n "$last" ]]; then comm=; read -r comm 2>/dev/null < "/proc/$last/comm"; echo "outside: pid=$last comm=$comm fds=[$fds]"; fi; }',
+    // stop_own_alert: KILL the alert stand-in (the first pid in $pids) once the snapshots are taken, only while it is this harness's
+    // own `sleep $dur` (its pid in the fraction), and wait up to 2 s until it is gone or a zombie: the harness's stdout then closes
+    // at once, so run() takes the alert limit and the snapshots only, and a process left holding the stdout shows as time.
+    'stop_own_alert() { local p i line state; local -a args; p=$(head -n 1 "$pids"); [[ "$p" =~ ^[0-9]+$ ]] || { echo "alert stop: no pid"; return 0; }; mapfile -d "" -t args 2>/dev/null < "/proc/$p/cmdline"; if [[ "${args[0]:-}" != sleep || "${args[1]:-}" != "$dur" ]]; then echo "alert stop: not running"; return 0; fi; kill -KILL "$p" 2>/dev/null; for i in $(seq 1 40); do line=; read -r line 2>/dev/null < "/proc/$p/stat" || break; state=${line##*) }; state=${state%% *}; [[ "$state" == Z ]] && break; sleep 0.05; done; line=; read -r line 2>/dev/null < "/proc/$p/stat"; state=${line##*) }; state=${state%% *}; if [[ -z "$line" || "$state" == Z ]]; then echo "alert stop: ended"; else echo "alert stop: RUNNING"; fi; }',
     'exec 9<"$lock"',
     'exec 8<"$lock8"',
     'flock -n 9 && echo "lock: taken"',
@@ -224,12 +240,27 @@ describe('a long alert text given to an alert command that reads nothing holds n
       'echo "holders after: [${holders}]"',
       'echo "holders8 after: [${holders8}]"',
       'fd_report',
+      'outside_report',
       'echo "tmp files: [$(ls -A "$TMPDIR" | tr "\\n" " ")]"',
       'flock -n "$lock" true && echo "lock after: free" || echo "lock after: HELD"',
-      'flock -n "$lock8" true && echo "lock8 after: free" || echo "lock8 after: HELD"'
+      'flock -n "$lock8" true && echo "lock8 after: free" || echo "lock8 after: HELD"',
+      'stop_own_alert'
     ]);
     try {
+      const began = Date.now();
       const stdout = await run(file, { TMPDIR: tmp });
+      const elapsed = Date.now() - began;
+      // p7/sigterm7 (p7-sigterm6-accept L-2a): (d) every process of the machine with an fd on the harness's stdin/stdout/stderr or
+      // on a file of this run's TMPDIR, the tree or not: only the alert command (its stdin the deleted here-string file, its stdout
+      // the harness's); and (e) the run ends within RUN_LIMIT_MS once the harness has stopped its alert: a process cut off from the
+      // tree that keeps the stdout open keeps execFile waiting. Both are soft, so a failure names both.
+      const outside = [...stdout.matchAll(/^outside: pid=(\d+) comm=(\S*) fds=\[([^\]]*)\]$/gm)]
+        .map(match => ({ pid: match[1], comm: match[2], fds: match[3] }));
+      const alertPidSeen = /^alert pid: \[(\d*)\]$/m.exec(stdout)?.[1];
+      expect.soft(outside, `processes holding the harness's stdio or a TMPDIR file: ${outside.map(entry => `pid=${entry.pid} comm=${entry.comm} fds=[${entry.fds}]`).join('; ')}`)
+        .toEqual([{ pid: alertPidSeen, comm: 'sleep', fds: '0:tmpd,1:stdout,' }]);
+      expect.soft(elapsed, `the run took ${elapsed} ms (limit ${RUN_LIMIT_MS} ms): something kept the harness's stdout open after it ended`).toBeLessThan(RUN_LIMIT_MS);
+      expect(stdout, 'the harness stopped its own alert stand-in').toContain('alert stop: ended');
       expect(stdout).toContain('lock: taken');
       expect(stdout, 'the harness holds fd 8 too').toContain('lock8: taken');
       expect(stdout).toContain('function: run_alert_command');
