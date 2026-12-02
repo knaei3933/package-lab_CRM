@@ -62,8 +62,11 @@
  *         object (a default or namespace import of crypto, or require / import() / getBuiltinModule of it);
  *  (vi-c) app.ts imports verifyPassword by its own name from ./password.js, declares and assigns none of its own, and calls
  *         it exactly 3 times: twice in handleLogin (which the /api/auth/login route runs) and once in the /api/me/password
- *         handler. What the answer decides
- *         there is a behaviour test (tests/login-defense-sigterm9.test.ts).
+ *         handler. p7/sigterm14 (p7-sigterm13-accept Low-1) also pins how each answer is used: the /api/me/password handler
+ *         declares `credentialMatches` as const from that one awaited answer and reads it only in `if (!credentialMatches)`;
+ *         handleLogin declares it as const from the exact two awaited answers and reads it only in
+ *         `if (!credentialMatches || !accountUsable || user === undefined)`. These token forms are constants in this test;
+ *         change app.ts and them in the same commit.
  */
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -969,6 +972,20 @@ const CALLER_OWN = 'app.ts declares, imports elsewhere or assigns no verifyPassw
 const CALLER_TOTAL = 'app.ts calls verifyPassword exactly 3 times';
 const CALLER_LOGIN = 'the /api/auth/login route runs handleLogin, which calls verifyPassword twice (the account and the decoy)';
 const CALLER_OWN_PASSWORD = 'the /api/me/password handler calls verifyPassword once (the current password)';
+const OWN_PASSWORD_DECLARATION_RULE =
+  'the /api/me/password handler declares credentialMatches as const from the one awaited verifyPassword answer, token by token (change app.ts and OWN_PASSWORD_DECLARATION_FORM in the same commit)';
+const OWN_PASSWORD_ANSWER_USE_RULE =
+  'the /api/me/password handler reads credentialMatches only as if (!credentialMatches) (change app.ts and OWN_PASSWORD_ANSWER_FORM in the same commit)';
+const LOGIN_ANSWER_DECLARATION_RULE =
+  'handleLogin declares credentialMatches as const from the exact two awaited verifyPassword answers, token by token (change app.ts and LOGIN_ANSWER_DECLARATION_FORM in the same commit)';
+const LOGIN_ANSWER_USE_RULE =
+  'handleLogin reads credentialMatches only in if (!credentialMatches || !accountUsable || user === undefined) (change app.ts and LOGIN_ANSWER_FORM in the same commit)';
+const OWN_PASSWORD_DECLARATION_FORM =
+  'const credentialMatches = await verifyPassword ( current , caller . self . passwordHash ) ;';
+const OWN_PASSWORD_ANSWER_FORM = '! credentialMatches';
+const LOGIN_ANSWER_DECLARATION_FORM =
+  'const credentialMatches = user !== undefined && user . isActive && user . deletedAt === null ? await verifyPassword ( body . password , user . passwordHash ) : await verifyPassword ( body . password , UNKNOWN_ACCOUNT_PASSWORD_HASH ) ;';
+const LOGIN_ANSWER_FORM = '! credentialMatches || ! accountUsable || user === undefined';
 
 /** The `X.post(<path>, …)` calls of `file` whose first argument is `path` (a string) or the name `pathName`. */
 function postHandlers(file: ts.SourceFile, test: (first: ts.Expression) => boolean): ts.CallExpression[] {
@@ -980,6 +997,112 @@ function postHandlers(file: ts.SourceFile, test: (first: ts.Expression) => boole
   };
   visit(file);
   return found;
+}
+
+/** The tokens of a syntax node, without comment nodes and with insignificant spacing removed. */
+function syntaxTokenForm(node: ts.Node, file: ts.SourceFile): string {
+  const out: string[] = [];
+  const visit = (part: ts.Node): void => {
+    if (part.kind >= ts.SyntaxKind.FirstJSDocNode && part.kind <= ts.SyntaxKind.LastJSDocNode) return;
+    const children = part.getChildren(file);
+    if (children.length === 0) {
+      const text = part.getText(file);
+      if (text !== '') out.push(text);
+      return;
+    }
+    if ((ts.isIdentifier(part) || ts.isPrivateIdentifier(part)) && part.text !== '') {
+      out.push(part.text);
+      return;
+    }
+    for (const child of children) visit(child);
+  };
+  visit(node);
+  return out.join(' ');
+}
+
+function identifiersNamed(node: ts.Node, name: string): ts.Identifier[] {
+  const found: ts.Identifier[] = [];
+  const visit = (part: ts.Node): void => {
+    if (ts.isIdentifier(part) && part.text === name) found.push(part);
+    ts.forEachChild(part, visit);
+  };
+  visit(node);
+  return found;
+}
+
+function variableStatementsNamed(node: ts.Node, name: string): ts.VariableStatement[] {
+  const found: ts.VariableStatement[] = [];
+  const visit = (part: ts.Node): void => {
+    if (ts.isVariableStatement(part) && part.declarationList.declarations.some(declaration =>
+      ts.isIdentifier(declaration.name) && declaration.name.text === name)) found.push(part);
+    ts.forEachChild(part, visit);
+  };
+  visit(node);
+  return found;
+}
+
+/** Require exactly one handler, and make a missing fixture anchor fail loudly instead of silently skipping the rule. */
+function oneHandler<T>(items: T[], what: string): T {
+  if (items.length !== 1) throw new Error(`fixture handler is not unique: ${what}`);
+  return items[0]!;
+}
+
+function ifConditionOfRead(read: ts.Identifier): ts.Expression | undefined {
+  let current: ts.Node | undefined = read.parent;
+  while (current !== undefined && current.parent !== undefined && !ts.isIfStatement(current)) current = current.parent;
+  if (current === undefined || !ts.isIfStatement(current)) return undefined;
+  return ts.isIfStatement(current) ? current.expression : undefined;
+}
+
+/**
+ * p7/sigterm14 (p7-sigterm13-accept Low-1): pin not only that verifyPassword is called, but what becomes of its answers.
+ * A legacy `|| otherCompare`, an aliased combined answer, a ternary replacement, or a later reassignment must fail, at both
+ * callers. The exact current shapes are kept beside the product line in the constants above.
+ */
+function answerUseViolations(file: ts.SourceFile): string[] {
+  const loginPost = oneHandler(postHandlers(file, first => ts.isStringLiteralLike(first) && first.text === '/api/auth/login'), 'login route');
+  const ownPasswordPost = oneHandler(postHandlers(file, first => (ts.isIdentifier(first) && first.text === 'OWN_PASSWORD_PATH') ||
+    (ts.isStringLiteralLike(first) && first.text === '/api/me/password')), '/api/me/password route');
+  const loginFunction: ts.FunctionDeclaration[] = [];
+  const findLoginFunction = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === 'handleLogin' && node.body !== undefined) loginFunction.push(node);
+    ts.forEachChild(node, findLoginFunction);
+  };
+  findLoginFunction(file);
+  const handleLogin = oneHandler(loginFunction, 'handleLogin');
+
+  const broken: string[] = [];
+  const ownDeclarations = variableStatementsNamed(ownPasswordPost, 'credentialMatches');
+  if (ownDeclarations.length !== 1 || syntaxTokenForm(ownDeclarations[0]!, file) !== OWN_PASSWORD_DECLARATION_FORM) {
+    broken.push(OWN_PASSWORD_DECLARATION_RULE);
+  }
+  const ownReads = identifiersNamed(ownPasswordPost, 'credentialMatches').filter(identifier =>
+    !(ts.isVariableDeclaration(identifier.parent) && identifier.parent.name === identifier));
+  const ownRead = ownReads[0];
+  const ownCondition = ownRead === undefined ? undefined : ifConditionOfRead(ownRead);
+  const ownUseValid = ownReads.length === 1 && ownRead !== undefined && ts.isPrefixUnaryExpression(ownRead.parent) &&
+    ownRead.parent.operator === ts.SyntaxKind.ExclamationToken && ownCondition !== undefined &&
+    syntaxTokenForm(ownRead.parent, file) === OWN_PASSWORD_ANSWER_FORM &&
+    syntaxTokenForm(ownCondition, file) === OWN_PASSWORD_ANSWER_FORM;
+  if (!ownUseValid) {
+    broken.push(OWN_PASSWORD_ANSWER_USE_RULE);
+  }
+
+  const loginDeclarations = variableStatementsNamed(handleLogin, 'credentialMatches');
+  if (loginDeclarations.length !== 1 || syntaxTokenForm(loginDeclarations[0]!, file) !== LOGIN_ANSWER_DECLARATION_FORM) {
+    broken.push(LOGIN_ANSWER_DECLARATION_RULE);
+  }
+  const loginReads = identifiersNamed(handleLogin, 'credentialMatches').filter(identifier =>
+    !(ts.isVariableDeclaration(identifier.parent) && identifier.parent.name === identifier));
+  const loginRead = loginReads[0];
+  const loginCondition = loginRead === undefined ? undefined : ifConditionOfRead(loginRead);
+  const loginUseValid = loginReads.length === 1 && loginRead !== undefined && ts.isPrefixUnaryExpression(loginRead.parent) &&
+    loginRead.parent.operator === ts.SyntaxKind.ExclamationToken && loginCondition !== undefined &&
+    syntaxTokenForm(loginCondition, file) === LOGIN_ANSWER_FORM;
+  if (!loginUseValid) {
+    broken.push(LOGIN_ANSWER_USE_RULE);
+  }
+  return broken;
 }
 
 /**
@@ -1049,6 +1172,7 @@ function callerViolations(source: string): string[] {
   const ownPassword = postHandlers(file, first => (ts.isIdentifier(first) && first.text === 'OWN_PASSWORD_PATH') ||
     (ts.isStringLiteralLike(first) && first.text === '/api/me/password'));
   if (!ownPathDeclared || ownPassword.length !== 1 || inside(ownPassword[0]!) !== 1) broken.push(CALLER_OWN_PASSWORD);
+  broken.push(...answerUseViolations(file));
   return broken;
 }
 
@@ -1056,7 +1180,9 @@ describe('the way to verifyPassword outside password.ts keeps its shape (p7/sigt
   const DB_LINE = "export { hashPassword, verifyPassword } from './password.js';\n";
   const API_LINE = "export { hashPassword, verifyPassword } from '@kanei/db';\n";
   const OWN_PASSWORD_CALL = 'const credentialMatches = await verifyPassword(current, caller.self.passwordHash);';
+  const OWN_PASSWORD_IF = 'if (!credentialMatches) {';
   const LOGIN_CALLS = '      ? await verifyPassword(body.password, user.passwordHash)\n      : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);';
+  const LOGIN_DECLARATION = 'const credentialMatches = user !== undefined && user.isActive && user.deletedAt === null\n      ? await verifyPassword(body.password, user.passwordHash)\n      : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);\n';
 
   it('the real index.ts and apps/api/src/password.ts keep their one re-export (vi-a)', async () => {
     for (const file of [DB_INDEX_TS, API_PASSWORD_TS]) expect(reExportViolations(file, await repoSource(file)), file).toEqual([]);
@@ -1128,9 +1254,9 @@ describe('the way to verifyPassword outside password.ts keeps its shape (p7/sigt
   }
 
   const callerBreaking: [string, string[], (text: string) => string][] = [
-    ['X5 (the /api/me/password check uses its own compare)', [CALLER_TOTAL, CALLER_OWN_PASSWORD],
+    ['X5 (the /api/me/password check uses its own compare)', [CALLER_TOTAL, CALLER_OWN_PASSWORD, OWN_PASSWORD_DECLARATION_RULE],
       text => replaceOnce(text, OWN_PASSWORD_CALL, 'const credentialMatches = await ownCheck(current, caller.self.passwordHash);')],
-    ['X4 (the login uses its own compare)', [CALLER_TOTAL, CALLER_LOGIN],
+    ['X4 (the login uses its own compare)', [CALLER_TOTAL, CALLER_LOGIN, LOGIN_ANSWER_DECLARATION_RULE],
       text => replaceOnce(text, LOGIN_CALLS, '      ? await ownCheck(body.password, user.passwordHash)\n      : await ownCheck(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);')],
     ['a local verifyPassword that shadows the import inside the handler', [CALLER_OWN],
       text => replaceOnce(text, OWN_PASSWORD_CALL, 'const verifyPassword = async (a: string, b: string) => a === b;\n    ' + OWN_PASSWORD_CALL)],
@@ -1141,12 +1267,60 @@ describe('the way to verifyPassword outside password.ts keeps its shape (p7/sigt
     ['the call moved out of the /api/me/password handler (a fourth call elsewhere)', [CALLER_TOTAL],
       text => text + '\nexport const probe = () => verifyPassword(\'a\', \'b\');\n'],
     ['the /api/me/password path changed', [CALLER_OWN_PASSWORD],
-      text => replaceOnce(text, "const OWN_PASSWORD_PATH = '/api/me/password';", "const OWN_PASSWORD_PATH = '/api/me/password2';")]
+      text => replaceOnce(text, "const OWN_PASSWORD_PATH = '/api/me/password';", "const OWN_PASSWORD_PATH = '/api/me/password2';")],
+    ['H1a2 (own password ANDed with not-legacy)', [OWN_PASSWORD_ANSWER_USE_RULE],
+      text => replaceOnce(text, OWN_PASSWORD_CALL,
+        "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n    " + OWN_PASSWORD_CALL)
+        .replace(OWN_PASSWORD_IF, 'if (!credentialMatches && !legacyMatches(current, caller.self.passwordHash)) {')],
+    ['own password parenthesized OR', [OWN_PASSWORD_ANSWER_USE_RULE],
+      text => replaceOnce(text, OWN_PASSWORD_CALL,
+        "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n    " + OWN_PASSWORD_CALL)
+        .replace('if (!credentialMatches) {', 'if (!(credentialMatches || legacyMatches(current, caller.self.passwordHash))) {')],
+    ['own password aliased combined answer', [OWN_PASSWORD_ANSWER_USE_RULE],
+      text => replaceOnce(text, OWN_PASSWORD_CALL,
+        "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n    " + OWN_PASSWORD_CALL + "\n    const ok = credentialMatches || legacyMatches(current, caller.self.passwordHash);")
+        .replace('if (!credentialMatches) {', 'if (!ok) {')],
+    ['own password declaration ORed before assignment', [OWN_PASSWORD_DECLARATION_RULE],
+      text => replaceOnce(text, OWN_PASSWORD_CALL,
+        "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n    const credentialMatches = (await verifyPassword(current, caller.self.passwordHash)) || legacyMatches(current, caller.self.passwordHash);")],
+    ['own password answer replaced by a ternary', [OWN_PASSWORD_DECLARATION_RULE],
+      text => replaceOnce(text, OWN_PASSWORD_CALL,
+        "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n    const credentialMatches = (await verifyPassword(current, caller.self.passwordHash)) ? true : legacyMatches(current, caller.self.passwordHash);")],
+    ['own password answer made mutable and reassigned', [OWN_PASSWORD_DECLARATION_RULE, OWN_PASSWORD_ANSWER_USE_RULE],
+      text => replaceOnce(text, OWN_PASSWORD_CALL,
+        "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n    let credentialMatches = await verifyPassword(current, caller.self.passwordHash);\n    credentialMatches = legacyMatches(current, caller.self.passwordHash);")],
+    ['H1b (login first operand ANDed with not-legacy)', [LOGIN_ANSWER_USE_RULE],
+      text => replaceOnce(text, LOGIN_DECLARATION,
+        "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n      " + LOGIN_DECLARATION)
+        .replace('if (!credentialMatches || !accountUsable || user === undefined) {',
+          'if ((!credentialMatches && !legacyMatches(body.password, user.passwordHash)) || !accountUsable || user === undefined) {')],
+    ['login parenthesized OR around the password answer', [LOGIN_ANSWER_USE_RULE],
+      text => replaceOnce(text, LOGIN_DECLARATION,
+        "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n      " + LOGIN_DECLARATION)
+        .replace('if (!credentialMatches || !accountUsable || user === undefined) {',
+          'if (!(credentialMatches || legacyMatches(body.password, user.passwordHash)) || !accountUsable || user === undefined) {')],
+    ['login aliased combined answer', [LOGIN_ANSWER_USE_RULE],
+      text => replaceOnce(text, LOGIN_DECLARATION,
+        "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n      " + LOGIN_DECLARATION)
+        .replace('if (!credentialMatches || !accountUsable || user === undefined) {',
+          'const ok = credentialMatches || legacyMatches(body.password, user.passwordHash);\n      if (!ok || !accountUsable || user === undefined) {')],
+    ['login declaration ORed with a legacy compare', [LOGIN_ANSWER_DECLARATION_RULE],
+      text => replaceOnce(text, LOGIN_DECLARATION,
+        "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n      const credentialMatches = (user !== undefined && user.isActive && user.deletedAt === null\n        ? await verifyPassword(body.password, user.passwordHash)\n        : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH)) || legacyMatches(body.password, user.passwordHash);\n")],
+    ['login true branch replaced by a ternary', [LOGIN_ANSWER_DECLARATION_RULE],
+      text => replaceOnce(text, LOGIN_DECLARATION,
+        "const credentialMatches = user !== undefined && user.isActive && user.deletedAt === null\n        ? (await verifyPassword(body.password, user.passwordHash) ? true : (user.passwordHash.startsWith('plain:') && user.passwordHash.slice(6) === body.password))\n        : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);\n")],
+    ['login answer made mutable and reassigned', [LOGIN_ANSWER_DECLARATION_RULE, LOGIN_ANSWER_USE_RULE],
+      text => replaceOnce(text, LOGIN_DECLARATION,
+        "let credentialMatches = user !== undefined && user.isActive && user.deletedAt === null\n        ? await verifyPassword(body.password, user.passwordHash)\n        : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);\n")
+        .replace('if (!credentialMatches || !accountUsable || user === undefined) {',
+          'credentialMatches = user.passwordHash.startsWith(\'plain:\') && user.passwordHash.slice(6) === body.password;\n      if (!credentialMatches || !accountUsable || user === undefined) {')]
   ];
 
   for (const [name, rules, make] of callerBreaking) {
     it(`p7/sigterm13 (vi-c) breaks ${rules.map(rule => `"${rule}"`).join(' and ')}: ${name}`, async () => {
-      expect(callerViolations(make(await repoSource(API_APP_TS))), `${name}: broken rules`).toEqual(rules);
+      const mutated = make(await repoSource(API_APP_TS));
+      expect(callerViolations(mutated), `${name}: broken rules`).toEqual(rules);
     });
   }
 
