@@ -34,6 +34,8 @@ async function verifyOfBefore(password: string, stored: string): Promise<boolean
 }
 
 const PARSE_ERROR_LINE = "import { x from '@kanei/api';";
+/** p7/sigterm13 (p7-sigterm12-accept Low-3): the keys that reach a loader when read off `module` or `Module`. */
+const LOAD_KEYS = new Set(['require', '_load', 'createRequire']);
 const INPUTS = ['composite-admin-pass', 'p7-sigterm6 パスワード ✓', 'x', 'a'.repeat(200)];
 const STORED_SHAPE = /^scrypt:[A-Za-z0-9+/]{22}==:[A-Za-z0-9+/]{86}==$/;
 
@@ -289,6 +291,64 @@ describe('the password hash lives in packages/db and its stored form did not cha
     for (const [line, kind, hits] of stillHits) expect(appImportsIn(line, names, kind), line).toEqual(hits);
   });
 
+  it('p7/sigterm13: o.require off an options object only (Low-2), key strings handed to a call (Low-3), import.meta paths and an options _load (Low-4)', async () => {
+    const names = await appWorkspaceNames();
+    // Low-2 (rx1–rx5 of p7-sigterm12-accept, hits on 1498dee, missed on 995b0fe) and the edges of an options object: hits.
+    const lowTwo: [string, string, string[]][] = [
+      ["function load(o) { return o.require.bind(o); }\nconst r = load(module);\nr('@kanei/api');", 'a.cjs', ['X.require used as a value (line 1)']],
+      ["const o = { __proto__: module };\nconst r = o.require.bind(module);\nr('@kanei/api');", 'a.cjs', ['X.require used as a value (line 2)']],
+      ["function f(o) { const r = o.require; return r.call(o, '@kanei/api'); }\nf(module);", 'a.cjs', ['X.require used as a value (line 1)']],
+      ["export function get(m) { const require = m.require.bind(m); return require; }\nget(module)('@kanei/api');", 'a.js',
+        ['X.require used as a value (line 1)']],
+      ["const pick = (o) => o.require;\npick(module).call(module, '@kanei/api');", 'a.cjs', ['X.require used as a value (line 1)']],
+      ['export function f(o: { require: (n: string) => unknown }) { return o.require; }', 'a.ts', ['X.require used as a value (line 1)']],
+      ['export function f(o: { require(n: string): unknown }) { return o.require; }', 'a.ts', ['X.require used as a value (line 1)']],
+      ['export function f(o: { require?: boolean | Function }) { return o.require; }', 'a.ts', ['X.require used as a value (line 1)']],
+      ['export function f(o: any) { return o.require; }', 'a.ts', ['X.require used as a value (line 1)']],
+      ['interface Options { require?: boolean }\nexport function f(o: Options) { return o.require; }', 'a.ts', ['X.require used as a value (line 2)']],
+      ['let o = { require: true };\nexport const r = o.require;', 'a.ts', ['X.require used as a value (line 2)']],
+      ['const o = { require: true, ...module };\nexport const r = o.require;', 'a.js', ['X.require used as a value (line 2)']],
+      ["const o = { require: true, ['__proto__']: module };\nexport const r = o.require;", 'a.js', ['X.require used as a value (line 2)']],
+      ['const o = { require: module.require };\nexport const r = o.require;', 'a.js',
+        ['X.require used as a value (line 1)', 'X.require used as a value (line 2)']],
+      ['export function f(o: { _load: (n: string) => unknown }) { const l = o._load; return l; }', 'a.ts', ['X._load used as a value (line 1)']],
+      ['export function f(o) { return o._load; }', 'a.js', ['X._load used as a value (line 1)']]
+    ];
+    for (const [line, kind, hits] of lowTwo) expect(appImportsIn(line, names, kind), line).toEqual(hits);
+
+    // Low-3 (dn1, dn2): the key handed to a call, whatever the call.
+    const lowThree: [string, string, string[]][] = [
+      ["const r = Reflect.get(module, 'require');\nr.call(module, '@kanei/api');", 'a.cjs', ["'require' handed to a call (line 1)"]],
+      ["const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(module), 'require');\nd.value.call(module, '@kanei/api');", 'a.cjs',
+        ["'require' handed to a call (line 1)"]],
+      ["const l = Reflect.get(Module, '_load');", 'a.js', ["'_load' handed to a call (line 1)"]],
+      ['const c = Reflect.get(nodeModule, "createRequire");', 'a.mjs', ["'createRequire' handed to a call (line 1)"]],
+      ['const r = Reflect.get(module, `require`);', 'a.js', ["'require' handed to a call (line 1)"]],
+      ["const r = new Accessor(module, ('require'));", 'a.js', ["'require' handed to a call (line 1)"]]
+    ];
+    for (const [line, kind, hits] of lowThree) expect(appImportsIn(line, names, kind), line).toEqual(hits);
+
+    // Low-4 (fp1, fp2) and the options objects of Low-2: no hit. The words inside strings and comments never count.
+    const notHits: [string, string][] = [
+      ['export const d = import.meta.dirname;', 'a.mjs'],
+      ['export const f = import.meta.filename;', 'a.mjs'],
+      ['export function go(o: { _load?: () => void }) { const f = o._load; return f; }', 'a.ts'],
+      ['const options = { _load: false };\nexport const l = options._load;', 'a.ts'],
+      ["export function flag(o: { require?: boolean | 'always' | null }) { return o.require ?? false; }", 'a.ts'],
+      ["export const s = \"Reflect.get(module, 'require')\";\n// Reflect.get(module, 'require')\nexport const k = 'require';", 'a.js'],
+      ["export const n = String('required');\nexport const o = { require: 'x' };", 'a.js']
+    ];
+    for (const [line, kind] of notHits) expect(appImportsIn(line, names, kind), line).toEqual([]);
+
+    // The other reads of import.meta stay hits.
+    const metaHits: [string, string, string[]][] = [
+      ['export const m = import.meta.main;', 'a.mjs', ['import.meta used as a value (line 1)']],
+      ["export const d = import.meta['dir' + 'name'];", 'a.mjs', ['import.meta used as a value (line 1)']],
+      ['export const r = import.meta.require;', 'a.mjs', ['X.require used as a value (line 1)', 'import.meta used as a value (line 1)']]
+    ];
+    for (const [line, kind, hits] of metaHits) expect(appImportsIn(line, names, kind), line).toEqual(hits);
+  });
+
   it('p7/sigterm10: each file kind is parsed as its own kind (.ts takes <T>casts, .tsx and .jsx take JSX)', async () => {
     const names = await appWorkspaceNames();
     const cast = "const v = <string>raw; import { x } from '@kanei/api';";
@@ -367,6 +427,13 @@ async function appWorkspaceNames(): Promise<string[]> {
  * and does not hold a createRequire(…) result), or `o.require` read on a parameter `o` or on a local whose value is an
  * object literal. A call of such a local `require('…')` is still read and judged by its name, and `X.require` on anything
  * else (`module`, `globalThis`, `const g = globalThis`) is still a hit.
+ * p7/sigterm13 (p7-sigterm12-accept Low-2): that `o.require` exclusion was too wide — `module` handed to an untyped parameter or
+ * put in `{ __proto__: module }` and read with `.bind` passed. It now holds only for an options object (see isOptionsObject): a
+ * parameter typed with a type literal whose `require` is of an inert type (`{ require?: boolean }`), or a `const` object
+ * literal without `__proto__`, spread or computed key that holds `require` as an inert literal. Low-3: the key 'require',
+ * '_load' or 'createRequire' handed as an argument to any call or `new` is a hit (`Reflect.get(module, 'require')`, a property
+ * descriptor of it). Low-4: `import.meta.dirname` and `import.meta.filename` are read like `.url`, and `o._load` read off an
+ * options object (the same rule; a `_load` that is a function without parameters counts as inert there) is no hit.
  */
 function appImportsIn(text: string, names: string[], fileName = 'inline.tsx'): string[] {
   const file = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, scriptKindOf(fileName));
@@ -477,6 +544,14 @@ function appImportsIn(text: string, names: string[], fileName = 'inline.tsx'): s
         problems.push(`computed destructured key (line ${lineOf(node)})`);
       }
     }
+    // p7/sigterm13 (p7-sigterm12-accept Low-3): the key 'require', '_load' or 'createRequire' handed to any call or `new`
+    // (`Reflect.get(module, 'require')`, `Object.getOwnPropertyDescriptor(…, 'require')`) is a hit (strict; packages/ has none).
+    if (ts.isStringLiteralLike(node) && LOAD_KEYS.has(node.text)) {
+      const holder = outer(node).parent;
+      if ((ts.isCallExpression(holder) || ts.isNewExpression(holder)) && (holder.arguments ?? []).some(argument => argument === outer(node))) {
+        problems.push(`'${node.text}' handed to a call (line ${lineOf(node)})`);
+      }
+    }
     // p7/sigterm11 (e): a require (or createRequire) reference that the reads above do not consume is a hit.
     const used = valueUseOf(node);
     if (used !== undefined) problems.push(`${used} used as a value (line ${lineOf(node)})`);
@@ -577,22 +652,70 @@ function appImportsIn(text: string, names: string[], fileName = 'inline.tsx'): s
     return declaration !== undefined && !file.isDeclarationFile && ts.findAncestor(declaration, candidate =>
       ts.canHaveModifiers(candidate) && (ts.getModifiers(candidate) ?? []).some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword)) === undefined;
   }
-  /** p7/sigterm12 (Low-3): `o` of `o.require` is a parameter, or a local whose value is an object literal. */
-  function isPlainObjectLocal(base: ts.Expression): boolean {
+  /** p7/sigterm13: a type that holds no function — boolean, string, number, bigint, undefined, a literal, or a union of them. */
+  function isInertType(type: ts.TypeNode): boolean {
+    if (type.kind === ts.SyntaxKind.BooleanKeyword || type.kind === ts.SyntaxKind.StringKeyword || type.kind === ts.SyntaxKind.NumberKeyword ||
+      type.kind === ts.SyntaxKind.BigIntKeyword || type.kind === ts.SyntaxKind.UndefinedKeyword || ts.isLiteralTypeNode(type)) return true;
+    if (ts.isParenthesizedTypeNode(type)) return isInertType(type.type);
+    return ts.isUnionTypeNode(type) && type.types.every(isInertType);
+  }
+  /** p7/sigterm13: a value that is no function — a string, number, bigint, true, false, null or undefined literal. */
+  function isInertValue(expression: ts.Expression): boolean {
+    const value = bare(expression);
+    return ts.isStringLiteralLike(value) || ts.isNumericLiteral(value) || ts.isBigIntLiteral(value) || value.kind === ts.SyntaxKind.TrueKeyword ||
+      value.kind === ts.SyntaxKind.FalseKeyword || value.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(value) && value.text === 'undefined') ||
+      (ts.isPrefixUnaryExpression(value) && ts.isNumericLiteral(value.operand));
+  }
+  /**
+   * p7/sigterm12 (Low-3), narrowed by p7/sigterm13 (p7-sigterm12-accept Low-2, Low-4): `o` of `o.require` / `o._load` is an
+   * options object, so reading that key is no load —
+   *  - a parameter with a type literal written on it whose `key` member is a property of an inert type (`{ require?: boolean }`);
+   *    for `_load` also a function type without parameters (`{ _load?: () => void }`), which can be given no module name;
+   *  - or a `const` whose value is an object literal with no `__proto__`, no spread and no computed key, holding `key` as an
+   *    inert literal (`{ require: true }`).
+   * A parameter without a type, with a type that is not a type literal (`any`, an interface) or with a function-typed `require`,
+   * and a literal with `__proto__: module`, are no options object: their `o.require` is still a hit.
+   */
+  function isOptionsObject(base: ts.Expression, key: 'require' | '_load'): boolean {
     if (!ts.isIdentifier(base)) return false;
     const declaration = localDeclarationOf(base);
     if (!isRealLocal(declaration)) return false;
-    if (ts.isParameter(declaration)) return true;
-    return ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name) && declaration.initializer !== undefined &&
-      ts.isObjectLiteralExpression(bare(declaration.initializer));
+    if (ts.isParameter(declaration)) {
+      if (!ts.isIdentifier(declaration.name) || declaration.dotDotDotToken !== undefined || declaration.type === undefined ||
+        !ts.isTypeLiteralNode(declaration.type)) return false;
+      if (declaration.type.members.some(member => member.name !== undefined && ts.isComputedPropertyName(member.name))) return false;
+      const members = declaration.type.members.filter(member => nameText(member.name) === key);
+      if (members.length !== 1) return false;
+      const member = members[0]!;
+      if (!ts.isPropertySignature(member) || member.type === undefined) return false;
+      return isInertType(member.type) || (key === '_load' && ts.isFunctionTypeNode(member.type) && member.type.parameters.length === 0);
+    }
+    if (!ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name) || declaration.initializer === undefined) return false;
+    const list = declaration.parent;
+    if (!ts.isVariableDeclarationList(list) || (list.flags & ts.NodeFlags.BlockScoped) !== ts.NodeFlags.Const) return false;
+    const literal = bare(declaration.initializer);
+    if (!ts.isObjectLiteralExpression(literal)) return false;
+    let holdsKey = false;
+    for (const property of literal.properties) {
+      if (ts.isSpreadAssignment(property) || property.name === undefined || ts.isComputedPropertyName(property.name)) return false;
+      const name = nameText(property.name);
+      if (name === '__proto__') return false;
+      if (name !== key) continue;
+      if (!ts.isPropertyAssignment(property) || !isInertValue(property.initializer)) return false;
+      holdsKey = true;
+    }
+    return holdsKey;
   }
-  /** p7/sigterm12 (Low-2): `import.meta.url`, and `import.meta.resolve` when it is called; any other read is a hit. */
+  /**
+   * p7/sigterm12 (Low-2): `import.meta.url`, and `import.meta.resolve` when it is called; any other read is a hit.
+   * p7/sigterm13 (p7-sigterm12-accept Low-4): `import.meta.dirname` and `import.meta.filename` (paths, Node 20.11+) are read too.
+   */
   function isAllowedMetaRead(meta: ts.MetaProperty): boolean {
     const wrapped = outer(meta);
     const parent = wrapped.parent;
     if (!isAccess(parent) || parent.expression !== wrapped) return false;
     const key = propertyKey(parent);
-    return key === 'url' || (key === 'resolve' && consumed(meta));
+    return key === 'url' || key === 'dirname' || key === 'filename' || (key === 'resolve' && consumed(meta));
   }
   function valueUseOf(node: ts.Node): string | undefined {
     if (ts.isIdentifier(node) && !isNamePosition(node)) {
@@ -604,9 +727,11 @@ function appImportsIn(text: string, names: string[], fileName = 'inline.tsx'): s
       }
       if (createRequireNames.has(node.text) && !isCallee(node)) return 'createRequire';
     } else if (isAccess(node) && propertyKey(node) === 'require' && !consumed(node)) {
-      if (isPlainObjectLocal(bare(node.expression))) return undefined;
+      if (isOptionsObject(bare(node.expression), 'require')) return undefined;
       return 'X.require';
     } else if (isAccess(node) && propertyKey(node) === '_load' && !isCallee(node)) {
+      // p7/sigterm13 (Low-4): the read of `_load` on an options object (same rule as `o.require`) is no load.
+      if (isOptionsObject(bare(node.expression), '_load')) return undefined;
       return 'X._load';
     } else if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword && node.name.text === 'meta' &&
       !isAllowedMetaRead(node)) {
