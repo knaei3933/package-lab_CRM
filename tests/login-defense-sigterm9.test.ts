@@ -70,7 +70,7 @@ describe('a session needs the password check and the account check (p7/sigterm9,
     empty: `defense9_empty_${suffix}`
   };
   const malformedStored = {
-    prefixed: 'plain:legacy-sigterm15-not-a-real-password',
+    prefixed: `plain:${PASSWORD}`,
     raw: PASSWORD,
     empty: ''
   };
