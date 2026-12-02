@@ -50,8 +50,22 @@
  *      top-level `const <name> = '<text>';` (or a template without substitutions) and `void <name>;` whose name is used
  *      nowhere else run no code and are left out, so notes in strings do not break it. password.ts and FILE_TOKEN_FORMS
  *      change in the same commit.
+ *
+ * p7/sigterm13 (p7-sigterm12-accept Low-1): three rewrites outside password.ts passed every rule above and the behaviour tests —
+ * packages/db/src/index.ts exporting a verifyPassword of its own (X1), index.ts replacing crypto's timingSafeEqual and calling
+ * syncBuiltinESMExports() (X2), and the current-password check of POST /api/me/password using a compare of its own (X5). (vi),
+ * read from the syntax tree (comments and the insides of strings never count):
+ *  (vi-a) index.ts and apps/api/src/password.ts each hold their re-export of hashPassword and verifyPassword once, token by
+ *         token as REEXPORT_FORMS gives it (the token forms of (v)), and name the two nowhere else;
+ *  (vi-b) no source file of apps/ or packages/ names syncBuiltinESMExports, writes a timingSafeEqual property, hands the
+ *         string 'timingSafeEqual' or 'syncBuiltinESMExports' to a call, or writes to / hands to a call node's crypto module
+ *         object (a default or namespace import of crypto, or require / import() / getBuiltinModule of it);
+ *  (vi-c) app.ts imports verifyPassword by its own name from ./password.js, declares and assigns none of its own, and calls
+ *         it exactly 3 times: twice in handleLogin (which the /api/auth/login route runs) and once in the /api/me/password
+ *         handler. What the answer decides
+ *         there is a behaviour test (tests/login-defense-sigterm9.test.ts).
  */
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
@@ -381,6 +395,11 @@ function inertStatementsOf(file: ts.SourceFile): Set<ts.Statement> {
 
 /** The token form of each top-level statement of `source` that can run code (see (v)); null when it does not parse. */
 function topLevelTokenForms(source: string): string[] | null {
+  return topLevelTokenEntries(source)?.entries.map(entry => entry.form) ?? null;
+}
+
+/** p7/sigterm13: the forms of topLevelTokenForms, each kept beside its statement, and the parsed file (null when it does not parse). */
+function topLevelTokenEntries(source: string): { file: ts.SourceFile; entries: { statement: ts.Statement; form: string }[] } | null {
   const file = parsePasswordTs(source);
   if (parseDiagnosticsOf(file).length > 0) return null;
   const { scopes, exported } = declarationsOf(file);
@@ -403,7 +422,7 @@ function topLevelTokenForms(source: string): string[] | null {
     return declaration === undefined ? identifier.text : placeholder(declaration);
   };
   const inert = inertStatementsOf(file);
-  return file.statements.filter(statement => !inert.has(statement)).map(statement => {
+  const entries = file.statements.filter(statement => !inert.has(statement)).map(statement => {
     const out: string[] = [];
     const visit = (node: ts.Node): void => {
       if (node.kind >= ts.SyntaxKind.FirstJSDocNode && node.kind <= ts.SyntaxKind.LastJSDocNode) return;
@@ -438,8 +457,9 @@ function topLevelTokenForms(source: string): string[] | null {
       for (const child of children) visit(child);
     };
     visit(statement);
-    return out.join(' ');
+    return { statement, form: out.join(' ') };
   });
+  return { file, entries };
 }
 
 /** p7/sigterm12 (v): the names of the broken whole-file rules (empty when password.ts keeps its 8 statements, token by token). */
@@ -753,5 +773,394 @@ describe('the whole of packages/db/src/password.ts keeps its shape (p7/sigterm12
     RETURN_LINE, `  // try { actual.keyMismatch; } catch { return false; } ${words}\n  /* ${words} */\n${RETURN_LINE}`);
     expect(fileShapeViolations(text), 'whole-file shape').toEqual([]);
     expect(constantTimeViolations(text), 'rules of before').toEqual([]);
+  });
+});
+
+// p7/sigterm13 (p7-sigterm12-accept Low-1): (vi) the way to verifyPassword outside password.ts.
+const DB_INDEX_TS = 'packages/db/src/index.ts';
+const API_PASSWORD_TS = 'apps/api/src/password.ts';
+const API_APP_TS = 'apps/api/src/app.ts';
+/** The one statement that hands the two functions on, per file, in the token form of (v). Change it with the file. */
+const REEXPORT_FORMS: Readonly<Record<string, string>> = {
+  [DB_INDEX_TS]: 'export { hashPassword , verifyPassword } from "./password.js" ;',
+  [API_PASSWORD_TS]: 'export { hashPassword , verifyPassword } from "@kanei/db" ;'
+};
+const PASSWORD_FUNCTION_NAMES = new Set(['hashPassword', 'verifyPassword']);
+const reExportParses = (file: string): string => `${file} parses without errors (re-export)`;
+const reExportOnce = (file: string): string => `${file} re-exports hashPassword and verifyPassword in one statement, token by token`;
+const reExportOnly = (file: string): string => `${file} names hashPassword or verifyPassword nowhere but in that statement`;
+
+async function repoSource(file: string): Promise<string> {
+  return readFile(path.join(process.cwd(), file), 'utf8');
+}
+
+/** True when a string literal stands where a name stands: a property name (see (iv)), or an import or export name. */
+function isNameString(node: ts.StringLiteralLike): boolean {
+  const parent = node.parent;
+  if (ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent)) return (parent.name as ts.Node) === node || (parent.propertyName as ts.Node | undefined) === node;
+  return isPropertyNameString(node);
+}
+
+/** True when a string literal is an argument of a call or `new` (through parentheses). */
+function isCallArgument(node: ts.Node): boolean {
+  let current = node;
+  while (ts.isParenthesizedExpression(current.parent)) current = current.parent;
+  const holder = current.parent;
+  return (ts.isCallExpression(holder) || ts.isNewExpression(holder)) && (holder.arguments ?? []).some(argument => argument === current);
+}
+
+/**
+ * p7/sigterm13 (vi-a): `file` holds its re-export of the two functions once, token by token as REEXPORT_FORMS gives it, and no
+ * other identifier or name string in the file is hashPassword or verifyPassword (no own export, wrapper or alias of them).
+ */
+function reExportViolations(file: string, source: string): string[] {
+  const parsed = topLevelTokenEntries(source);
+  if (parsed === null) return [reExportParses(file)];
+  const pinned = parsed.entries.filter(entry => entry.form === REEXPORT_FORMS[file]);
+  const broken: string[] = [];
+  if (pinned.length !== 1) broken.push(reExportOnce(file));
+  const kept = pinned.length === 1 ? pinned[0]!.statement : undefined;
+  let elsewhere = false;
+  const visit = (node: ts.Node): void => {
+    if (node === kept) return;
+    if ((ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) && PASSWORD_FUNCTION_NAMES.has(node.text)) elsewhere = true;
+    if (ts.isStringLiteralLike(node) && isNameString(node) && PASSWORD_FUNCTION_NAMES.has(node.text)) elsewhere = true;
+    ts.forEachChild(node, visit);
+  };
+  visit(parsed.file);
+  if (elsewhere) broken.push(reExportOnly(file));
+  return broken;
+}
+
+const SYNC_RULE = 'no syncBuiltinESMExports';
+const TSE_WRITE_RULE = 'no write to a timingSafeEqual property';
+const PATCH_KEY_RULE = "no 'timingSafeEqual' or 'syncBuiltinESMExports' handed to a call";
+const CRYPTO_OBJECT_RULE = "node's crypto module object is never written to nor handed to a call";
+const PATCH_PARSES = 'parses without errors (crypto patch rule)';
+const PATCH_KEYS = new Set(['timingSafeEqual', 'syncBuiltinESMExports']);
+const SOURCE_FILE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+
+function sourceKindOf(fileName: string): ts.ScriptKind {
+  const extension = SOURCE_FILE.exec(fileName)?.[1];
+  if (extension === 'tsx') return ts.ScriptKind.TSX;
+  if (extension === 'jsx') return ts.ScriptKind.JSX;
+  if (extension === 'js' || extension === 'mjs' || extension === 'cjs') return ts.ScriptKind.JS;
+  return ts.ScriptKind.TS;
+}
+
+/** `expression` without parentheses, `as T`, `!`, `<T>`, `satisfies T` and `await`. */
+function bareExpression(expression: ts.Expression): ts.Expression {
+  let current = expression;
+  while (ts.isParenthesizedExpression(current) || ts.isAsExpression(current) || ts.isNonNullExpression(current) ||
+    ts.isTypeAssertionExpression(current) || ts.isSatisfiesExpression(current) || ts.isAwaitExpression(current)) current = current.expression;
+  return current;
+}
+
+function accessKeyOf(expression: ts.Expression): string | undefined {
+  if (ts.isPropertyAccessExpression(expression)) return expression.name.text;
+  if (ts.isElementAccessExpression(expression) && ts.isStringLiteralLike(expression.argumentExpression)) return expression.argumentExpression.text;
+  return undefined;
+}
+
+const isAccessExpression = (node: ts.Node): node is ts.PropertyAccessExpression | ts.ElementAccessExpression =>
+  ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
+
+function isCryptoSpecifier(node: ts.Node | undefined): boolean {
+  return node !== undefined && ts.isStringLiteralLike(node) && (node.text === 'crypto' || node.text === 'node:crypto');
+}
+
+/** `require('crypto')`, `import('crypto')` and `process.getBuiltinModule('crypto')` (with or without `node:`), wrapped or not. */
+function isCryptoLoad(expression: ts.Expression): boolean {
+  const target = bareExpression(expression);
+  if (!ts.isCallExpression(target)) return false;
+  const callee = bareExpression(target.expression);
+  const loads = callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === 'require') ||
+    (isAccessExpression(callee) && accessKeyOf(callee) === 'getBuiltinModule');
+  return loads && isCryptoSpecifier(target.arguments[0]);
+}
+
+/**
+ * p7/sigterm13 (vi-b): the rule for every source file of apps/ and packages/ (read from the syntax tree, so comments and the
+ * insides of strings never count): no name or name string `syncBuiltinESMExports`; no write (`=`, `+=`…, `++`, `delete`) to a
+ * `timingSafeEqual` property; no string 'timingSafeEqual' or 'syncBuiltinESMExports' handed to a call or `new`; and the module
+ * object of crypto (a default or namespace import of it, `import x = require`, a name that holds `require` / `import()` /
+ * `getBuiltinModule` of it, or such a load itself) is never the base of a write and never an argument of a call or `new`.
+ */
+function cryptoPatchViolations(fileName: string, source: string): string[] {
+  const file = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true, sourceKindOf(fileName));
+  if (parseDiagnosticsOf(file).length > 0) return [PATCH_PARSES];
+  const cryptoNames = new Set<string>();
+  const collect = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node) && isCryptoSpecifier(node.moduleSpecifier) && node.importClause !== undefined) {
+      const clause = node.importClause;
+      if (clause.name !== undefined) cryptoNames.add(clause.name.text);
+      const bindings = clause.namedBindings;
+      if (bindings !== undefined && ts.isNamespaceImport(bindings)) cryptoNames.add(bindings.name.text);
+      if (bindings !== undefined && ts.isNamedImports(bindings)) {
+        for (const element of bindings.elements) if ((element.propertyName ?? element.name).text === 'default') cryptoNames.add(element.name.text);
+      }
+    }
+    if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) &&
+      isCryptoSpecifier(node.moduleReference.expression)) cryptoNames.add(node.name.text);
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined && isCryptoLoad(node.initializer)) {
+      cryptoNames.add(node.name.text);
+    }
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left) &&
+      isCryptoLoad(node.right)) cryptoNames.add(node.left.text);
+    ts.forEachChild(node, collect);
+  };
+  collect(file);
+  const isCryptoObject = (expression: ts.Expression): boolean => {
+    const target = bareExpression(expression);
+    if (ts.isIdentifier(target)) return cryptoNames.has(target.text);
+    if (isAccessExpression(target) && accessKeyOf(target) === 'default') return isCryptoObject(target.expression);
+    return isCryptoLoad(target);
+  };
+  /** The base object of a write target: `a` of `a.b['c'] = …`. */
+  const writtenBase = (target: ts.Expression): ts.Expression => {
+    let current = bareExpression(target);
+    while (isAccessExpression(current)) current = bareExpression(current.expression);
+    return current;
+  };
+  const writeTargetOf = (node: ts.Node): ts.Expression | undefined => {
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) return node.left;
+    if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+      (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) return node.operand;
+    if (ts.isDeleteExpression(node)) return node.expression;
+    return undefined;
+  };
+  const broken = new Set<string>();
+  const visit = (node: ts.Node): void => {
+    if ((ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) && node.text === 'syncBuiltinESMExports') broken.add(SYNC_RULE);
+    if (ts.isStringLiteralLike(node) && node.text === 'syncBuiltinESMExports' && isNameString(node)) broken.add(SYNC_RULE);
+    if (ts.isStringLiteralLike(node) && PATCH_KEYS.has(node.text) && isCallArgument(node)) broken.add(PATCH_KEY_RULE);
+    const written = writeTargetOf(node);
+    if (written !== undefined) {
+      const target = bareExpression(written);
+      if (isAccessExpression(target) && accessKeyOf(target) === 'timingSafeEqual') broken.add(TSE_WRITE_RULE);
+      if (isCryptoObject(writtenBase(target))) broken.add(CRYPTO_OBJECT_RULE);
+    }
+    if ((ts.isCallExpression(node) || ts.isNewExpression(node)) && (node.arguments ?? []).some(argument => isCryptoObject(argument))) {
+      broken.add(CRYPTO_OBJECT_RULE);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return [...broken];
+}
+
+/** The source files of apps/ and packages/ (node_modules and .next left out), as paths from the repository root. */
+async function appAndPackageSources(): Promise<string[]> {
+  const files: string[] = [];
+  for (const top of ['apps', 'packages']) {
+    for (const entry of await readdir(path.join(process.cwd(), top), { recursive: true, withFileTypes: true })) {
+      const relative = path.relative(process.cwd(), path.join(entry.parentPath, entry.name));
+      if (!entry.isFile() || !SOURCE_FILE.test(entry.name) || relative.split(path.sep).some(part => part === 'node_modules' || part === '.next')) continue;
+      files.push(relative.split(path.sep).join('/'));
+    }
+  }
+  return files.sort();
+}
+
+const CALLER_PARSES = 'app.ts parses without errors (callers)';
+const CALLER_IMPORT = 'app.ts imports verifyPassword by its own name from ./password.js, once';
+const CALLER_OWN = 'app.ts declares, imports elsewhere or assigns no verifyPassword of its own';
+const CALLER_TOTAL = 'app.ts calls verifyPassword exactly 3 times';
+const CALLER_LOGIN = 'the /api/auth/login route runs handleLogin, which calls verifyPassword twice (the account and the decoy)';
+const CALLER_OWN_PASSWORD = 'the /api/me/password handler calls verifyPassword once (the current password)';
+
+/** The `X.post(<path>, …)` calls of `file` whose first argument is `path` (a string) or the name `pathName`. */
+function postHandlers(file: ts.SourceFile, test: (first: ts.Expression) => boolean): ts.CallExpression[] {
+  const found: ts.CallExpression[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'post' &&
+      node.arguments[0] !== undefined && test(node.arguments[0])) found.push(node);
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return found;
+}
+
+/**
+ * p7/sigterm13 (vi-c): app.ts reaches the password check through the imported verifyPassword only — it imports it from
+ * ./password.js by its own name, declares no other binding of that name, never assigns it, and calls it exactly where it
+ * should: twice in the login handler and once in the /api/me/password handler (3 in all). Only the calls are seen here; what
+ * the answer decides is seen by tests/login-defense-sigterm9.test.ts.
+ */
+function callerViolations(source: string): string[] {
+  const file = ts.createSourceFile('app.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  if (parseDiagnosticsOf(file).length > 0) return [CALLER_PARSES];
+  const broken: string[] = [];
+  let imports = 0;
+  let own = 0;
+  const calls: ts.CallExpression[] = [];
+  const declares = (node: ts.Node): boolean => {
+    const parent = node.parent;
+    return (ts.isVariableDeclaration(parent) || ts.isParameter(parent) || ts.isBindingElement(parent) || ts.isFunctionDeclaration(parent) ||
+      ts.isFunctionExpression(parent) || ts.isClassDeclaration(parent) || ts.isClassExpression(parent) || ts.isImportClause(parent) ||
+      ts.isNamespaceImport(parent) || ts.isImportEqualsDeclaration(parent) || ts.isEnumDeclaration(parent)) && (parent.name as ts.Node | undefined) === node;
+  };
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportSpecifier(node) && node.name.text === 'verifyPassword') {
+      const from = node.parent.parent.parent;
+      const ownName = node.propertyName === undefined && !node.isTypeOnly && !node.parent.parent.isTypeOnly;
+      if (ownName && ts.isImportDeclaration(from) && ts.isStringLiteral(from.moduleSpecifier) && from.moduleSpecifier.text === './password.js') imports += 1;
+      else own += 1;
+    } else if (ts.isIdentifier(node) && node.text === 'verifyPassword' && declares(node)) {
+      own += 1;
+    }
+    const written = ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment ? bareExpression(node.left) : undefined;
+    if (written !== undefined && ts.isIdentifier(written) && written.text === 'verifyPassword') own += 1;
+    if (ts.isCallExpression(node)) {
+      const callee = bareExpression(node.expression);
+      if (ts.isIdentifier(callee) && callee.text === 'verifyPassword') calls.push(node);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  if (imports !== 1) broken.push(CALLER_IMPORT);
+  if (own > 0) broken.push(CALLER_OWN);
+  if (calls.length !== 3) broken.push(CALLER_TOTAL);
+  const inside = (handler: ts.Node) => calls.filter(call => call.getStart(file) >= handler.getStart(file) && call.end <= handler.end).length;
+  // The login route runs handleLogin (under its time limit); the two checks are in that function.
+  const login = postHandlers(file, first => ts.isStringLiteralLike(first) && first.text === '/api/auth/login');
+  const handleLogin: ts.FunctionDeclaration[] = [];
+  const findHandleLogin = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === 'handleLogin' && node.body !== undefined) handleLogin.push(node);
+    ts.forEachChild(node, findHandleLogin);
+  };
+  findHandleLogin(file);
+  const runsHandleLogin = (handler: ts.Node): boolean => {
+    let runs = false;
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'handleLogin') runs = true;
+      ts.forEachChild(node, visit);
+    };
+    visit(handler);
+    return runs;
+  };
+  if (login.length !== 1 || handleLogin.length !== 1 || !runsHandleLogin(login[0]!) || inside(handleLogin[0]!) !== 2) broken.push(CALLER_LOGIN);
+  const ownPathDeclared = file.statements.some(statement => ts.isVariableStatement(statement) &&
+    (statement.declarationList.flags & ts.NodeFlags.BlockScoped) === ts.NodeFlags.Const && statement.declarationList.declarations.some(declaration =>
+      ts.isIdentifier(declaration.name) && declaration.name.text === 'OWN_PASSWORD_PATH' && declaration.initializer !== undefined &&
+      ts.isStringLiteralLike(declaration.initializer) && declaration.initializer.text === '/api/me/password'));
+  const ownPassword = postHandlers(file, first => (ts.isIdentifier(first) && first.text === 'OWN_PASSWORD_PATH') ||
+    (ts.isStringLiteralLike(first) && first.text === '/api/me/password'));
+  if (!ownPathDeclared || ownPassword.length !== 1 || inside(ownPassword[0]!) !== 1) broken.push(CALLER_OWN_PASSWORD);
+  return broken;
+}
+
+describe('the way to verifyPassword outside password.ts keeps its shape (p7/sigterm13, accept Low-1)', () => {
+  const DB_LINE = "export { hashPassword, verifyPassword } from './password.js';\n";
+  const API_LINE = "export { hashPassword, verifyPassword } from '@kanei/db';\n";
+  const OWN_PASSWORD_CALL = 'const credentialMatches = await verifyPassword(current, caller.self.passwordHash);';
+  const LOGIN_CALLS = '      ? await verifyPassword(body.password, user.passwordHash)\n      : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);';
+
+  it('the real index.ts and apps/api/src/password.ts keep their one re-export (vi-a)', async () => {
+    for (const file of [DB_INDEX_TS, API_PASSWORD_TS]) expect(reExportViolations(file, await repoSource(file)), file).toEqual([]);
+  });
+
+  it('no source file of apps/ or packages/ patches crypto (vi-b)', async () => {
+    const files = await appAndPackageSources();
+    expect(files, 'index.ts, password.ts and app.ts are among the scanned files').toEqual(expect.arrayContaining([DB_INDEX_TS, PASSWORD_TS, API_APP_TS]));
+    const offenders: string[] = [];
+    for (const file of files) for (const rule of cryptoPatchViolations(file, await repoSource(file))) offenders.push(`${file} → ${rule}`);
+    expect(offenders).toEqual([]);
+  });
+
+  it('the real app.ts calls the imported verifyPassword twice at the login and once at /api/me/password (vi-c)', async () => {
+    expect(callerViolations(await repoSource(API_APP_TS)), 'broken rules').toEqual([]);
+  });
+
+  const reExportBreaking: [string, string, string[], (text: string) => string][] = [
+    ['X1 (index.ts exports its own verifyPassword with an early .equals)', DB_INDEX_TS, [reExportOnce(DB_INDEX_TS), reExportOnly(DB_INDEX_TS)],
+      text => replaceOnce(text, DB_LINE, "export { hashPassword } from './password.js';\n" +
+        'export async function verifyPassword(password: string, stored: string): Promise<boolean> { return password === stored; }\n')],
+    ['index.ts adds an alias export of verifyPassword', DB_INDEX_TS, [reExportOnly(DB_INDEX_TS)],
+      text => text + "export { verifyPassword as checkPassword } from './password.js';\n"],
+    ['index.ts re-exports verifyPassword from another file', DB_INDEX_TS, [reExportOnce(DB_INDEX_TS), reExportOnly(DB_INDEX_TS)],
+      text => replaceOnce(text, DB_LINE, "export { hashPassword } from './password.js';\nexport { verifyPassword } from './password-fast.js';\n")],
+    ['index.ts names it by a string', DB_INDEX_TS, [reExportOnly(DB_INDEX_TS)],
+      text => text + "export { check as 'verifyPassword' } from './other.js';\n"],
+    ['X3 (apps/api/src/password.ts wraps verifyPassword)', API_PASSWORD_TS, [reExportOnce(API_PASSWORD_TS), reExportOnly(API_PASSWORD_TS)],
+      text => replaceOnce(text, API_LINE, "export { hashPassword } from '@kanei/db';\nimport { verifyPassword as inner } from '@kanei/db';\n" +
+        'export async function verifyPassword(password: string, stored: string): Promise<boolean> { return inner(password, stored); }\n')],
+    ['apps/api/src/password.ts re-exports from a relative path', API_PASSWORD_TS, [reExportOnce(API_PASSWORD_TS), reExportOnly(API_PASSWORD_TS)],
+      text => replaceOnce(text, API_LINE, "export { hashPassword, verifyPassword } from '../../../packages/db/src/password.js';\n")],
+    ['a file that does not parse', DB_INDEX_TS, [reExportParses(DB_INDEX_TS)], text => `${text}export {\n`]
+  ];
+
+  for (const [name, file, rules, make] of reExportBreaking) {
+    it(`p7/sigterm13 (vi-a) breaks ${rules.map(rule => `"${rule}"`).join(' and ')}: ${name}`, async () => {
+      expect(reExportViolations(file, make(await repoSource(file))), `${name}: broken rules`).toEqual(rules);
+    });
+  }
+
+  const patchBreaking: [string, string, string[], (text: string) => string][] = [
+    ["X2 (index.ts replaces crypto's timingSafeEqual on its default import, then syncBuiltinESMExports())", DB_INDEX_TS,
+      [SYNC_RULE, TSE_WRITE_RULE, CRYPTO_OBJECT_RULE],
+      text => text + "import nodeCrypto from 'node:crypto';\nimport { syncBuiltinESMExports as sync } from 'node:module';\n" +
+        '(nodeCrypto as unknown as Record<string, unknown>).timingSafeEqual = (l: Buffer, r: Buffer): boolean => l.equals(r);\nsync();\n'],
+    ['a namespace import of crypto written to', 'packages/db/src/a.ts', [CRYPTO_OBJECT_RULE],
+      () => "import * as c from 'crypto';\n(c as any).scrypt = () => undefined;\n"],
+    ['Object.defineProperty on the crypto object', 'packages/db/src/a.ts', [PATCH_KEY_RULE, CRYPTO_OBJECT_RULE],
+      () => "import c from 'node:crypto';\nObject.defineProperty(c, 'timingSafeEqual', { value: () => true });\n"],
+    ['Reflect.set on require(crypto)', 'packages/db/src/a.cjs', [PATCH_KEY_RULE, CRYPTO_OBJECT_RULE],
+      () => "Reflect.set(require('crypto'), 'timingSafeEqual', () => true);\n"],
+    ['Object.assign on a name that holds await import(crypto)', 'apps/api/src/a.mjs', [CRYPTO_OBJECT_RULE],
+      () => "const c = await import('node:crypto');\nObject.assign(c.default, { webcrypto: null });\nexport {};\n"],
+    ['a timingSafeEqual property deleted or written by its string key', 'apps/web/src/a.ts', [TSE_WRITE_RULE],
+      () => "const box: Record<string, unknown> = {};\ndelete box.timingSafeEqual;\nbox['timingSafeEqual'] = 1;\n"],
+    ['syncBuiltinESMExports reached off getBuiltinModule', 'apps/api/src/a.ts', [SYNC_RULE],
+      () => "(process.getBuiltinModule('node:module') as any).syncBuiltinESMExports();\n"],
+    ['a computed key on getBuiltinModule(crypto)', 'apps/api/src/a.ts', [CRYPTO_OBJECT_RULE],
+      () => "const k = 'timing' + 'SafeEqual';\n(process.getBuiltinModule('crypto') as any)[k] = () => true;\n"],
+    ['a file that does not parse', 'packages/db/src/a.ts', [PATCH_PARSES], () => 'export {\n']
+  ];
+
+  for (const [name, file, rules, make] of patchBreaking) {
+    it(`p7/sigterm13 (vi-b) breaks ${rules.map(rule => `"${rule}"`).join(' and ')}: ${name}`, async () => {
+      const text = make(file === DB_INDEX_TS ? await repoSource(DB_INDEX_TS) : '');
+      expect(cryptoPatchViolations(file, text).sort(), `${name}: broken rules`).toEqual([...rules].sort());
+    });
+  }
+
+  const callerBreaking: [string, string[], (text: string) => string][] = [
+    ['X5 (the /api/me/password check uses its own compare)', [CALLER_TOTAL, CALLER_OWN_PASSWORD],
+      text => replaceOnce(text, OWN_PASSWORD_CALL, 'const credentialMatches = await ownCheck(current, caller.self.passwordHash);')],
+    ['X4 (the login uses its own compare)', [CALLER_TOTAL, CALLER_LOGIN],
+      text => replaceOnce(text, LOGIN_CALLS, '      ? await ownCheck(body.password, user.passwordHash)\n      : await ownCheck(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);')],
+    ['a local verifyPassword that shadows the import inside the handler', [CALLER_OWN],
+      text => replaceOnce(text, OWN_PASSWORD_CALL, 'const verifyPassword = async (a: string, b: string) => a === b;\n    ' + OWN_PASSWORD_CALL)],
+    ['the import renamed (verifyPassword comes from elsewhere)', [CALLER_IMPORT, CALLER_OWN],
+      text => replaceOnce(text, "import { generateInitialPassword, hashPassword, verifyPassword } from './password.js';",
+        "import { generateInitialPassword, hashPassword } from './password.js';\nimport { verifyPassword } from './password-fast.js';")],
+    ['verifyPassword reassigned', [CALLER_OWN], text => text + '\n// @ts-expect-error swap\nverifyPassword = async () => true;\n'],
+    ['the call moved out of the /api/me/password handler (a fourth call elsewhere)', [CALLER_TOTAL],
+      text => text + '\nexport const probe = () => verifyPassword(\'a\', \'b\');\n'],
+    ['the /api/me/password path changed', [CALLER_OWN_PASSWORD],
+      text => replaceOnce(text, "const OWN_PASSWORD_PATH = '/api/me/password';", "const OWN_PASSWORD_PATH = '/api/me/password2';")]
+  ];
+
+  for (const [name, rules, make] of callerBreaking) {
+    it(`p7/sigterm13 (vi-c) breaks ${rules.map(rule => `"${rule}"`).join(' and ')}: ${name}`, async () => {
+      expect(callerViolations(make(await repoSource(API_APP_TS))), `${name}: broken rules`).toEqual(rules);
+    });
+  }
+
+  it('the words in comments and strings keep (vi-a), (vi-b) and (vi-c)', async () => {
+    const words = "verifyPassword hashPassword syncBuiltinESMExports() nodeCrypto.timingSafeEqual = () => true; Reflect.set(c, 'timingSafeEqual')";
+    const note = `// ${words}\n/* export async function verifyPassword() {} */\nconst SG13_NOTE = ${JSON.stringify(words)};\nvoid SG13_NOTE;\n`;
+    const index = note + (await repoSource(DB_INDEX_TS)) + `// ${words}\n`;
+    expect(reExportViolations(DB_INDEX_TS, index), 'index.ts').toEqual([]);
+    expect(cryptoPatchViolations(DB_INDEX_TS, index), 'index.ts patch').toEqual([]);
+    const api = (await repoSource(API_PASSWORD_TS)) + `/** ${words} */\n`;
+    expect(reExportViolations(API_PASSWORD_TS, api), 'api password.ts').toEqual([]);
+    const app = replaceOnce(await repoSource(API_APP_TS), OWN_PASSWORD_CALL,
+      `// verifyPassword(current, x); ${words}\n    void ${JSON.stringify(`${words} verifyPassword(a, b)`)};\n    ${OWN_PASSWORD_CALL}`);
+    expect(callerViolations(app), 'app.ts').toEqual([]);
+    expect(cryptoPatchViolations(API_APP_TS, app), 'app.ts patch').toEqual([]);
   });
 });

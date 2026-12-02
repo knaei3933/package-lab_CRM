@@ -7,6 +7,9 @@
  * The checks do not depend on time: verifyPassword (as app.ts imports it) is wrapped so a test can force it to answer true; it
  * still runs the real function once, and the wrapper counts the calls. Every assertion compares statuses, counts, booleans or
  * key names; no stored value, cookie value or hash reaches a test log.
+ *
+ * p7/sigterm13 (p7-sigterm12-accept Low-1, X5): the same counted wrapper now also shows that step 1 of POST /api/me/password
+ * checks the current password through this verifyPassword, once, and follows its answer.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -169,5 +172,46 @@ describe('a session needs the password check and the account check (p7/sigterm9,
     expect(result, 'active: sign in').toEqual({
       status: 201, code: undefined, cookieSet: true, newSessions: 1, newAuditRows: 0, verifyCalls: 1
     });
+  });
+
+  // p7/sigterm13 (p7-sigterm12-accept Low-1, X5): step 1 of POST /api/me/password checks the current password through the same
+  // verifyPassword as the login (the counted wrapper above), once, and its answer is what decides — forced true, a wrong
+  // current password is taken. A compare of its own in that handler passes no check here. The session cookie is kept in a
+  // variable only; every assertion compares statuses, codes, counts and booleans.
+  it('POST /api/me/password checks the current password through verifyPassword, once, and follows its answer (p7/sigterm13)', async () => {
+    control.forceTrue = false;
+    address += 1;
+    const signIn = await app.fetch(new Request('http://127.0.0.1:3081/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'http://127.0.0.1:3081' },
+      body: JSON.stringify({ username: names.active, password: PASSWORD })
+    }), { incoming: { socket: { remoteAddress: `192.0.2.${address}` } } });
+    expect(signIn.status, 'sign in for the change').toBe(201);
+    const session = /(?:^|[;,]\s*)kanei_mvp_session=([^;,\s]+)/.exec(signIn.headers.get('set-cookie') ?? '')?.[1];
+    expect(session !== undefined && session.length > 0, 'a session cookie was set').toBe(true);
+
+    async function currentPasswordStep(currentPassword: string) {
+      address += 1;
+      const callsBefore = control.calls;
+      const response = await app.fetch(new Request('http://127.0.0.1:3081/api/me/password', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'http://127.0.0.1:3081', cookie: `kanei_mvp_session=${session ?? ''}` },
+        body: JSON.stringify({ currentPassword })
+      }), { incoming: { socket: { remoteAddress: `192.0.2.${address}` } } });
+      const body = await response.json().catch(() => null) as { code?: unknown; inEffect?: unknown } | null;
+      return { status: response.status, code: body?.code, inEffect: body?.inEffect, verifyCalls: control.calls - callsBefore };
+    }
+
+    expect(await currentPasswordStep('not-the-password'), 'wrong current password')
+      .toEqual({ status: 422, code: 'CURRENT_PASSWORD_INCORRECT', inEffect: undefined, verifyCalls: 1 });
+    expect(await currentPasswordStep(PASSWORD), 'right current password')
+      .toEqual({ status: 200, code: undefined, inEffect: false, verifyCalls: 1 });
+    control.forceTrue = true;
+    try {
+      expect(await currentPasswordStep('not-the-password'), 'wrong current password, check forced true')
+        .toEqual({ status: 200, code: undefined, inEffect: false, verifyCalls: 1 });
+    } finally {
+      control.forceTrue = false;
+    }
   });
 });
