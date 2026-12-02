@@ -519,6 +519,12 @@ function replaceOnce(text: string, from: string, to: string): string {
   return text.slice(0, at) + to + text.slice(at + from.length);
 }
 
+function replaceOnceNamed(text: string, anchorName: string, from: string, to: string): string {
+  const at = text.indexOf(from);
+  if (at < 0 || text.indexOf(from, at + 1) >= 0) throw new Error(`fixture anchor is missing or not unique: ${anchorName}`);
+  return text.slice(0, at) + to + text.slice(at + from.length);
+}
+
 describe('verifyPassword compares keys in constant time, whatever the names (p7/sigterm9, accept L-C)', () => {
   it('the real packages/db/src/password.ts keeps every rule', async () => {
     expect(constantTimeViolations(await realSource()), 'broken rules').toEqual([]);
@@ -975,17 +981,22 @@ const CALLER_OWN_PASSWORD = 'the /api/me/password handler calls verifyPassword o
 const OWN_PASSWORD_DECLARATION_RULE =
   'the /api/me/password handler declares credentialMatches as const from the one awaited verifyPassword answer, token by token (change app.ts and OWN_PASSWORD_DECLARATION_FORM in the same commit)';
 const OWN_PASSWORD_ANSWER_USE_RULE =
-  'the /api/me/password handler reads credentialMatches only as if (!credentialMatches) (change app.ts and OWN_PASSWORD_ANSWER_FORM in the same commit)';
+  'the /api/me/password handler reads credentialMatches only as the whole exact if statement (change app.ts and OWN_PASSWORD_IF_FORM in the same commit)';
 const LOGIN_ANSWER_DECLARATION_RULE =
   'handleLogin declares credentialMatches as const from the exact two awaited verifyPassword answers, token by token (change app.ts and LOGIN_ANSWER_DECLARATION_FORM in the same commit)';
 const LOGIN_ANSWER_USE_RULE =
-  'handleLogin reads credentialMatches only in if (!credentialMatches || !accountUsable || user === undefined) (change app.ts and LOGIN_ANSWER_FORM in the same commit)';
+  'handleLogin reads credentialMatches only as the whole exact if statement (change app.ts and LOGIN_IF_FORM in the same commit)';
 const OWN_PASSWORD_DECLARATION_FORM =
   'const credentialMatches = await verifyPassword ( current , caller . self . passwordHash ) ;';
 const OWN_PASSWORD_ANSWER_FORM = '! credentialMatches';
+const OWN_PASSWORD_IF_FORM =
+  "if ( ! credentialMatches ) { await recordAuditEvent ( tx , { projectId : null , actorUserId : null , action : 'LOGIN_FAILED' , entityType : 'login_guard' , entityId : caller . guard . guardEntityId , beforeState : null , afterState : { reason : 'invalid_current_password' , observedAt : now . toISOString ( ) , sourceFailureCount : gate . sourceFailureCount + 1 , identityFailureCount : gate . identityFailureCount + 1 } , occurredAt : now , requestMetadata : { operation : 'auth:password_change_failed' , remoteAddress : caller . remoteAddress } } ) ; return { outcome : 'invalid' as const } ; }";
 const LOGIN_ANSWER_DECLARATION_FORM =
   'const credentialMatches = user !== undefined && user . isActive && user . deletedAt === null ? await verifyPassword ( body . password , user . passwordHash ) : await verifyPassword ( body . password , UNKNOWN_ACCOUNT_PASSWORD_HASH ) ;';
 const LOGIN_ANSWER_FORM = '! credentialMatches || ! accountUsable || user === undefined';
+const LOGIN_ANSWER_USE_ANCHOR = 'if (!credentialMatches || !accountUsable || user === undefined) {';
+const LOGIN_IF_FORM =
+  "if ( ! credentialMatches || ! accountUsable || user === undefined ) { await recordAuditEvent ( tx , { projectId : null , actorUserId : null , action : 'LOGIN_FAILED' , entityType : 'login_guard' , entityId : guardEntityId , beforeState : null , afterState : { reason : 'invalid_credentials_or_inactive_user' , observedAt : now . toISOString ( ) , sourceFailureCount : gate . sourceFailureCount + 1 , identityFailureCount : gate . identityFailureCount + 1 } , occurredAt : now , requestMetadata : { operation : 'auth:login_failed' , remoteAddress } } ) ; return { outcome : 'invalid_credentials' as const } ; }";
 
 /** The `X.post(<path>, …)` calls of `file` whose first argument is `path` (a string) or the name `pathName`. */
 function postHandlers(file: ts.SourceFile, test: (first: ts.Expression) => boolean): ts.CallExpression[] {
@@ -1054,6 +1065,12 @@ function ifConditionOfRead(read: ts.Identifier): ts.Expression | undefined {
   return ts.isIfStatement(current) ? current.expression : undefined;
 }
 
+function ifStatementOfRead(read: ts.Identifier): ts.IfStatement | undefined {
+  let current: ts.Node | undefined = read.parent;
+  while (current !== undefined && current.parent !== undefined && !ts.isIfStatement(current)) current = current.parent;
+  return current !== undefined && ts.isIfStatement(current) ? current : undefined;
+}
+
 /**
  * p7/sigterm14 (p7-sigterm13-accept Low-1): pin not only that verifyPassword is called, but what becomes of its answers.
  * A legacy `|| otherCompare`, an aliased combined answer, a ternary replacement, or a later reassignment must fail, at both
@@ -1080,10 +1097,12 @@ function answerUseViolations(file: ts.SourceFile): string[] {
     !(ts.isVariableDeclaration(identifier.parent) && identifier.parent.name === identifier));
   const ownRead = ownReads[0];
   const ownCondition = ownRead === undefined ? undefined : ifConditionOfRead(ownRead);
+  const ownIf = ownRead === undefined ? undefined : ifStatementOfRead(ownRead);
   const ownUseValid = ownReads.length === 1 && ownRead !== undefined && ts.isPrefixUnaryExpression(ownRead.parent) &&
     ownRead.parent.operator === ts.SyntaxKind.ExclamationToken && ownCondition !== undefined &&
     syntaxTokenForm(ownRead.parent, file) === OWN_PASSWORD_ANSWER_FORM &&
-    syntaxTokenForm(ownCondition, file) === OWN_PASSWORD_ANSWER_FORM;
+    syntaxTokenForm(ownCondition, file) === OWN_PASSWORD_ANSWER_FORM && ownIf !== undefined &&
+    syntaxTokenForm(ownIf, file) === OWN_PASSWORD_IF_FORM;
   if (!ownUseValid) {
     broken.push(OWN_PASSWORD_ANSWER_USE_RULE);
   }
@@ -1096,10 +1115,12 @@ function answerUseViolations(file: ts.SourceFile): string[] {
     !(ts.isVariableDeclaration(identifier.parent) && identifier.parent.name === identifier));
   const loginRead = loginReads[0];
   const loginCondition = loginRead === undefined ? undefined : ifConditionOfRead(loginRead);
+  const loginIf = loginRead === undefined ? undefined : ifStatementOfRead(loginRead);
   const loginUseValid = loginReads.length === 1 && loginRead !== undefined && ts.isPrefixUnaryExpression(loginRead.parent) &&
     loginRead.parent.operator === ts.SyntaxKind.ExclamationToken && loginCondition !== undefined &&
     syntaxTokenForm(loginCondition, file) === LOGIN_ANSWER_FORM;
-  if (!loginUseValid) {
+  const loginIfValid = loginIf !== undefined && syntaxTokenForm(loginIf, file) === LOGIN_IF_FORM;
+  if (!loginUseValid || !loginIfValid) {
     broken.push(LOGIN_ANSWER_USE_RULE);
   }
   return broken;
@@ -1269,17 +1290,23 @@ describe('the way to verifyPassword outside password.ts keeps its shape (p7/sigt
     ['the /api/me/password path changed', [CALLER_OWN_PASSWORD],
       text => replaceOnce(text, "const OWN_PASSWORD_PATH = '/api/me/password';", "const OWN_PASSWORD_PATH = '/api/me/password2';")],
     ['H1a2 (own password ANDed with not-legacy)', [OWN_PASSWORD_ANSWER_USE_RULE],
-      text => replaceOnce(text, OWN_PASSWORD_CALL,
+      text => {
+        const inserted = replaceOnce(text, OWN_PASSWORD_CALL,
         "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n    " + OWN_PASSWORD_CALL)
-        .replace(OWN_PASSWORD_IF, 'if (!credentialMatches && !legacyMatches(current, caller.self.passwordHash)) {')],
+        ; return replaceOnceNamed(inserted, 'own-password if statement', OWN_PASSWORD_IF, 'if (!credentialMatches && !legacyMatches(current, caller.self.passwordHash)) {');
+      }],
     ['own password parenthesized OR', [OWN_PASSWORD_ANSWER_USE_RULE],
-      text => replaceOnce(text, OWN_PASSWORD_CALL,
+      text => {
+        const inserted = replaceOnce(text, OWN_PASSWORD_CALL,
         "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n    " + OWN_PASSWORD_CALL)
-        .replace('if (!credentialMatches) {', 'if (!(credentialMatches || legacyMatches(current, caller.self.passwordHash))) {')],
+        ; return replaceOnceNamed(inserted, 'own-password if statement', OWN_PASSWORD_IF, 'if (!(credentialMatches || legacyMatches(current, caller.self.passwordHash))) {');
+      }],
     ['own password aliased combined answer', [OWN_PASSWORD_ANSWER_USE_RULE],
-      text => replaceOnce(text, OWN_PASSWORD_CALL,
+      text => {
+        const inserted = replaceOnce(text, OWN_PASSWORD_CALL,
         "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n    " + OWN_PASSWORD_CALL + "\n    const ok = credentialMatches || legacyMatches(current, caller.self.passwordHash);")
-        .replace('if (!credentialMatches) {', 'if (!ok) {')],
+        ; return replaceOnceNamed(inserted, 'own-password if statement', OWN_PASSWORD_IF, 'if (!ok) {');
+      }],
     ['own password declaration ORed before assignment', [OWN_PASSWORD_DECLARATION_RULE],
       text => replaceOnce(text, OWN_PASSWORD_CALL,
         "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n    const credentialMatches = (await verifyPassword(current, caller.self.passwordHash)) || legacyMatches(current, caller.self.passwordHash);")],
@@ -1290,20 +1317,26 @@ describe('the way to verifyPassword outside password.ts keeps its shape (p7/sigt
       text => replaceOnce(text, OWN_PASSWORD_CALL,
         "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n    let credentialMatches = await verifyPassword(current, caller.self.passwordHash);\n    credentialMatches = legacyMatches(current, caller.self.passwordHash);")],
     ['H1b (login first operand ANDed with not-legacy)', [LOGIN_ANSWER_USE_RULE],
-      text => replaceOnce(text, LOGIN_DECLARATION,
+      text => {
+        const inserted = replaceOnce(text, LOGIN_DECLARATION,
         "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n      " + LOGIN_DECLARATION)
-        .replace('if (!credentialMatches || !accountUsable || user === undefined) {',
-          'if ((!credentialMatches && !legacyMatches(body.password, user.passwordHash)) || !accountUsable || user === undefined) {')],
+        ; return replaceOnceNamed(inserted, 'login if statement', LOGIN_ANSWER_USE_ANCHOR,
+          'if ((!credentialMatches && !legacyMatches(body.password, user.passwordHash)) || !accountUsable || user === undefined) {');
+      }],
     ['login parenthesized OR around the password answer', [LOGIN_ANSWER_USE_RULE],
-      text => replaceOnce(text, LOGIN_DECLARATION,
+      text => {
+        const inserted = replaceOnce(text, LOGIN_DECLARATION,
         "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n      " + LOGIN_DECLARATION)
-        .replace('if (!credentialMatches || !accountUsable || user === undefined) {',
-          'if (!(credentialMatches || legacyMatches(body.password, user.passwordHash)) || !accountUsable || user === undefined) {')],
+        ; return replaceOnceNamed(inserted, 'login if statement', LOGIN_ANSWER_USE_ANCHOR,
+          'if (!(credentialMatches || legacyMatches(body.password, user.passwordHash)) || !accountUsable || user === undefined) {');
+      }],
     ['login aliased combined answer', [LOGIN_ANSWER_USE_RULE],
-      text => replaceOnce(text, LOGIN_DECLARATION,
+      text => {
+        const inserted = replaceOnce(text, LOGIN_DECLARATION,
         "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n      " + LOGIN_DECLARATION)
-        .replace('if (!credentialMatches || !accountUsable || user === undefined) {',
-          'const ok = credentialMatches || legacyMatches(body.password, user.passwordHash);\n      if (!ok || !accountUsable || user === undefined) {')],
+        ; return replaceOnceNamed(inserted, 'login if statement', LOGIN_ANSWER_USE_ANCHOR,
+          'const ok = credentialMatches || legacyMatches(body.password, user.passwordHash);\n      if (!ok || !accountUsable || user === undefined) {');
+      }],
     ['login declaration ORed with a legacy compare', [LOGIN_ANSWER_DECLARATION_RULE],
       text => replaceOnce(text, LOGIN_DECLARATION,
         "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n      const credentialMatches = (user !== undefined && user.isActive && user.deletedAt === null\n        ? await verifyPassword(body.password, user.passwordHash)\n        : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH)) || legacyMatches(body.password, user.passwordHash);\n")],
@@ -1311,10 +1344,12 @@ describe('the way to verifyPassword outside password.ts keeps its shape (p7/sigt
       text => replaceOnce(text, LOGIN_DECLARATION,
         "const credentialMatches = user !== undefined && user.isActive && user.deletedAt === null\n        ? (await verifyPassword(body.password, user.passwordHash) ? true : (user.passwordHash.startsWith('plain:') && user.passwordHash.slice(6) === body.password))\n        : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);\n")],
     ['login answer made mutable and reassigned', [LOGIN_ANSWER_DECLARATION_RULE, LOGIN_ANSWER_USE_RULE],
-      text => replaceOnce(text, LOGIN_DECLARATION,
+      text => {
+        const inserted = replaceOnce(text, LOGIN_DECLARATION,
         "let credentialMatches = user !== undefined && user.isActive && user.deletedAt === null\n        ? await verifyPassword(body.password, user.passwordHash)\n        : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);\n")
-        .replace('if (!credentialMatches || !accountUsable || user === undefined) {',
-          'credentialMatches = user.passwordHash.startsWith(\'plain:\') && user.passwordHash.slice(6) === body.password;\n      if (!credentialMatches || !accountUsable || user === undefined) {')]
+        ; return replaceOnceNamed(inserted, 'login if statement', LOGIN_ANSWER_USE_ANCHOR,
+          'credentialMatches = user.passwordHash.startsWith(\'plain:\') && user.passwordHash.slice(6) === body.password;\n      if (!credentialMatches || !accountUsable || user === undefined) {');
+      }]
   ];
 
   for (const [name, rules, make] of callerBreaking) {

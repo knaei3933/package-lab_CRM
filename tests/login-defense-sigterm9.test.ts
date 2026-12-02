@@ -10,6 +10,9 @@
  *
  * p7/sigterm13 (p7-sigterm12-accept Low-1, X5): the same counted wrapper now also shows that step 1 of POST /api/me/password
  * checks the current password through this verifyPassword, once, and follows its answer.
+ *
+ * p7/sigterm15 (p7-sigterm14-accept Low-1): a stored value outside the strict scrypt form can only fail. The behavior pins the
+ * legacy-looking prefixed form, the typed password itself and an empty stored value at both callers, with exactly one audit row.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -60,15 +63,33 @@ describe('a session needs the password check and the account check (p7/sigterm9,
     unknown: `defense9_unknown_${suffix}`
   };
   const ids: Record<'active' | 'stopped' | 'deleted', string> = { active: uuidv7(), stopped: uuidv7(), deleted: uuidv7() };
+  const malformedIds = { prefixed: uuidv7(), raw: uuidv7(), empty: uuidv7() };
+  const malformedNames = {
+    prefixed: `defense9_plain_${suffix}`,
+    raw: `defense9_raw_${suffix}`,
+    empty: `defense9_empty_${suffix}`
+  };
+  const malformedStored = {
+    prefixed: 'plain:legacy-sigterm15-not-a-real-password',
+    raw: PASSWORD,
+    empty: ''
+  };
   let address = 10;
+  let activeStored = '';
 
   beforeAll(async () => {
     app = createApp({ db, allowedOrigins: ['http://127.0.0.1:3081'] });
     await db.execute('truncate table audit_events, sessions, users cascade');
+    activeStored = await hashPassword(PASSWORD);
     await db.insert(users).values([
-      { id: ids.active, username: names.active, passwordHash: await hashPassword(PASSWORD), displayName: '多重の守り有効', role: 'staff' },
+      { id: ids.active, username: names.active, passwordHash: activeStored, displayName: '多重の守り有効', role: 'staff' },
       { id: ids.stopped, username: names.stopped, passwordHash: await hashPassword(PASSWORD), displayName: '多重の守り停止', role: 'staff', isActive: false },
       { id: ids.deleted, username: names.deleted, passwordHash: await hashPassword(PASSWORD), displayName: '多重の守り削除', role: 'staff', deletedAt: new Date() }
+    ]);
+    await db.insert(users).values([
+      { id: malformedIds.prefixed, username: malformedNames.prefixed, passwordHash: malformedStored.prefixed, displayName: '古い形の保存値', role: 'staff' },
+      { id: malformedIds.raw, username: malformedNames.raw, passwordHash: malformedStored.raw, displayName: '生の保存値', role: 'staff' },
+      { id: malformedIds.empty, username: malformedNames.empty, passwordHash: malformedStored.empty, displayName: '空の保存値', role: 'staff' }
     ]);
   });
 
@@ -79,7 +100,7 @@ describe('a session needs the password check and the account check (p7/sigterm9,
 
   async function sessionCount(): Promise<number> {
     const rows = await db.select({ n: sql<number>`count(*)::int` }).from(sessions)
-      .where(inArray(sessions.userId, [ids.active, ids.stopped, ids.deleted]));
+    .where(inArray(sessions.userId, [...Object.values(ids), ...Object.values(malformedIds)]));
     return rows[0]?.n ?? -1;
   }
 
@@ -124,6 +145,25 @@ describe('a session needs the password check and the account check (p7/sigterm9,
       status: response.status,
       code: body?.code,
       cookieSet: (response.headers.get('set-cookie') ?? '').includes('kanei_mvp_session='),
+      newSessions: (await sessionCount()) - sessionsBefore,
+      newAuditRows: (await auditRowCount()) - auditBefore,
+      verifyCalls: control.calls - callsBefore
+    };
+  }
+
+  async function ownPasswordStep(session: string | undefined, currentPassword: string) {
+    address += 1;
+    const sessionsBefore = await sessionCount();
+    const auditBefore = await auditRowCount();
+    const callsBefore = control.calls;
+    const response = await app.fetch(new Request('http://127.0.0.1:3081/api/me/password', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'http://127.0.0.1:3081', cookie: `kanei_mvp_session=${session ?? ''}` },
+      body: JSON.stringify({ currentPassword })
+    }), { incoming: { socket: { remoteAddress: `192.0.2.${address}` } } });
+    const body = await response.json().catch(() => null) as { code?: unknown; inEffect?: unknown } | null;
+    return {
+      status: response.status, code: body?.code, inEffect: body?.inEffect,
       newSessions: (await sessionCount()) - sessionsBefore,
       newAuditRows: (await auditRowCount()) - auditBefore,
       verifyCalls: control.calls - callsBefore
@@ -178,6 +218,49 @@ describe('a session needs the password check and the account check (p7/sigterm9,
   // verifyPassword as the login (the counted wrapper above), once, and its answer is what decides — forced true, a wrong
   // current password is taken. A compare of its own in that handler passes no check here. The session cookie is kept in a
   // variable only; every assertion compares statuses, codes, counts and booleans.
+  it('a stored value outside the strict scrypt form fails at both login and the current-password step (p7/sigterm15)', async () => {
+    control.forceTrue = false;
+    for (const kind of ['prefixed', 'raw', 'empty'] as const) {
+      const result = await login(malformedNames[kind], PASSWORD);
+      expect(result, `${kind} stored value: login`).toEqual({
+        status: 401, code: 'INVALID_CREDENTIALS', cookieSet: false, newSessions: 0, newAuditRows: 1, verifyCalls: 1
+      });
+      expect(await newestFailure(), `${kind} stored value: login audit row`).toMatchObject({
+        action: 'LOGIN_FAILED', entityType: 'login_guard', reason: 'invalid_credentials_or_inactive_user'
+      });
+    }
+  });
+
+  it('the current-password step refuses every non-scrypt stored value and still counts one verifyPassword (p7/sigterm15)', async () => {
+    control.forceTrue = false;
+    address += 1;
+    const signIn = await app.fetch(new Request('http://127.0.0.1:3081/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'http://127.0.0.1:3081' },
+      body: JSON.stringify({ username: names.active, password: PASSWORD })
+    }), { incoming: { socket: { remoteAddress: `192.0.2.${address}` } } });
+    expect(signIn.status, 'sign in for the malformed stored values').toBe(201);
+    const session = /(?:^|[;,]\s*)kanei_mvp_session=([^;,\s]+)/.exec(signIn.headers.get('set-cookie') ?? '')?.[1];
+    expect(session !== undefined && session.length > 0, 'a session cookie was set for malformed stored values').toBe(true);
+    for (const [kind, stored] of Object.entries(malformedStored) as Array<[keyof typeof malformedStored, string]>) {
+      await db.update(users).set({ passwordHash: stored }).where(eq(users.id, ids.active));
+      try {
+        const result = await ownPasswordStep(session, PASSWORD);
+        expect(result, `${kind} stored value: current-password step`).toEqual({
+          status: 422, code: 'CURRENT_PASSWORD_INCORRECT', inEffect: undefined, newSessions: 0, newAuditRows: 1, verifyCalls: 1
+        });
+        expect(await newestFailure(), `${kind} stored value: current-password audit row`).toMatchObject({
+          action: 'LOGIN_FAILED', entityType: 'login_guard', reason: 'invalid_current_password'
+        });
+      } finally {
+        await db.update(users).set({ passwordHash: activeStored }).where(eq(users.id, ids.active));
+      }
+    }
+    expect(await ownPasswordStep(session, PASSWORD), 'the valid stored value was restored').toEqual({
+      status: 200, code: undefined, inEffect: false, newSessions: 0, newAuditRows: 0, verifyCalls: 1
+    });
+  });
+
   it('POST /api/me/password checks the current password through verifyPassword, once, and follows its answer (p7/sigterm13)', async () => {
     control.forceTrue = false;
     address += 1;
@@ -190,26 +273,14 @@ describe('a session needs the password check and the account check (p7/sigterm9,
     const session = /(?:^|[;,]\s*)kanei_mvp_session=([^;,\s]+)/.exec(signIn.headers.get('set-cookie') ?? '')?.[1];
     expect(session !== undefined && session.length > 0, 'a session cookie was set').toBe(true);
 
-    async function currentPasswordStep(currentPassword: string) {
-      address += 1;
-      const callsBefore = control.calls;
-      const response = await app.fetch(new Request('http://127.0.0.1:3081/api/me/password', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', origin: 'http://127.0.0.1:3081', cookie: `kanei_mvp_session=${session ?? ''}` },
-        body: JSON.stringify({ currentPassword })
-      }), { incoming: { socket: { remoteAddress: `192.0.2.${address}` } } });
-      const body = await response.json().catch(() => null) as { code?: unknown; inEffect?: unknown } | null;
-      return { status: response.status, code: body?.code, inEffect: body?.inEffect, verifyCalls: control.calls - callsBefore };
-    }
-
-    expect(await currentPasswordStep('not-the-password'), 'wrong current password')
-      .toEqual({ status: 422, code: 'CURRENT_PASSWORD_INCORRECT', inEffect: undefined, verifyCalls: 1 });
-    expect(await currentPasswordStep(PASSWORD), 'right current password')
-      .toEqual({ status: 200, code: undefined, inEffect: false, verifyCalls: 1 });
+    expect(await ownPasswordStep(session, 'not-the-password'), 'wrong current password')
+      .toEqual({ status: 422, code: 'CURRENT_PASSWORD_INCORRECT', inEffect: undefined, newSessions: 0, newAuditRows: 1, verifyCalls: 1 });
+    expect(await ownPasswordStep(session, PASSWORD), 'right current password')
+      .toEqual({ status: 200, code: undefined, inEffect: false, newSessions: 0, newAuditRows: 0, verifyCalls: 1 });
     control.forceTrue = true;
     try {
-      expect(await currentPasswordStep('not-the-password'), 'wrong current password, check forced true')
-        .toEqual({ status: 200, code: undefined, inEffect: false, verifyCalls: 1 });
+      expect(await ownPasswordStep(session, 'not-the-password'), 'wrong current password, check forced true')
+        .toEqual({ status: 200, code: undefined, inEffect: false, newSessions: 0, newAuditRows: 0, verifyCalls: 1 });
     } finally {
       control.forceTrue = false;
     }
