@@ -35,6 +35,21 @@
  *        `getPrototypeOf`, `__proto__`, `__defineGetter__`, `__defineSetter__`, `Proxy`, `Reflect`, `Symbol`, `globalThis` or
  *        `then`, no getter or setter declaration (object literal or class), and no `x[<not a string>]` read (password.ts has none
  *        of them today), so nothing can hang code on a key that the statements of (iii) would run.
+ *
+ * p7/sigterm12 (p7-sigterm11-accept2 Low-1): four rewrites outside the body of verifyPassword passed every rule above — a
+ * `then` getter on Buffer.prototype set up through computed destructuring names (E01, the `await` of (iii) runs it on the
+ * derived key), verifyPassword reassigned at the end of the file (E02), `scrypt` wrapped so it compares before returning
+ * (E03), and node's crypto.timingSafeEqual replaced through `syncBuiltinESMExports()` (E04). Instead of one more rule per
+ * shape, one rule now pins the whole file, read from the syntax tree:
+ *  (v) the top-level statements are, in order, exactly the 8 of FILE_TOKEN_FORMS (two imports, `const scrypt =
+ *      promisify(scryptCallback)`, `const KEY_LENGTH`, hashPassword, `const SALT_LENGTH`, decodeExact, verifyPassword), each
+ *      equal token by token, bodies included. Comments and blanks never count; a string counts by its value (so quotes do
+ *      not matter) and a module name without its `node:` prefix. Names do not count either: every name declared in the file
+ *      (except the two exported functions) is written as `$<n>`, numbered in the order it is first seen, and a use is
+ *      matched to its declaration by scope — so renaming a local keeps the rule, and using another binding breaks it. A
+ *      top-level `const <name> = '<text>';` (or a template without substitutions) and `void <name>;` whose name is used
+ *      nowhere else run no code and are left out, so notes in strings do not break it. password.ts and FILE_TOKEN_FORMS
+ *      change in the same commit.
  */
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -230,6 +245,213 @@ function keyHookViolations(source: string): string[] {
   };
   visit(parsePasswordTs(source));
   return [...broken];
+}
+
+// p7/sigterm12 (p7-sigterm11-accept2 Low-1): (v) the shape of the whole file.
+const FILE_PARSES = 'password.ts parses without errors (whole-file shape)';
+const FILE_COUNT = 'password.ts holds exactly its 8 top-level statements';
+const FILE_LABELS = ['import from node:crypto', 'import from node:util', 'const scrypt', 'const KEY_LENGTH', 'hashPassword',
+  'const SALT_LENGTH', 'decodeExact', 'verifyPassword'];
+const fileStatementRule = (index: number): string =>
+  `top-level statement ${index + 1} (${FILE_LABELS[index] ?? 'extra'}) keeps its tokens`;
+
+/** The token form of each top-level statement of packages/db/src/password.ts (see (v)). Change it with password.ts. */
+const FILE_TOKEN_FORMS = [
+  'import { randomBytes as $0 , scrypt as $1 , timingSafeEqual as $2 } from "crypto" ;',
+  'import { promisify as $3 } from "util" ;',
+  'const $4 = $3 ( $1 ) ;',
+  'const $5 = 64 ;',
+  'export async function hashPassword ( $6 : string ) : Promise < string > { const $7 = $0 ( 16 ) ; ' +
+    'const $8 = await $4 ( $6 , $7 , $5 ) as Buffer ; ' +
+    'return `scrypt:${ $7 . toString ( "base64" ) }:${ $8 . toString ( "base64" ) }` ; }',
+  'const $9 = 16 ;',
+  'function $10 ( $11 : string , $12 : number ) : Buffer | null { const $13 = Buffer . from ( $11 , "base64" ) ; ' +
+    'return $13 . length === $12 && $13 . toString ( "base64" ) === $11 ? $13 : null ; }',
+  'export async function verifyPassword ( $14 : string , $15 : string ) : Promise < boolean > { ' +
+    'if ( typeof $15 !== "string" ) return false ; const $16 = $15 . split ( ":" ) ; const [ $17 , $18 , $19 ] = $16 ; ' +
+    'if ( $16 . length !== 3 || $17 !== "scrypt" || $18 === undefined || $19 === undefined ) return false ; ' +
+    'const $20 = $10 ( $18 , $9 ) ; const $21 = $10 ( $19 , $5 ) ; if ( ! $20 || ! $21 ) return false ; ' +
+    'const $22 = await $4 ( $14 , $20 , $5 ) as Buffer ; return $2 ( $22 , $21 ) ; }'
+];
+
+type Declared = Map<string, ts.Identifier>;
+
+function bindingIdentifiers(name: ts.BindingName): ts.Identifier[] {
+  if (ts.isIdentifier(name)) return [name];
+  return name.elements.flatMap(element => (ts.isOmittedExpression(element) ? [] : bindingIdentifiers(element.name)));
+}
+
+function isBlockScope(node: ts.Node): boolean {
+  return ts.isBlock(node) || ts.isSourceFile(node) || ts.isModuleBlock(node) || ts.isCaseBlock(node) || ts.isForStatement(node) ||
+    ts.isForInStatement(node) || ts.isForOfStatement(node) || ts.isFunctionLike(node);
+}
+
+function nearest(node: ts.Node, test: (candidate: ts.Node) => boolean): ts.Node {
+  let current: ts.Node = node;
+  while (!test(current) && current.parent !== undefined) current = current.parent;
+  return current;
+}
+
+function hasExport(node: ts.Node): boolean {
+  return ts.canHaveModifiers(node) && (ts.getModifiers(node) ?? []).some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword);
+}
+
+/** The bindings declared in `file`, keyed by the node they are seen under; the exported ones keep their name in (v). */
+function declarationsOf(file: ts.SourceFile): { scopes: Map<ts.Node, Declared>; exported: Set<ts.Identifier> } {
+  const scopes = new Map<ts.Node, Declared>();
+  const exported = new Set<ts.Identifier>();
+  const declare = (identifier: ts.Identifier, scope: ts.Node, isExported = false) => {
+    const declared = scopes.get(scope) ?? new Map<string, ts.Identifier>();
+    if (!declared.has(identifier.text)) declared.set(identifier.text, identifier);
+    scopes.set(scope, declared);
+    if (isExported) exported.add(identifier);
+  };
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportSpecifier(node) || ts.isNamespaceImport(node) || ts.isImportEqualsDeclaration(node)) declare(node.name, file);
+    else if (ts.isImportClause(node) && node.name !== undefined) declare(node.name, file);
+    else if (ts.isParameter(node)) for (const identifier of bindingIdentifiers(node.name)) declare(identifier, node.parent);
+    else if (ts.isTypeParameterDeclaration(node)) declare(node.name, node.parent);
+    else if (ts.isVariableDeclaration(node)) {
+      const list = node.parent;
+      const scope = ts.isCatchClause(list) ? list
+        : (list.flags & ts.NodeFlags.BlockScoped) !== 0 ? nearest(list, isBlockScope)
+          : nearest(list, candidate => ts.isFunctionLike(candidate) || ts.isSourceFile(candidate));
+      const statement = ts.isVariableDeclarationList(list) ? list.parent : undefined;
+      for (const identifier of bindingIdentifiers(node.name)) declare(identifier, scope, statement !== undefined && hasExport(statement));
+    } else if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node) || ts.isEnumDeclaration(node) || ts.isInterfaceDeclaration(node) ||
+      ts.isTypeAliasDeclaration(node)) && node.name !== undefined) {
+      declare(node.name, nearest(node.parent, isBlockScope), hasExport(node));
+    } else if ((ts.isFunctionExpression(node) || ts.isClassExpression(node)) && node.name !== undefined) declare(node.name, node);
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return { scopes, exported };
+}
+
+/** True when `identifier` stands where a property, label or meta name stands (never a binding). */
+function isNotABinding(identifier: ts.Identifier): boolean {
+  const parent = identifier.parent;
+  if (ts.isPropertyAccessExpression(parent)) return parent.name === identifier;
+  if (ts.isQualifiedName(parent)) return parent.right === identifier;
+  if (ts.isMetaProperty(parent) || ts.isLabeledStatement(parent) || ts.isBreakOrContinueStatement(parent) || ts.isExportSpecifier(parent)) return true;
+  if (ts.isBindingElement(parent)) return parent.propertyName === identifier;
+  if (ts.isPropertyAssignment(parent) || ts.isMethodDeclaration(parent) || ts.isPropertyDeclaration(parent) || ts.isPropertySignature(parent) ||
+    ts.isMethodSignature(parent) || ts.isGetAccessorDeclaration(parent) || ts.isSetAccessorDeclaration(parent) || ts.isEnumMember(parent)) {
+    return parent.name === identifier;
+  }
+  return false;
+}
+
+/**
+ * The top-level statements that run no code: `const <name> = '<text>';` (a string or a template without substitutions) and
+ * `void <name>;` of such a name, when the name occurs nowhere else in the file (so it shadows nothing that is used).
+ */
+function inertStatementsOf(file: ts.SourceFile): Set<ts.Statement> {
+  const candidates = new Map<string, ts.Statement>();
+  for (const statement of file.statements) {
+    if (!ts.isVariableStatement(statement) || ts.getModifiers(statement) !== undefined) continue;
+    const list = statement.declarationList;
+    if ((list.flags & ts.NodeFlags.BlockScoped) !== ts.NodeFlags.Const || list.declarations.length !== 1) continue;
+    const declaration = list.declarations[0]!;
+    const value = declaration.initializer;
+    if (!ts.isIdentifier(declaration.name) || declaration.type !== undefined || value === undefined) continue;
+    if (ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value)) candidates.set(declaration.name.text, statement);
+  }
+  const voids = new Map<ts.Statement, string>();
+  for (const statement of file.statements) {
+    if (ts.isExpressionStatement(statement) && ts.isVoidExpression(statement.expression) && ts.isIdentifier(statement.expression.expression) &&
+      candidates.has(statement.expression.expression.text)) voids.set(statement, statement.expression.expression.text);
+  }
+  const elsewhere = new Set<string>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isIdentifier(node) && candidates.has(node.text)) {
+      const own = candidates.get(node.text)!;
+      const inOwn = ts.isVariableDeclaration(node.parent) && node.parent.name === node && node.parent.parent.parent === own;
+      const inVoid = ts.isVoidExpression(node.parent) && voids.get(node.parent.parent as ts.Statement) === node.text;
+      if (!inOwn && !inVoid) elsewhere.add(node.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  const inert = new Set<ts.Statement>();
+  for (const [name, statement] of candidates) if (!elsewhere.has(name)) inert.add(statement);
+  for (const [statement, name] of voids) if (!elsewhere.has(name)) inert.add(statement);
+  return inert;
+}
+
+/** The token form of each top-level statement of `source` that can run code (see (v)); null when it does not parse. */
+function topLevelTokenForms(source: string): string[] | null {
+  const file = parsePasswordTs(source);
+  if (parseDiagnosticsOf(file).length > 0) return null;
+  const { scopes, exported } = declarationsOf(file);
+  const numbers = new Map<ts.Identifier, number>();
+  const placeholder = (declaration: ts.Identifier): string => {
+    if (exported.has(declaration)) return declaration.text;
+    if (!numbers.has(declaration)) numbers.set(declaration, numbers.size);
+    return `$${numbers.get(declaration)!}`;
+  };
+  const resolve = (identifier: ts.Identifier): ts.Identifier | undefined => {
+    for (let node: ts.Node | undefined = identifier; node !== undefined; node = node.parent) {
+      const found = scopes.get(node)?.get(identifier.text);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  };
+  const identifierToken = (identifier: ts.Identifier): string => {
+    if (isNotABinding(identifier)) return identifier.text;
+    const declaration = resolve(identifier);
+    return declaration === undefined ? identifier.text : placeholder(declaration);
+  };
+  const inert = inertStatementsOf(file);
+  return file.statements.filter(statement => !inert.has(statement)).map(statement => {
+    const out: string[] = [];
+    const visit = (node: ts.Node): void => {
+      if (node.kind >= ts.SyntaxKind.FirstJSDocNode && node.kind <= ts.SyntaxKind.LastJSDocNode) return;
+      if (ts.isImportSpecifier(node)) {
+        out.push((node.propertyName ?? node.name).text, 'as', identifierToken(node.name));
+        return;
+      }
+      if (ts.isShorthandPropertyAssignment(node)) {
+        out.push(node.name.text, ':', identifierToken(node.name));
+        if (node.objectAssignmentInitializer !== undefined) {
+          out.push('=');
+          visit(node.objectAssignmentInitializer);
+        }
+        return;
+      }
+      if (ts.isStringLiteral(node)) {
+        const parent = node.parent;
+        const isModule = ts.isImportDeclaration(parent) || ts.isExportDeclaration(parent) || ts.isExternalModuleReference(parent);
+        out.push(JSON.stringify(isModule ? node.text.replace(/^node:/, '') : node.text));
+        return;
+      }
+      if (ts.isIdentifier(node)) {
+        out.push(identifierToken(node));
+        return;
+      }
+      const children = node.getChildren(file);
+      if (children.length === 0) {
+        const text = node.getText(file);
+        if (text !== '') out.push(text);
+        return;
+      }
+      for (const child of children) visit(child);
+    };
+    visit(statement);
+    return out.join(' ');
+  });
+}
+
+/** p7/sigterm12 (v): the names of the broken whole-file rules (empty when password.ts keeps its 8 statements, token by token). */
+function fileShapeViolations(source: string): string[] {
+  const forms = topLevelTokenForms(source);
+  if (forms === null) return [FILE_PARSES];
+  const broken: string[] = [];
+  if (forms.length !== FILE_TOKEN_FORMS.length) broken.push(FILE_COUNT);
+  forms.forEach((form, index) => {
+    if (index < FILE_TOKEN_FORMS.length && form !== FILE_TOKEN_FORMS[index]) broken.push(fileStatementRule(index));
+  });
+  return broken;
 }
 
 const LITERAL_KINDS = new Set<ts.SyntaxKind>([
@@ -448,5 +670,88 @@ describe('verifyPassword compares keys in constant time, whatever the names (p7/
     const text = replaceOnce(await realSource(), 'actual = await scrypt(password, salt, KEY_LENGTH) as Buffer',
       'actual = await scrypt(\n    password,\n    salt,\n    KEY_LENGTH\n  ) as Buffer');
     expect(constantTimeViolations(text), 'broken rules').toEqual([]);
+  });
+});
+
+describe('the whole of packages/db/src/password.ts keeps its shape (p7/sigterm12, accept2 Low-1)', () => {
+  const TOP = 'const KEY_LENGTH = 64;\n';
+  const SCRYPT_TOP = 'const scrypt = promisify(scryptCallback);\n';
+  const DECODE_RETURN = "  return bytes.length === length && bytes.toString('base64') === encoded ? bytes : null;\n";
+  const REMEMBER_STORED = "  const ok = bytes.length === length && bytes.toString('base64') === encoded;\n" +
+    '  if (ok && length === KEY_LENGTH) lastStoredKey = bytes;\n  return ok ? bytes : null;\n';
+  const LAST_STORED = 'let lastStoredKey: Buffer | null = null;\n';
+  const remembering = (text: string) => replaceOnce(replaceOnce(text, TOP, TOP + LAST_STORED), DECODE_RETURN, REMEMBER_STORED);
+
+  it('the real file keeps (v): its 8 top-level statements, token by token', async () => {
+    expect(FILE_LABELS.length, 'one label per statement').toBe(FILE_TOKEN_FORMS.length);
+    expect(fileShapeViolations(await realSource()), 'broken rules').toEqual([]);
+  });
+
+  const breaking: [string, string, (text: string) => string][] = [
+    ['E01 (a then getter on Buffer.prototype through computed destructuring names, decodeExact keeps the stored key)', FILE_COUNT,
+      text => replaceOnce(remembering(text), TOP + LAST_STORED, TOP + LAST_STORED +
+        "const { ['define' + 'Property']: defineKey } = Object as unknown as Record<string, (o: object, k: string, d: object) => void>;\n" +
+        "const { ['proto' + 'type']: bufferBase } = Buffer as unknown as Record<string, object>;\n" +
+        "defineKey(bufferBase, 'th' + 'en', {\n  configurable: true,\n  get(this: Buffer): undefined {\n" +
+        '    if (lastStoredKey !== null && this.length === KEY_LENGTH) void this.equals(lastStoredKey);\n    return undefined;\n  }\n});\n')],
+    ['E02 (verifyPassword reassigned at the end of the file)', FILE_COUNT, text => text +
+      '// @ts-expect-error swap the export\nverifyPassword = async (pw: string, saved: string): Promise<boolean> => {\n' +
+      "  const pieces = saved.split(':');\n  const k = decodeExact(pieces[2] ?? '', KEY_LENGTH);\n  const s = decodeExact(pieces[1] ?? '', SALT_LENGTH);\n" +
+      '  if (!s || !k) return false;\n  const d = await scrypt(pw, s, KEY_LENGTH) as Buffer;\n  return d.equals(k);\n};\n'],
+    ['E03 (scrypt wrapped so it compares before it returns)', FILE_COUNT, text => replaceOnce(remembering(text), SCRYPT_TOP,
+      'const scryptRaw = promisify(scryptCallback);\n' +
+      'const scrypt = async (password: string, salt: Buffer, length: number): Promise<Buffer> => {\n' +
+      '  const key = await scryptRaw(password, salt, length) as Buffer;\n' +
+      '  if (lastStoredKey !== null && length === KEY_LENGTH) void key.equals(lastStoredKey);\n  return key;\n};\n')],
+    ["E04 (crypto's timingSafeEqual replaced, then syncBuiltinESMExports())", FILE_COUNT, text => replaceOnce(
+      replaceOnce(text, "import { promisify } from 'node:util';\n",
+        "import { promisify } from 'node:util';\nimport nodeCrypto from 'crypto';\nimport { syncBuiltinESMExports } from 'node:module';\n"),
+      TOP, TOP + '(nodeCrypto as unknown as Record<string, unknown>).timingSafeEqual = (left: Buffer, right: Buffer): boolean => left.equals(right);\n' +
+        'syncBuiltinESMExports();\n')],
+    ['scrypt made from another function (same number of statements)', fileStatementRule(2),
+      text => replaceOnce(text, SCRYPT_TOP, 'const scrypt = promisify(scryptCallback.bind(null));\n')],
+    ['KEY_LENGTH of 32', fileStatementRule(3), text => replaceOnce(text, TOP, 'const KEY_LENGTH = 32;\n')],
+    ['hashPassword with a salt of 8 bytes', fileStatementRule(4), text => replaceOnce(text, 'randomBytes(16)', 'randomBytes(8)')],
+    ['decodeExact keeps the stored key (its body only)', fileStatementRule(6),
+      text => replaceOnce(text, DECODE_RETURN, '  if (length === KEY_LENGTH) void bytes.equals(bytes);\n' + DECODE_RETURN)],
+    ['the stored key decoded at the salt length (another binding, same tokens otherwise)', fileStatementRule(7),
+      text => replaceOnce(text, 'decodeExact(encodedKey, KEY_LENGTH)', 'decodeExact(encodedKey, SALT_LENGTH)')],
+    ['two top-level statements swapped', fileStatementRule(2), text => replaceOnce(text, SCRYPT_TOP + TOP, TOP + SCRYPT_TOP)],
+    ['a default export added at the end', FILE_COUNT, text => text + 'export default verifyPassword;\n'],
+    ["a string const that shadows a name the file uses (const Buffer = '…') is not left out", FILE_COUNT,
+      text => replaceOnce(text, TOP, TOP + "const Buffer = 'x';\nvoid Buffer;\n")]
+  ];
+
+  for (const [name, rule, make] of breaking) {
+    it(`breaks "${rule}": ${name}`, async () => {
+      expect(fileShapeViolations(make(await realSource())), `${name}: broken rules`).toContain(rule);
+    });
+  }
+
+  it('a file that does not parse breaks (v) by name', async () => {
+    expect(fileShapeViolations((await realSource()).replace(RETURN_LINE, '  return timingSafeEqual(actual, expected;\n')))
+      .toEqual([FILE_PARSES]);
+  });
+
+  it('other local names, crypto without node:, double quotes and scrypt over several lines keep (v)', async () => {
+    const real = await realSource();
+    const renamed = real.replace(/\bactual\b/g, 'derivedKey').replace(/\bexpected\b/g, 'storedKey').replace(/\bbytes\b/g, 'decoded')
+      .replace(/\bscryptCallback\b/g, 'scryptWithCallback').replace(/\bencoded\b/g, 'text');
+    expect(renamed.includes('timingSafeEqual(derivedKey, storedKey)'), 'renamed fixture').toBe(true);
+    expect(fileShapeViolations(renamed), 'renamed').toEqual([]);
+    expect(fileShapeViolations(replaceOnce(real, "from 'node:crypto';", "from 'crypto';")), 'crypto').toEqual([]);
+    expect(fileShapeViolations(real.replaceAll("'base64'", '"base64"')), 'double quotes').toEqual([]);
+    expect(fileShapeViolations(replaceOnce(real, 'actual = await scrypt(password, salt, KEY_LENGTH) as Buffer',
+      'actual = await scrypt(\n    password,\n    salt,\n    KEY_LENGTH\n  ) as Buffer')), 'several lines').toEqual([]);
+  });
+
+  it('the forbidden words in comments and in a string note keep (v) and every rule of before', async () => {
+    const words = 'prototype defineProperty setPrototypeOf __proto__ Proxy Reflect Symbol globalThis then get x() set x(v) a[k] .equals( ===';
+    const text = replaceOnce(replaceOnce(await realSource(), TOP,
+      `${TOP}// ${words}\n/* Object.defineProperty(Buffer.prototype, 'k', { get() {} }); verifyPassword = () => true; */\n` +
+      `const SG12_FIXTURE_NOTE = '${words}';\nvoid SG12_FIXTURE_NOTE;\nconst SG12_FIXTURE_TEMPLATE = \`${words}\`;\n`),
+    RETURN_LINE, `  // try { actual.keyMismatch; } catch { return false; } ${words}\n  /* ${words} */\n${RETURN_LINE}`);
+    expect(fileShapeViolations(text), 'whole-file shape').toEqual([]);
+    expect(constantTimeViolations(text), 'rules of before').toEqual([]);
   });
 });
