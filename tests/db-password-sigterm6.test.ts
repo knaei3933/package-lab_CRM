@@ -234,6 +234,61 @@ describe('the password hash lives in packages/db and its stored form did not cha
     for (const [line, hits] of exact) expect(appImportsIn(line, names), line).toEqual(hits);
   });
 
+  it('p7/sigterm12: the 8 reads that passed (Low-2) are hits, and a type, a local require or o.require no longer is (Low-3)', async () => {
+    const names = await appWorkspaceNames();
+    // Low-2 (k01, k02, k04, k06, k07, k09, k10, k28 of p7-sigterm11-accept2), with their exact hits.
+    const lowTwo: [string, string, string[]][] = [
+      ["const { require: r } = module;\nr('@kanei/api');", 'a.js', ['require destructured (line 1)']],
+      ["const { require: load } = globalThis;\nload('@kanei/api');", 'a.js', ['require destructured (line 1)']],
+      ["import Module from 'node:module';\nModule._load('@kanei/api', null, false);", 'a.mjs', ['@kanei/api']],
+      ["module.constructor._load('@kanei/api', module, false);", 'a.cjs', ['@kanei/api']],
+      ["const m = module['req' + 'uire']('@kanei/api');", 'a.js', ['computed member call (line 1)']],
+      ["const res = import.meta.resolve;\nexport const p = res('@kanei/api');", 'a.mjs', ['import.meta used as a value (line 1)']],
+      ["const { resolve } = import.meta;\nexport const p = resolve('@kanei/api');", 'a.mjs', ['import.meta used as a value (line 1)']],
+      ["import { x } from '#kanei-api';\nexport { x };", 'a.ts', ['#kanei-api']],
+      // the same reads in other spellings
+      ['const { require } = module;', 'a.js', ['require destructured (line 1)']],
+      ['const { _load: l } = Module;', 'a.js', ['_load destructured (line 1)']],
+      ["const { ['req' + 'uire']: r } = module;", 'a.js', ['computed destructured key (line 1)']],
+      ['const l = Module._load;', 'a.js', ['X._load used as a value (line 1)']],
+      ["Module._load(name, null, false);", 'a.js', ['non-literal X._load() (line 1)']],
+      ["module[key].call(module, '@kanei/api');", 'a.js', ['computed member call (line 1)']],
+      ['const meta = import.meta;', 'a.mjs', ['import.meta used as a value (line 1)']],
+      ["export const p = import.meta['resolve'];", 'a.mjs', ['import.meta used as a value (line 1)']],
+      ["export * from '#internal/a';", 'a.ts', ['#internal/a']]
+    ];
+    for (const [line, kind, hits] of lowTwo) expect(appImportsIn(line, names, kind), line).toEqual(hits);
+
+    // Low-3 (q01, q03, q04 of p7-sigterm11-accept2) and the like: no hit.
+    const notHits: [string, string][] = [
+      ['export function flag(o: { require?: boolean }) { return o.require ?? false; }', 'a.ts'],
+      ['export type R = NodeJS.Require;\nexport type S = typeof require;', 'a.ts'],
+      ["function needs(require: string) { return require.length; }\nexport const n = needs('x');", 'a.ts'],
+      ['export declare function load(r: typeof require): void;\nexport declare const s: typeof require.resolve;', 'a.d.ts'],
+      ['declare const require: NodeRequire;\nexport type T = typeof require;', 'a.d.ts'],
+      ['const options = { require: true };\nexport const r = options.require;', 'a.ts'],
+      ['export const pick = (settings: { require?: string }) => settings.require;', 'a.ts'],
+      ['const [require] = [1];\nexport const n = require + 1;', 'a.js'],
+      ['export function make(require: () => void) { return [require]; }', 'a.js'],
+      ["import { readFile } from 'node:fs/promises';\nexport const u = new URL('./a.json', import.meta.url);\nvoid readFile;", 'a.mjs'],
+      ["export const p = import.meta.resolve('./b.js');", 'a.mjs']
+    ];
+    for (const [line, kind] of notHits) expect(appImportsIn(line, names, kind), line).toEqual([]);
+
+    // The edges of Low-3 that stay hits: the name of a local require is still judged, an ambient or createRequire one and
+    // X.require on anything but a parameter or an object literal still count.
+    const stillHits: [string, string, string[]][] = [
+      ["export function f(require: (n: string) => unknown) { return require('@kanei/api'); }", 'a.ts', ['@kanei/api']],
+      ['declare const require: NodeRequire;\nexport const r = require;', 'a.ts', ['require used as a value (line 2)']],
+      ["import { createRequire } from 'node:module';\nconst require = createRequire(import.meta.url);\nexport const r = require;", 'a.mjs',
+        ['require used as a value (line 3)']],
+      ["const g = globalThis;\nconst r = g.require;\nr('@kanei/api');", 'a.js', ['X.require used as a value (line 2)']],
+      ['export const r = module.require;', 'a.js', ['X.require used as a value (line 1)']],
+      ['export const r = typeof require;', 'a.js', ['require used as a value (line 1)']]
+    ];
+    for (const [line, kind, hits] of stillHits) expect(appImportsIn(line, names, kind), line).toEqual(hits);
+  });
+
   it('p7/sigterm10: each file kind is parsed as its own kind (.ts takes <T>casts, .tsx and .jsx take JSX)', async () => {
     const names = await appWorkspaceNames();
     const cast = "const v = <string>raw; import { x } from '@kanei/api';";
@@ -301,6 +356,17 @@ async function appWorkspaceNames(): Promise<string[]> {
  * `typeReferenceDirectives`. Any other use of `require`, of `X.require`, of a createRequire name or of a `createRequire(…)`
  * result as a value (`const r = require`, `f(require)`, `{ require }`) is a hit as well (strict; packages/ has none of these
  * today). The characters inside strings (`eval("…")`, `new Function("…")`) still never count.
+ * p7/sigterm12 (p7-sigterm11-accept2 Low-2): also hits (strict; packages/ has none of these today): a destructured `require`
+ * or `_load` key (`const { require: r } = module`); a call of `X._load(…)` (its name is judged as above) and `X._load` as a
+ * value; a call through a key that is not plain characters (`module['req' + 'uire'](…)`, and `.call` / `.apply` / `.bind`
+ * on one); any read of `import.meta` other than `.url` and a called `.resolve` (`const res = import.meta.resolve`,
+ * `const { resolve } = import.meta`); and a name that starts with `#` (a package.json `imports` alias, whose target is not
+ * read here).
+ * p7/sigterm12 (p7-sigterm11-accept2 Low-3): the value-use hits above no longer count a name in a type (`typeof require`
+ * inside a type), a `require` the file declares itself (a parameter, variable, function or import that is not `declare`d
+ * and does not hold a createRequire(…) result), or `o.require` read on a parameter `o` or on a local whose value is an
+ * object literal. A call of such a local `require('…')` is still read and judged by its name, and `X.require` on anything
+ * else (`module`, `globalThis`, `const g = globalThis`) is still a hit.
  */
 function appImportsIn(text: string, names: string[], fileName = 'inline.tsx'): string[] {
   const file = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, scriptKindOf(fileName));
@@ -353,6 +419,9 @@ function appImportsIn(text: string, names: string[], fileName = 'inline.tsx'): s
   }
   const isAccess = (node: ts.Node): node is ts.PropertyAccessExpression | ts.ElementAccessExpression =>
     ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
+  /** p7/sigterm12 (Low-2): `X[<not plain characters>]`. */
+  const isComputedAccess = (node: ts.Node): boolean =>
+    ts.isElementAccessExpression(node) && !ts.isStringLiteralLike(node.argumentExpression);
   function isCreateRequireRef(expression: ts.Expression): boolean {
     const target = bare(expression);
     return (ts.isIdentifier(target) && createRequireNames.has(target.text)) || (isAccess(target) && propertyKey(target) === 'createRequire');
@@ -394,6 +463,18 @@ function appImportsIn(text: string, names: string[], fileName = 'inline.tsx'): s
         const list = node.arguments[1];
         if (key === 'call') take('require.call()', node, list);
         else take('require.apply()', node, list !== undefined && ts.isArrayLiteralExpression(list) ? list.elements[0] : undefined);
+      } else if (key === '_load' && object !== undefined) take('X._load()', node, node.arguments[0]);
+      // p7/sigterm12 (Low-2): a call through a key that is not plain characters, or .call / .apply / .bind on one.
+      const through = (key === 'call' || key === 'apply' || key === 'bind') && object !== undefined ? object : callee;
+      if (isComputedAccess(through)) problems.push(`computed member call (line ${lineOf(node)})`);
+    }
+    // p7/sigterm12 (Low-2): a destructured require or _load key (and a destructured key that is not plain characters).
+    if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)) {
+      const keyNode = node.propertyName ?? node.name;
+      const keyName = nameText(keyNode);
+      if (keyName === 'require' || keyName === '_load') problems.push(`${keyName} destructured (line ${lineOf(node)})`);
+      else if (ts.isComputedPropertyName(keyNode) && !ts.isStringLiteralLike(keyNode.expression)) {
+        problems.push(`computed destructured key (line ${lineOf(node)})`);
       }
     }
     // p7/sigterm11 (e): a require (or createRequire) reference that the reads above do not consume is a hit.
@@ -438,12 +519,98 @@ function appImportsIn(text: string, names: string[], fileName = 'inline.tsx'): s
     const named = parent as { name?: ts.Node; propertyName?: ts.Node };
     return named.name === identifier || named.propertyName === identifier;
   }
+  /** p7/sigterm12 (Low-3): true inside a type (`typeof require` in a type, a type reference), never in an expression. */
+  function inType(node: ts.Node): boolean {
+    return ts.findAncestor(node.parent, candidate => ts.isTypeQueryNode(candidate) || ts.isTypeReferenceNode(candidate)) !== undefined;
+  }
+  function bindsName(name: ts.BindingName, text: string): boolean {
+    if (ts.isIdentifier(name)) return name.text === text;
+    return name.elements.some(element => !ts.isOmittedExpression(element) && bindsName(element.name, text));
+  }
+  /** The node that declares `text` in the scope list of `scope` (parameters, statements, imports), if any. */
+  function declarationIn(scope: ts.Node, text: string): ts.Node | undefined {
+    if (ts.isFunctionLike(scope)) {
+      const parameter = scope.parameters.find(candidate => bindsName(candidate.name, text));
+      if (parameter !== undefined) return parameter;
+      if ((ts.isFunctionExpression(scope) || ts.isClassExpression(scope)) && scope.name?.text === text) return scope;
+    }
+    if (ts.isCatchClause(scope) && scope.variableDeclaration !== undefined && bindsName(scope.variableDeclaration.name, text)) {
+      return scope.variableDeclaration;
+    }
+    if ((ts.isForStatement(scope) || ts.isForInStatement(scope) || ts.isForOfStatement(scope)) && scope.initializer !== undefined &&
+      ts.isVariableDeclarationList(scope.initializer)) {
+      return scope.initializer.declarations.find(declaration => bindsName(declaration.name, text));
+    }
+    const statements = ts.isSourceFile(scope) || ts.isBlock(scope) || ts.isModuleBlock(scope) ? scope.statements
+      : ts.isCaseBlock(scope) ? scope.clauses.flatMap(clause => [...clause.statements]) : [];
+    for (const statement of statements) {
+      if (ts.isVariableStatement(statement)) {
+        const found = statement.declarationList.declarations.find(declaration => bindsName(declaration.name, text));
+        if (found !== undefined) return found;
+      } else if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name?.text === text) {
+        return statement;
+      } else if (ts.isImportEqualsDeclaration(statement) && statement.name.text === text) {
+        return statement;
+      } else if (ts.isImportDeclaration(statement) && statement.importClause !== undefined) {
+        const clause = statement.importClause;
+        if (clause.name?.text === text) return clause;
+        const bindings = clause.namedBindings;
+        if (bindings !== undefined && ts.isNamespaceImport(bindings) && bindings.name.text === text) return bindings;
+        if (bindings !== undefined && ts.isNamedImports(bindings)) {
+          const specifier = bindings.elements.find(element => element.name.text === text);
+          if (specifier !== undefined) return specifier;
+        }
+      }
+    }
+    return undefined;
+  }
+  /** The declaration that `identifier` refers to in this file (nearest scope first), or undefined for a free name. */
+  function localDeclarationOf(identifier: ts.Identifier): ts.Node | undefined {
+    for (let scope: ts.Node | undefined = identifier.parent; scope !== undefined; scope = scope.parent) {
+      const found = declarationIn(scope, identifier.text);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+  /** A declaration that gives a real local value (not `declare`d, not in a declaration file). */
+  function isRealLocal(declaration: ts.Node | undefined): declaration is ts.Node {
+    return declaration !== undefined && !file.isDeclarationFile && ts.findAncestor(declaration, candidate =>
+      ts.canHaveModifiers(candidate) && (ts.getModifiers(candidate) ?? []).some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword)) === undefined;
+  }
+  /** p7/sigterm12 (Low-3): `o` of `o.require` is a parameter, or a local whose value is an object literal. */
+  function isPlainObjectLocal(base: ts.Expression): boolean {
+    if (!ts.isIdentifier(base)) return false;
+    const declaration = localDeclarationOf(base);
+    if (!isRealLocal(declaration)) return false;
+    if (ts.isParameter(declaration)) return true;
+    return ts.isVariableDeclaration(declaration) && ts.isIdentifier(declaration.name) && declaration.initializer !== undefined &&
+      ts.isObjectLiteralExpression(bare(declaration.initializer));
+  }
+  /** p7/sigterm12 (Low-2): `import.meta.url`, and `import.meta.resolve` when it is called; any other read is a hit. */
+  function isAllowedMetaRead(meta: ts.MetaProperty): boolean {
+    const wrapped = outer(meta);
+    const parent = wrapped.parent;
+    if (!isAccess(parent) || parent.expression !== wrapped) return false;
+    const key = propertyKey(parent);
+    return key === 'url' || (key === 'resolve' && consumed(meta));
+  }
   function valueUseOf(node: ts.Node): string | undefined {
     if (ts.isIdentifier(node) && !isNamePosition(node)) {
-      if ((node.text === 'require' || requireNames.has(node.text)) && !consumed(node)) return 'require';
+      if ((node.text === 'require' || requireNames.has(node.text)) && !consumed(node)) {
+        // p7/sigterm12 (Low-3): not in a type, and not a `require` the file declares itself (unless it holds createRequire(…)).
+        if (inType(node)) return undefined;
+        if (node.text === 'require' && !requireNames.has('require') && isRealLocal(localDeclarationOf(node))) return undefined;
+        return 'require';
+      }
       if (createRequireNames.has(node.text) && !isCallee(node)) return 'createRequire';
     } else if (isAccess(node) && propertyKey(node) === 'require' && !consumed(node)) {
+      if (isPlainObjectLocal(bare(node.expression))) return undefined;
       return 'X.require';
+    } else if (isAccess(node) && propertyKey(node) === '_load' && !isCallee(node)) {
+      return 'X._load';
+    } else if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword && node.name.text === 'meta' &&
+      !isAllowedMetaRead(node)) {
+      return 'import.meta';
     } else if (isAccess(node) && propertyKey(node) === 'createRequire' && !isCallee(node)) {
       return 'X.createRequire';
     } else if (ts.isCallExpression(node) && isCreateRequireCall(node) && !consumed(node)) {
@@ -457,7 +624,8 @@ function appImportsIn(text: string, names: string[], fileName = 'inline.tsx'): s
   }
   visit(file);
   const hits = [...new Set(specifiers)].filter(specifier =>
-    names.some(name => specifier === name || specifier.startsWith(`${name}/`)) || /(^|\/)apps(\/|$)/.test(specifier));
+    names.some(name => specifier === name || specifier.startsWith(`${name}/`)) || /(^|\/)apps(\/|$)/.test(specifier) ||
+    specifier.startsWith('#'));
   return [...problems, ...hits];
 }
 
