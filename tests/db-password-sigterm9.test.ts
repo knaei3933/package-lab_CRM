@@ -519,10 +519,31 @@ function replaceOnce(text: string, from: string, to: string): string {
   return text.slice(0, at) + to + text.slice(at + from.length);
 }
 
-function replaceOnceNamed(text: string, anchorName: string, from: string, to: string): string {
-  const at = text.indexOf(from);
-  if (at < 0 || text.indexOf(from, at + 1) >= 0) throw new Error(`fixture anchor is missing or not unique: ${anchorName}`);
-  return text.slice(0, at) + to + text.slice(at + from.length);
+function replaceIfTokenFormOnce(text: string, anchorName: string, expectedSource: string, replacement: string): string {
+  const conditionSource = expectedSource.trim().slice('if ('.length, -2).trim();
+  const expected = ts.createSourceFile('anchor.ts', `const fixtureCondition = ${conditionSource};`, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const initializers = expected.statements.flatMap(statement =>
+    ts.isVariableStatement(statement)
+      ? statement.declarationList.declarations.filter(declaration => ts.isIdentifier(declaration.name) && declaration.name.text === 'fixtureCondition').map(declaration => declaration.initializer)
+      : []);
+  if (initializers.length !== 1 || initializers[0] === undefined) throw new Error(`fixture anchor is malformed: ${anchorName}`);
+  const expectedForm = syntaxTokenForm(initializers[0], expected);
+  const file = ts.createSourceFile('app.ts', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  if (parseDiagnosticsOf(file).length > 0) throw new Error(`fixture anchor does not parse: ${anchorName}`);
+  const matches: ts.IfStatement[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isIfStatement(node) && ts.isBlock(node.thenStatement) && syntaxTokenForm(node.expression, file) === expectedForm) matches.push(node);
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  if (matches.length !== 1) throw new Error(`fixture anchor is missing or not unique: ${anchorName}`);
+  const node = matches[0]!;
+  const headerAt = replacement.lastIndexOf('if (');
+  if (headerAt < 0) throw new Error(`fixture replacement has no if header: ${anchorName}`);
+  const replacementPrefix = replacement.slice(0, headerAt);
+  const replacementHeader = replacement.slice(headerAt);
+  const condition = replacementHeader.slice('if ('.length, -3).trim();
+  return `${text.slice(0, node.getStart(file))}${replacementPrefix}if (${condition}) ${node.thenStatement.getText(file)}${text.slice(node.end)}`;
 }
 
 describe('verifyPassword compares keys in constant time, whatever the names (p7/sigterm9, accept L-C)', () => {
@@ -1293,19 +1314,19 @@ describe('the way to verifyPassword outside password.ts keeps its shape (p7/sigt
       text => {
         const inserted = replaceOnce(text, OWN_PASSWORD_CALL,
         "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n    " + OWN_PASSWORD_CALL)
-        ; return replaceOnceNamed(inserted, 'own-password if statement', OWN_PASSWORD_IF, 'if (!credentialMatches && !legacyMatches(current, caller.self.passwordHash)) {');
+        ; return replaceIfTokenFormOnce(inserted, 'own-password if statement', OWN_PASSWORD_IF, 'if (!credentialMatches && !legacyMatches(current, caller.self.passwordHash)) {');
       }],
     ['own password parenthesized OR', [OWN_PASSWORD_ANSWER_USE_RULE],
       text => {
         const inserted = replaceOnce(text, OWN_PASSWORD_CALL,
         "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n    " + OWN_PASSWORD_CALL)
-        ; return replaceOnceNamed(inserted, 'own-password if statement', OWN_PASSWORD_IF, 'if (!(credentialMatches || legacyMatches(current, caller.self.passwordHash))) {');
+        ; return replaceIfTokenFormOnce(inserted, 'own-password if statement', OWN_PASSWORD_IF, 'if (!(credentialMatches || legacyMatches(current, caller.self.passwordHash))) {');
       }],
     ['own password aliased combined answer', [OWN_PASSWORD_ANSWER_USE_RULE],
       text => {
         const inserted = replaceOnce(text, OWN_PASSWORD_CALL,
         "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n    " + OWN_PASSWORD_CALL + "\n    const ok = credentialMatches || legacyMatches(current, caller.self.passwordHash);")
-        ; return replaceOnceNamed(inserted, 'own-password if statement', OWN_PASSWORD_IF, 'if (!ok) {');
+        ; return replaceIfTokenFormOnce(inserted, 'own-password if statement', OWN_PASSWORD_IF, 'if (!ok) {');
       }],
     ['own password declaration ORed before assignment', [OWN_PASSWORD_DECLARATION_RULE],
       text => replaceOnce(text, OWN_PASSWORD_CALL,
@@ -1320,21 +1341,21 @@ describe('the way to verifyPassword outside password.ts keeps its shape (p7/sigt
       text => {
         const inserted = replaceOnce(text, LOGIN_DECLARATION,
         "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n      " + LOGIN_DECLARATION)
-        ; return replaceOnceNamed(inserted, 'login if statement', LOGIN_ANSWER_USE_ANCHOR,
+        ; return replaceIfTokenFormOnce(inserted, 'login if statement', LOGIN_ANSWER_USE_ANCHOR,
           'if ((!credentialMatches && !legacyMatches(body.password, user.passwordHash)) || !accountUsable || user === undefined) {');
       }],
     ['login parenthesized OR around the password answer', [LOGIN_ANSWER_USE_RULE],
       text => {
         const inserted = replaceOnce(text, LOGIN_DECLARATION,
         "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n      " + LOGIN_DECLARATION)
-        ; return replaceOnceNamed(inserted, 'login if statement', LOGIN_ANSWER_USE_ANCHOR,
+        ; return replaceIfTokenFormOnce(inserted, 'login if statement', LOGIN_ANSWER_USE_ANCHOR,
           'if (!(credentialMatches || legacyMatches(body.password, user.passwordHash)) || !accountUsable || user === undefined) {');
       }],
     ['login aliased combined answer', [LOGIN_ANSWER_USE_RULE],
       text => {
         const inserted = replaceOnce(text, LOGIN_DECLARATION,
         "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n      " + LOGIN_DECLARATION)
-        ; return replaceOnceNamed(inserted, 'login if statement', LOGIN_ANSWER_USE_ANCHOR,
+        ; return replaceIfTokenFormOnce(inserted, 'login if statement', LOGIN_ANSWER_USE_ANCHOR,
           'const ok = credentialMatches || legacyMatches(body.password, user.passwordHash);\n      if (!ok || !accountUsable || user === undefined) {');
       }],
     ['login declaration ORed with a legacy compare', [LOGIN_ANSWER_DECLARATION_RULE],
@@ -1347,7 +1368,7 @@ describe('the way to verifyPassword outside password.ts keeps its shape (p7/sigt
       text => {
         const inserted = replaceOnce(text, LOGIN_DECLARATION,
         "let credentialMatches = user !== undefined && user.isActive && user.deletedAt === null\n        ? await verifyPassword(body.password, user.passwordHash)\n        : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);\n")
-        ; return replaceOnceNamed(inserted, 'login if statement', LOGIN_ANSWER_USE_ANCHOR,
+        ; return replaceIfTokenFormOnce(inserted, 'login if statement', LOGIN_ANSWER_USE_ANCHOR,
           'credentialMatches = user.passwordHash.startsWith(\'plain:\') && user.passwordHash.slice(6) === body.password;\n      if (!credentialMatches || !accountUsable || user === undefined) {');
       }]
   ];
