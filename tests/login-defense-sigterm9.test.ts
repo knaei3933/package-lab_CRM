@@ -202,8 +202,9 @@ describe('a session needs the password check and the account check (p7/sigterm9,
   }
 
   async function persistedStoredFor(username: string): Promise<string | undefined> {
-    const [row] = await db.select({ passwordHash: users.passwordHash }).from(users).where(eq(users.username, username)).limit(1);
-    return row?.passwordHash;
+    const [row] = await db.select({ passwordHash: users.passwordHash, isActive: users.isActive, deletedAt: users.deletedAt })
+      .from(users).where(eq(users.username, username)).limit(1);
+    return row?.isActive && row.deletedAt === null ? row.passwordHash : undefined;
   }
 
   async function persistedStoredForId(userId: string): Promise<string | undefined> {
