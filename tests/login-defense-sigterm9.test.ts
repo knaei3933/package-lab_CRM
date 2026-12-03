@@ -65,15 +65,17 @@ function legacyStoredForms(): Record<
     // node:crypto has no bcrypt implementation, so this malformed-looking value is kept random.
     bcrypt: `$2b$10$${Array.from(randomBytes(53), byte => BCRYPT_ALPHABET[byte % 64]).join('')}`,
     pbkdf2: ((salt: Buffer) => `pbkdf2:sha256:${salt.toString('hex')}:${pbkdf2Sync(PASSWORD, salt, 100000, 32, 'sha256').toString('hex')}`)(randomBytes(16)),
+    // 回数は試験を速くするため 1000。保存値の回数はそのまま pbkdf2Sync へ渡るので、ふるまいは回数によらない。
     // Werkzeug stores the salt text as UTF-8 and the key as lower-case hex, with $ separators.
-    werkzeugPbkdf2: ((salt: string) => `pbkdf2:sha256:1000$${salt}$${pbkdf2Sync(PASSWORD, salt, 1000, 32, 'sha256').toString('hex')}`)(randomBytes(12).toString('base64url')),
+    werkzeugPbkdf2: ((salt: string) => `pbkdf2:sha256:1000$${salt}$${pbkdf2Sync(PASSWORD, salt, 1000, 32, 'sha256').toString('hex')}`)(randomBytes(12).toString('hex')),
     // node:crypto cannot derive Argon2 or bcrypt; these malformed-looking candidates stay random.
     argon2Id: `$argon2id$v=19$m=65536,t=3,p=4$${randomBytes(16).toString('base64url')}$${randomBytes(32).toString('base64url')}`,
     bcrypt2a: `$2a$10$${Array.from(randomBytes(53), byte => BCRYPT_ALPHABET[byte % 64]).join('')}`,
     bcrypt2y: `$2y$10$${Array.from(randomBytes(53), byte => BCRYPT_ALPHABET[byte % 64]).join('')}`,
     djangoPbkdf2: ((salt: Buffer) => `pbkdf2_sha256$100000$${salt.toString('hex')}$${pbkdf2Sync(PASSWORD, salt, 100000, 32, 'sha256').toString('hex')}`)(randomBytes(16)),
+    // 回数は試験を速くするため 1000。保存値の回数はそのまま pbkdf2Sync へ渡るので、ふるまいは回数によらない。
     // Django stores the salt text as UTF-8 and the key as padded standard base64.
-    djangoPbkdf2Standard: ((salt: string) => `pbkdf2_sha256$1000$${salt}$${pbkdf2Sync(PASSWORD, salt, 1000, 32, 'sha256').toString('base64')}`)(randomBytes(12).toString('base64url')),
+    djangoPbkdf2Standard: ((salt: string) => `pbkdf2_sha256$1000$${salt}$${pbkdf2Sync(PASSWORD, salt, 1000, 32, 'sha256').toString('base64')}`)(randomBytes(12).toString('hex')),
     md5: `md5:${createHash('md5').update(PASSWORD).digest('hex')}`
   };
 }
