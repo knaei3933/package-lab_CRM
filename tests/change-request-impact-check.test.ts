@@ -86,7 +86,7 @@ describe('the impact amount database check', () => {
     await pool.query(`
       insert into documents (id, project_id, document_type, issuer_entity,
         seven_purchase_order_id, original_filename, created_by_user_id)
-      values ($1, $2, 'seven_po', 'seven', $4, 'impact-check.pdf', $3)
+      values ($1, $2, 'proof', 'seven', $4, 'impact-check.pdf', $3)
     `, [FIXTURE.document, FIXTURE.project, FIXTURE.user, FIXTURE.sevenPo]);
     await pool.query(`
       insert into document_versions (id, document_id, version_number, sha256,
