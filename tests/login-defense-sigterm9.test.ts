@@ -19,16 +19,21 @@
  *
  * p7/sigterm19 (p7-sigterm18-accept Medium-1 Low-1): PBKDF2 candidates also cover Django's and Werkzeug's ordinary persisted
  * forms, and sha256 also covers the common base64 digest form.
+ *
+ * p7/sigterm20 (p7-sigterm19-accept R-1): the wrappers record the stored value supplied to verifyPassword and both endpoints
+ * prove that this argument is byte-for-byte the value read from the database before the request. The comparison is a boolean
+ * only; no stored value is included in a failure message or log.
  */
 import { createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-const control = vi.hoisted(() => ({ forceTrue: false, calls: 0 }));
+const control = vi.hoisted(() => ({ forceTrue: false, calls: 0, lastStored: undefined as string | undefined }));
 
 vi.mock('../apps/api/src/password.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../apps/api/src/password.js')>();
   const verifyPassword = async (password: string, stored: string): Promise<boolean> => {
     control.calls += 1;
+    control.lastStored = stored;
     const result = await actual.verifyPassword(password, stored);
     return control.forceTrue ? true : result;
   };
@@ -194,6 +199,16 @@ describe('a session needs the password check and the account check (p7/sigterm9,
     return row?.passwordHash === before;
   }
 
+  async function persistedStoredFor(username: string): Promise<string | undefined> {
+    const [row] = await db.select({ passwordHash: users.passwordHash }).from(users).where(eq(users.username, username)).limit(1);
+    return row?.passwordHash;
+  }
+
+  async function persistedStoredForId(userId: string): Promise<string | undefined> {
+    const [row] = await db.select({ passwordHash: users.passwordHash }).from(users).where(eq(users.id, userId)).limit(1);
+    return row?.passwordHash;
+  }
+
   async function newestFailure(): Promise<AuditShape | undefined> {
     const [row] = await db.select().from(auditEvents)
       .where(and(eq(auditEvents.action, 'LOGIN_FAILED'), eq(auditEvents.entityType, 'login_guard')))
@@ -224,8 +239,12 @@ describe('a session needs the password check and the account check (p7/sigterm9,
     const sessionsBefore = await sessionCount();
     const auditBefore = await auditRowCount();
     const callsBefore = control.calls;
+    const persistedStored = await persistedStoredFor(username);
+    control.lastStored = undefined;
     const response = await app.fetch(request, { incoming: { socket: { remoteAddress: `192.0.2.${address}` } } });
     const body = await response.json().catch(() => null) as { code?: unknown } | null;
+    expect(persistedStored === undefined || (control.calls > callsBefore && control.lastStored === persistedStored),
+      'login: persisted stored value passed unchanged').toBe(true);
     return {
       status: response.status,
       code: body?.code,
@@ -241,12 +260,16 @@ describe('a session needs the password check and the account check (p7/sigterm9,
     const sessionsBefore = await sessionCount();
     const auditBefore = await auditRowCount();
     const callsBefore = control.calls;
+    const persistedStored = await persistedStoredForId(ids.active);
+    control.lastStored = undefined;
     const response = await app.fetch(new Request('http://127.0.0.1:3081/api/me/password', {
       method: 'POST',
       headers: { 'content-type': 'application/json', origin: 'http://127.0.0.1:3081', cookie: `kanei_mvp_session=${session ?? ''}` },
       body: JSON.stringify({ currentPassword })
     }), { incoming: { socket: { remoteAddress: `192.0.2.${address}` } } });
     const body = await response.json().catch(() => null) as { code?: unknown; inEffect?: unknown } | null;
+    expect(control.calls > callsBefore && control.lastStored === persistedStored,
+      'current-password step: persisted stored value passed unchanged').toBe(true);
     return {
       status: response.status, code: body?.code, inEffect: body?.inEffect, cookieSet: (response.headers.get('set-cookie') ?? '').includes('kanei_mvp_session='),
       newSessions: (await sessionCount()) - sessionsBefore,
