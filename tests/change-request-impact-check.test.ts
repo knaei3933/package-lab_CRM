@@ -16,6 +16,7 @@ const FIXTURE = {
   maker: '44444444-4444-7444-4444-444444444444',
   project: '55555555-5555-7555-5555-555555555555',
   document: '66666666-6666-7666-6666-666666666666',
+  sevenPo: '66666666-6666-7666-6666-666666666670',
   version: '77777777-7777-7777-7777-777777777777',
   order: '88888888-8888-7888-8888-888888888888',
   nullRevision: '99999999-9999-7999-9999-999999999901',
@@ -79,10 +80,14 @@ describe('the impact amount database check', () => {
         $2, $3, $4, $5)
     `, [FIXTURE.project, FIXTURE.customer, FIXTURE.seven, FIXTURE.maker, FIXTURE.user]);
     await pool.query(`
+      insert into seven_purchase_orders (id, project_id, po_number, created_by_user_id)
+      values ($1, $2, 'IMPACT-CHECK-PO', $3)
+    `, [FIXTURE.sevenPo, FIXTURE.project, FIXTURE.user]);
+    await pool.query(`
       insert into documents (id, project_id, document_type, issuer_entity,
-        original_filename, created_by_user_id)
-      values ($1, $2, 'proof', 'seven', 'impact-check.pdf', $3)
-    `, [FIXTURE.document, FIXTURE.project, FIXTURE.user]);
+        seven_purchase_order_id, original_filename, created_by_user_id)
+      values ($1, $2, 'seven_po', 'seven', $4, 'impact-check.pdf', $3)
+    `, [FIXTURE.document, FIXTURE.project, FIXTURE.user, FIXTURE.sevenPo]);
     await pool.query(`
       insert into document_versions (id, document_id, version_number, sha256,
         byte_size, storage_path, original_filename, declared_mime_type,
