@@ -127,7 +127,7 @@ describe('the impact amount database check', () => {
       convalidated: false
     });
     expect(constraints.rows[0].definition).toContain('impact_amount');
-    expect(constraints.rows[0].definition).toContain('>= 0');
+    expect(constraints.rows[0].definition).toMatch(/impact_amount.*>=.*\(0\)::numeric/);
 
     const stored = await pool.query(
       'select impact_amount from artwork_revisions where id = $1',
@@ -143,15 +143,16 @@ describe('the impact amount database check', () => {
     ];
     await expect(pool.query(`
       insert into artwork_revisions (id, film_supply_order_id, design_key,
-        revision_no, file_document_version_id, created_by_user_id,
+        revision_no, file_document_version_id, lot_marking, created_by_user_id,
         change_requested_organization, change_reason,
         change_evidence_document_version_id, impact_schedule, impact_quantity,
         impact_amount, actual_cost)
-      values ($1, $2, 'IMPACT', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      values ($1, $2, 'IMPACT', $3, $4, 'LOT-IMPACT', $5, $6, $7, $8, $9, $10, $11, $12)
     `, negativeValues)).rejects.toMatchObject({ code: '23514' });
 
     await expect(pool.query(`
       update artwork_revisions set
+        lot_marking = 'LOT-IMPACT',
         change_requested_organization = 'customer',
         change_reason = '直接更新試験',
         change_evidence_document_version_id = $2,
@@ -170,11 +171,11 @@ describe('the impact amount database check', () => {
     ];
     await pool.query(`
       insert into artwork_revisions (id, film_supply_order_id, design_key,
-        revision_no, file_document_version_id, created_by_user_id,
+        revision_no, file_document_version_id, lot_marking, created_by_user_id,
         change_requested_organization, change_reason,
         change_evidence_document_version_id, impact_schedule, impact_quantity,
         impact_amount, actual_cost)
-      values ($1, $2, 'IMPACT', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      values ($1, $2, 'IMPACT', $3, $4, 'LOT-IMPACT', $5, $6, $7, $8, $9, $10, $11, $12)
     `, zeroValues);
 
     const positiveValues = [
@@ -183,11 +184,11 @@ describe('the impact amount database check', () => {
     ];
     await pool.query(`
       insert into artwork_revisions (id, film_supply_order_id, design_key,
-        revision_no, file_document_version_id, created_by_user_id,
+        revision_no, file_document_version_id, lot_marking, created_by_user_id,
         change_requested_organization, change_reason,
         change_evidence_document_version_id, impact_schedule, impact_quantity,
         impact_amount, actual_cost)
-      values ($1, $2, 'IMPACT', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      values ($1, $2, 'IMPACT', $3, $4, 'LOT-IMPACT', $5, $6, $7, $8, $9, $10, $11, $12)
     `, positiveValues);
 
     const amounts = await pool.query(
