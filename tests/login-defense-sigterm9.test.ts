@@ -17,7 +17,8 @@
  * p7/sigterm17 (p7-sigterm16b-accept Low-2): migration-looking legacy forms fail the same way at both callers. Each assertion
  * also compares the persisted passwordHash with itself, so an in-memory promotion cannot make the endpoint appear safe.
  *
- * p7/sigterm19 (p7-sigterm18-accept Medium-1): PBKDF2 candidates also cover Django's and Werkzeug's ordinary persisted forms.
+ * p7/sigterm19 (p7-sigterm18-accept Medium-1 Low-1): PBKDF2 candidates also cover Django's and Werkzeug's ordinary persisted
+ * forms, and sha256 also covers the common base64 digest form.
  */
 import { createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -49,12 +50,13 @@ const PASSWORD = 'defense-sigterm9-right-pass';
 const BCRYPT_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789./';
 
 function legacyStoredForms(): Record<
-  'legacyMd5' | 'sha256' | 'bcrypt' | 'pbkdf2' | 'werkzeugPbkdf2' | 'argon2Id' | 'bcrypt2a' | 'bcrypt2y' | 'djangoPbkdf2' | 'djangoPbkdf2Standard' | 'md5',
+  'legacyMd5' | 'sha256' | 'sha256Base64' | 'bcrypt' | 'pbkdf2' | 'werkzeugPbkdf2' | 'argon2Id' | 'bcrypt2a' | 'bcrypt2y' | 'djangoPbkdf2' | 'djangoPbkdf2Standard' | 'md5',
   string
 > {
   return {
     legacyMd5: `legacy-md5:${createHash('md5').update(PASSWORD).digest('hex')}`,
     sha256: `sha256:${createHash('sha256').update(PASSWORD).digest('hex')}`,
+    sha256Base64: `sha256:${createHash('sha256').update(PASSWORD).digest('base64')}`,
     // node:crypto has no bcrypt implementation, so this malformed-looking value is kept random.
     bcrypt: `$2b$10$${Array.from(randomBytes(53), byte => BCRYPT_ALPHABET[byte % 64]).join('')}`,
     pbkdf2: ((salt: Buffer) => `pbkdf2:sha256:${salt.toString('hex')}:${pbkdf2Sync(PASSWORD, salt, 100000, 32, 'sha256').toString('hex')}`)(randomBytes(16)),
@@ -103,6 +105,7 @@ describe('a session needs the password check and the account check (p7/sigterm9,
   const legacyIds = {
     legacyMd5: uuidv7(),
     sha256: uuidv7(),
+    sha256Base64: uuidv7(),
     bcrypt: uuidv7(),
     pbkdf2: uuidv7(),
     werkzeugPbkdf2: uuidv7(),
@@ -116,6 +119,7 @@ describe('a session needs the password check and the account check (p7/sigterm9,
   const legacyNames = {
     legacyMd5: `defense17_legacy_md5_${suffix}`,
     sha256: `defense17_sha256_${suffix}`,
+    sha256Base64: `defense19_sha256_base64_${suffix}`,
     bcrypt: `defense17_bcrypt_${suffix}`,
     pbkdf2: `defense17_pbkdf2_${suffix}`,
     werkzeugPbkdf2: `defense19_werkzeug_pbkdf2_${suffix}`,
@@ -152,6 +156,7 @@ describe('a session needs the password check and the account check (p7/sigterm9,
     await db.insert(users).values([
       { id: legacyIds.legacyMd5, username: legacyNames.legacyMd5, passwordHash: legacyStored.legacyMd5, displayName: '移行らしき古い形', role: 'staff' },
       { id: legacyIds.sha256, username: legacyNames.sha256, passwordHash: legacyStored.sha256, displayName: 'SHA-256の古い形', role: 'staff' },
+      { id: legacyIds.sha256Base64, username: legacyNames.sha256Base64, passwordHash: legacyStored.sha256Base64, displayName: 'SHA-256 base64の古い形', role: 'staff' },
       { id: legacyIds.bcrypt, username: legacyNames.bcrypt, passwordHash: legacyStored.bcrypt, displayName: 'bcryptの古い形', role: 'staff' },
       { id: legacyIds.pbkdf2, username: legacyNames.pbkdf2, passwordHash: legacyStored.pbkdf2, displayName: 'PBKDF2の古い形', role: 'staff' },
       { id: legacyIds.werkzeugPbkdf2, username: legacyNames.werkzeugPbkdf2, passwordHash: legacyStored.werkzeugPbkdf2, displayName: 'Werkzeug PBKDF2の古い形', role: 'staff' },
