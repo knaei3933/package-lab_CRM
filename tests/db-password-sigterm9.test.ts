@@ -67,6 +67,13 @@
  *         handleLogin declares it as const from the exact two awaited answers and reads it only in
  *         `if (!credentialMatches || !accountUsable || user === undefined)`. These token forms are constants in this test;
  *         change app.ts and them in the same commit.
+ *
+ * p7/sigterm16 (p7-sigterm15-accept Low-1): a legacy value other than `plain:`, raw or empty must not be promoted to scrypt
+ * before the answer in either caller. One syntax-tree rule covers every spelling and every legacy format: app.ts never makes
+ * a passwordHash property the target of an assignment (`=`, `??=`, `||=`, `&&=` and every other assignment operator), through
+ * either `.passwordHash` or `["passwordHash"]`; it also never rewrites a passwordHash carried by destructuring assignment.
+ * Object literals, reads and type declarations do not count as writes. If app.ts is missing or cannot parse, the existing
+ * named rule fails; if its syntax tree has no passwordHash anchor at all, a named anchor rule fails.
  */
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -1018,6 +1025,10 @@ const LOGIN_ANSWER_FORM = '! credentialMatches || ! accountUsable || user === un
 const LOGIN_ANSWER_USE_ANCHOR = 'if (!credentialMatches || !accountUsable || user === undefined) {';
 const LOGIN_IF_FORM =
   "if ( ! credentialMatches || ! accountUsable || user === undefined ) { await recordAuditEvent ( tx , { projectId : null , actorUserId : null , action : 'LOGIN_FAILED' , entityType : 'login_guard' , entityId : guardEntityId , beforeState : null , afterState : { reason : 'invalid_credentials_or_inactive_user' , observedAt : now . toISOString ( ) , sourceFailureCount : gate . sourceFailureCount + 1 , identityFailureCount : gate . identityFailureCount + 1 } , occurredAt : now , requestMetadata : { operation : 'auth:login_failed' , remoteAddress } } ) ; return { outcome : 'invalid_credentials' as const } ; }";
+const PASSWORD_HASH_WRITE_RULE =
+  'app.ts writes no passwordHash property by direct assignment or destructuring assignment (change app.ts and this rule in the same commit)';
+const PASSWORD_HASH_ANCHOR_RULE =
+  'app.ts holds at least one passwordHash syntax anchor (fixture anchor)';
 
 /** The `X.post(<path>, …)` calls of `file` whose first argument is `path` (a string) or the name `pathName`. */
 function postHandlers(file: ts.SourceFile, test: (first: ts.Expression) => boolean): ts.CallExpression[] {
@@ -1147,6 +1158,59 @@ function answerUseViolations(file: ts.SourceFile): string[] {
   return broken;
 }
 
+/** A property name that selects `passwordHash`, written as an identifier, quoted key or constant string index. */
+function isPasswordHashPropertyName(node: ts.Node): boolean {
+  return (ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && node.text === 'passwordHash';
+}
+
+function isPasswordHashPropertyTarget(expression: ts.Expression): boolean {
+  const target = bareExpression(expression);
+  if (ts.isPropertyAccessExpression(target)) return isPasswordHashPropertyName(target.name);
+  if (ts.isElementAccessExpression(target)) return isPasswordHashPropertyName(target.argumentExpression);
+  return false;
+}
+
+function destructuringWritesPasswordHash(target: ts.Expression): boolean {
+  const visit = (node: ts.Node): boolean => {
+    if (ts.isObjectLiteralExpression(node)) {
+      return node.properties.some(property => {
+        if (ts.isPropertyAssignment(property)) {
+          const name = ts.isComputedPropertyName(property.name) ? property.name.expression : property.name;
+          if (isPasswordHashPropertyName(name)) return true;
+          return destructuringWritesPasswordHash(property.initializer);
+        }
+        if (ts.isShorthandPropertyAssignment(property)) return isPasswordHashPropertyName(property.name);
+        return false;
+      });
+    }
+    if (ts.isArrayLiteralExpression(node)) return node.elements.some(element => destructuringWritesPasswordHash(element));
+    return false;
+  };
+  return visit(bareExpression(target));
+}
+
+/**
+ * p7/sigterm16 (p7-sigterm15-accept Low-1): reject any rewrite of a stored password before `verifyPassword` decides its fate.
+ * The check reads the syntax tree, so comments and the insides of unrelated strings never make a false hit. Object literals
+ * passed to `.set`, insert values and type declarations are not assignment targets and therefore do not count.
+ */
+function passwordHashWriteViolations(file: ts.SourceFile): string[] {
+  let anchors = 0;
+  const broken: string[] = [];
+  const visit = (node: ts.Node): void => {
+    if ((ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && node.text === 'passwordHash') anchors += 1;
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+      const target = bareExpression(node.left);
+      if (isPasswordHashPropertyTarget(target) || destructuringWritesPasswordHash(target)) broken.push(PASSWORD_HASH_WRITE_RULE);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  if (anchors === 0) broken.push(PASSWORD_HASH_ANCHOR_RULE);
+  return broken;
+}
+
 /**
  * p7/sigterm13 (vi-c): app.ts reaches the password check through the imported verifyPassword only — it imports it from
  * ./password.js by its own name, declares no other binding of that name, never assigns it, and calls it exactly where it
@@ -1215,6 +1279,7 @@ function callerViolations(source: string): string[] {
     (ts.isStringLiteralLike(first) && first.text === '/api/me/password'));
   if (!ownPathDeclared || ownPassword.length !== 1 || inside(ownPassword[0]!) !== 1) broken.push(CALLER_OWN_PASSWORD);
   broken.push(...answerUseViolations(file));
+  broken.push(...passwordHashWriteViolations(file));
   return broken;
 }
 
@@ -1370,7 +1435,13 @@ describe('the way to verifyPassword outside password.ts keeps its shape (p7/sigt
         "let credentialMatches = user !== undefined && user.isActive && user.deletedAt === null\n        ? await verifyPassword(body.password, user.passwordHash)\n        : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);\n")
         ; return replaceIfTokenFormOnce(inserted, 'login if statement', LOGIN_ANSWER_USE_ANCHOR,
           'credentialMatches = user.passwordHash.startsWith(\'plain:\') && user.passwordHash.slice(6) === body.password;\n      if (!credentialMatches || !accountUsable || user === undefined) {');
-      }]
+      }],
+    ['a direct passwordHash assignment before verification', [PASSWORD_HASH_WRITE_RULE],
+      text => `${text}\nuser.passwordHash = await hashPassword(body.password);\n`],
+    ['a nullish assignment through the quoted passwordHash key', [PASSWORD_HASH_WRITE_RULE],
+      text => `${text}\n(user as Record<string, unknown>)['passwordHash'] ??= 'scrypt:before:answer';\n`],
+    ['a passwordHash destructuring assignment before verification', [PASSWORD_HASH_WRITE_RULE],
+      text => `${text}\n({ passwordHash } = user);\n`]
   ];
 
   for (const [name, rules, make] of callerBreaking) {
@@ -1392,5 +1463,11 @@ describe('the way to verifyPassword outside password.ts keeps its shape (p7/sigt
       `// verifyPassword(current, x); ${words}\n    void ${JSON.stringify(`${words} verifyPassword(a, b)`)};\n    ${OWN_PASSWORD_CALL}`);
     expect(callerViolations(app), 'app.ts').toEqual([]);
     expect(cryptoPatchViolations(API_APP_TS, app), 'app.ts patch').toEqual([]);
+  });
+
+  it('passwordHash writes in comments and strings keep p7/sigterm16', async () => {
+    const note = `// user.passwordHash = 'scrypt:comment';\n/* user.passwordHash ??= 'scrypt:block'; */\n` +
+      `const SG16_NOTE = { note: 'user["passwordHash"] ||= "scrypt:string";' };\nvoid SG16_NOTE;\n`;
+    expect(callerViolations((await repoSource(API_APP_TS)) + note), 'app.ts').toEqual([]);
   });
 });
