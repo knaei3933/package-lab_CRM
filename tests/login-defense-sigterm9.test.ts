@@ -46,13 +46,22 @@ const PASSWORD = 'defense-sigterm9-right-pass';
 
 const BCRYPT_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789./';
 
-function legacyStoredForms(): Record<'legacyMd5' | 'sha256' | 'bcrypt' | 'pbkdf2', string> {
+function legacyStoredForms(): Record<
+  'legacyMd5' | 'sha256' | 'bcrypt' | 'pbkdf2' | 'argon2Id' | 'bcrypt2a' | 'bcrypt2y' | 'djangoPbkdf2' | 'md5',
+  string
+> {
   return {
     legacyMd5: `legacy-md5:${createHash('md5').update(PASSWORD).digest('hex')}`,
     sha256: `sha256:${createHash('sha256').update(PASSWORD).digest('hex')}`,
     // node:crypto has no bcrypt implementation, so this malformed-looking value is kept random.
     bcrypt: `$2b$10$${Array.from(randomBytes(53), byte => BCRYPT_ALPHABET[byte % 64]).join('')}`,
-    pbkdf2: ((salt: Buffer) => `pbkdf2:sha256:${salt.toString('hex')}:${pbkdf2Sync(PASSWORD, salt, 100000, 32, 'sha256').toString('hex')}`)(randomBytes(16))
+    pbkdf2: ((salt: Buffer) => `pbkdf2:sha256:${salt.toString('hex')}:${pbkdf2Sync(PASSWORD, salt, 100000, 32, 'sha256').toString('hex')}`)(randomBytes(16)),
+    // node:crypto cannot derive Argon2 or bcrypt; these malformed-looking candidates stay random.
+    argon2Id: `$argon2id$v=19$m=65536,t=3,p=4$${randomBytes(16).toString('base64url')}$${randomBytes(32).toString('base64url')}`,
+    bcrypt2a: `$2a$10$${Array.from(randomBytes(53), byte => BCRYPT_ALPHABET[byte % 64]).join('')}`,
+    bcrypt2y: `$2y$10$${Array.from(randomBytes(53), byte => BCRYPT_ALPHABET[byte % 64]).join('')}`,
+    djangoPbkdf2: ((salt: Buffer) => `pbkdf2_sha256$100000$${salt.toString('hex')}$${pbkdf2Sync(PASSWORD, salt, 100000, 32, 'sha256').toString('hex')}`)(randomBytes(16)),
+    md5: `md5:${createHash('md5').update(PASSWORD).digest('hex')}`
   };
 }
 
@@ -89,13 +98,23 @@ describe('a session needs the password check and the account check (p7/sigterm9,
     legacyMd5: uuidv7(),
     sha256: uuidv7(),
     bcrypt: uuidv7(),
-    pbkdf2: uuidv7()
+    pbkdf2: uuidv7(),
+    argon2Id: uuidv7(),
+    bcrypt2a: uuidv7(),
+    bcrypt2y: uuidv7(),
+    djangoPbkdf2: uuidv7(),
+    md5: uuidv7()
   };
   const legacyNames = {
     legacyMd5: `defense17_legacy_md5_${suffix}`,
     sha256: `defense17_sha256_${suffix}`,
     bcrypt: `defense17_bcrypt_${suffix}`,
-    pbkdf2: `defense17_pbkdf2_${suffix}`
+    pbkdf2: `defense17_pbkdf2_${suffix}`,
+    argon2Id: `defense18_argon2id_${suffix}`,
+    bcrypt2a: `defense18_bcrypt_2a_${suffix}`,
+    bcrypt2y: `defense18_bcrypt_2y_${suffix}`,
+    djangoPbkdf2: `defense18_django_pbkdf2_${suffix}`,
+    md5: `defense18_md5_${suffix}`
   };
   const legacyStored = legacyStoredForms();
   const malformedStored = {
@@ -124,7 +143,12 @@ describe('a session needs the password check and the account check (p7/sigterm9,
       { id: legacyIds.legacyMd5, username: legacyNames.legacyMd5, passwordHash: legacyStored.legacyMd5, displayName: '移行らしき古い形', role: 'staff' },
       { id: legacyIds.sha256, username: legacyNames.sha256, passwordHash: legacyStored.sha256, displayName: 'SHA-256の古い形', role: 'staff' },
       { id: legacyIds.bcrypt, username: legacyNames.bcrypt, passwordHash: legacyStored.bcrypt, displayName: 'bcryptの古い形', role: 'staff' },
-      { id: legacyIds.pbkdf2, username: legacyNames.pbkdf2, passwordHash: legacyStored.pbkdf2, displayName: 'PBKDF2の古い形', role: 'staff' }
+      { id: legacyIds.pbkdf2, username: legacyNames.pbkdf2, passwordHash: legacyStored.pbkdf2, displayName: 'PBKDF2の古い形', role: 'staff' },
+      { id: legacyIds.argon2Id, username: legacyNames.argon2Id, passwordHash: legacyStored.argon2Id, displayName: 'Argon2idの古い形', role: 'staff' },
+      { id: legacyIds.bcrypt2a, username: legacyNames.bcrypt2a, passwordHash: legacyStored.bcrypt2a, displayName: 'bcrypt 2aの古い形', role: 'staff' },
+      { id: legacyIds.bcrypt2y, username: legacyNames.bcrypt2y, passwordHash: legacyStored.bcrypt2y, displayName: 'bcrypt 2yの古い形', role: 'staff' },
+      { id: legacyIds.djangoPbkdf2, username: legacyNames.djangoPbkdf2, passwordHash: legacyStored.djangoPbkdf2, displayName: 'Django PBKDF2の古い形', role: 'staff' },
+      { id: legacyIds.md5, username: legacyNames.md5, passwordHash: legacyStored.md5, displayName: 'md5の古い形', role: 'staff' }
     ]);
   });
 
