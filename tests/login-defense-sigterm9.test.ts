@@ -135,7 +135,11 @@ describe('a session needs the password check and the account check (p7/sigterm9,
 
   async function sessionCount(): Promise<number> {
     const rows = await db.select({ n: sql<number>`count(*)::int` }).from(sessions)
-    .where(inArray(sessions.userId, [...Object.values(ids), ...Object.values(malformedIds)]));
+    .where(inArray(sessions.userId, [
+      ...Object.values(ids),
+      ...Object.values(malformedIds),
+      ...Object.values(legacyIds)
+    ]));
     return rows[0]?.n ?? -1;
   }
 
@@ -203,7 +207,7 @@ describe('a session needs the password check and the account check (p7/sigterm9,
     }), { incoming: { socket: { remoteAddress: `192.0.2.${address}` } } });
     const body = await response.json().catch(() => null) as { code?: unknown; inEffect?: unknown } | null;
     return {
-      status: response.status, code: body?.code, inEffect: body?.inEffect,
+      status: response.status, code: body?.code, inEffect: body?.inEffect, cookieSet: (response.headers.get('set-cookie') ?? '').includes('kanei_mvp_session='),
       newSessions: (await sessionCount()) - sessionsBefore,
       newAuditRows: (await auditRowCount()) - auditBefore,
       verifyCalls: control.calls - callsBefore
@@ -287,7 +291,7 @@ describe('a session needs the password check and the account check (p7/sigterm9,
       try {
         const result = await ownPasswordStep(session, PASSWORD);
         expect(result, `${kind} stored value: current-password step`).toEqual({
-          status: 422, code: 'CURRENT_PASSWORD_INCORRECT', inEffect: undefined, newSessions: 0, newAuditRows: 1, verifyCalls: 1
+          status: 422, code: 'CURRENT_PASSWORD_INCORRECT', inEffect: undefined, cookieSet: false, newSessions: 0, newAuditRows: 1, verifyCalls: 1
         });
         expect(await newestFailure(), `${kind} stored value: current-password audit row`).toMatchObject({
           action: 'LOGIN_FAILED', entityType: 'login_guard', reason: 'invalid_current_password'
@@ -297,7 +301,7 @@ describe('a session needs the password check and the account check (p7/sigterm9,
       }
     }
     expect(await ownPasswordStep(session, PASSWORD), 'the valid stored value was restored').toEqual({
-      status: 200, code: undefined, inEffect: false, newSessions: 0, newAuditRows: 0, verifyCalls: 1
+      status: 200, code: undefined, inEffect: false, cookieSet: false, newSessions: 0, newAuditRows: 0, verifyCalls: 1
     });
   });
 
@@ -331,7 +335,7 @@ describe('a session needs the password check and the account check (p7/sigterm9,
       try {
         const result = await ownPasswordStep(session, PASSWORD);
         expect(result, `${kind} stored value: current-password step`).toEqual({
-          status: 422, code: 'CURRENT_PASSWORD_INCORRECT', inEffect: undefined, newSessions: 0, newAuditRows: 1, verifyCalls: 1
+          status: 422, code: 'CURRENT_PASSWORD_INCORRECT', inEffect: undefined, cookieSet: false, newSessions: 0, newAuditRows: 1, verifyCalls: 1
         });
         expect(await newestFailure(), `${kind} stored value: current-password audit row`).toMatchObject({
           action: 'LOGIN_FAILED', entityType: 'login_guard', reason: 'invalid_current_password'
@@ -342,7 +346,7 @@ describe('a session needs the password check and the account check (p7/sigterm9,
       }
     }
     expect(await ownPasswordStep(session, PASSWORD), 'the valid stored value was restored').toEqual({
-      status: 200, code: undefined, inEffect: false, newSessions: 0, newAuditRows: 0, verifyCalls: 1
+      status: 200, code: undefined, inEffect: false, cookieSet: false, newSessions: 0, newAuditRows: 0, verifyCalls: 1
     });
   });
 
@@ -359,13 +363,13 @@ describe('a session needs the password check and the account check (p7/sigterm9,
     expect(session !== undefined && session.length > 0, 'a session cookie was set').toBe(true);
 
     expect(await ownPasswordStep(session, 'not-the-password'), 'wrong current password')
-      .toEqual({ status: 422, code: 'CURRENT_PASSWORD_INCORRECT', inEffect: undefined, newSessions: 0, newAuditRows: 1, verifyCalls: 1 });
+      .toEqual({ status: 422, code: 'CURRENT_PASSWORD_INCORRECT', inEffect: undefined, cookieSet: false, newSessions: 0, newAuditRows: 1, verifyCalls: 1 });
     expect(await ownPasswordStep(session, PASSWORD), 'right current password')
-      .toEqual({ status: 200, code: undefined, inEffect: false, newSessions: 0, newAuditRows: 0, verifyCalls: 1 });
+      .toEqual({ status: 200, code: undefined, inEffect: false, cookieSet: false, newSessions: 0, newAuditRows: 0, verifyCalls: 1 });
     control.forceTrue = true;
     try {
       expect(await ownPasswordStep(session, 'not-the-password'), 'wrong current password, check forced true')
-        .toEqual({ status: 200, code: undefined, inEffect: false, newSessions: 0, newAuditRows: 0, verifyCalls: 1 });
+        .toEqual({ status: 200, code: undefined, inEffect: false, cookieSet: false, newSessions: 0, newAuditRows: 0, verifyCalls: 1 });
     } finally {
       control.forceTrue = false;
     }
