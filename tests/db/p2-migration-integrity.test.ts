@@ -2,7 +2,7 @@
  * P2 migrations 0025–0031 (representative approval 2026-11-21) on scratch
  * databases only. Every database this file creates is named
  * kanei_crm_mvp_migration_p2_* on the test server and is dropped in afterAll;
- * kanei_crm_mvp_test itself is only used to derive the connection.
+ * kanei_crm_mvp_test_* itself is only used to derive the connection.
  *
  * Covers: (1) a fresh run to 32 migrations with the new tables, columns, enum
  * values and the widened users_role_valid; (2) an upgrade from 0024 with real
@@ -227,10 +227,10 @@ describe('P2 migrations on an empty database', () => {
     await migrate(drizzle(pool), { migrationsFolder: fullFolder });
   });
 
-  it('records all 35 migrations, ending with 0034 (P7 account profile)', async () => {
-    expect(await migrationCount(pool)).toBe(35);
+  it('records all 36 migrations, ending with 0035 (impact amount check)', async () => {
+    expect(await migrationCount(pool)).toBe(36);
     const last = await pool.query('select created_at::text as created_at from drizzle.__drizzle_migrations order by id desc limit 1');
-    expect(last.rows[0].created_at).toBe('1796941560000');
+    expect(last.rows[0].created_at).toBe('1797027960000');
   });
 
   it('creates the four P2 tables', async () => {
@@ -340,8 +340,8 @@ describe('P2 migrations on a database already at 0024 with real rows', () => {
       await migrate(drizzle(pool), { migrationsFolder: fullFolder });
     });
 
-    it('applies the ten new migrations (0025-0034)', async () => {
-      expect(await migrationCount(pool)).toBe(35);
+    it('applies the eleven new migrations (0025-0035)', async () => {
+      expect(await migrationCount(pool)).toBe(36);
     });
 
     it('keeps every original column of every existing row unchanged', async () => {
@@ -445,7 +445,7 @@ describe('P2 migrations on a database already at 0024 with real rows', () => {
 
       it('treats a drizzle re-run as a no-op', async () => {
         await migrate(drizzle(pool), { migrationsFolder: fullFolder });
-        expect(await migrationCount(pool)).toBe(35);
+        expect(await migrationCount(pool)).toBe(36);
       });
     });
   });
