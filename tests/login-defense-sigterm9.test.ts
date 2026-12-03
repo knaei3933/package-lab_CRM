@@ -17,7 +17,7 @@
  * p7/sigterm17 (p7-sigterm16b-accept Low-2): migration-looking legacy forms fail the same way at both callers. Each assertion
  * also compares the persisted passwordHash with itself, so an in-memory promotion cannot make the endpoint appear safe.
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const control = vi.hoisted(() => ({ forceTrue: false, calls: 0 }));
@@ -48,10 +48,11 @@ const BCRYPT_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 
 function legacyStoredForms(): Record<'legacyMd5' | 'sha256' | 'bcrypt' | 'pbkdf2', string> {
   return {
-    legacyMd5: `legacy-md5:${randomBytes(16).toString('hex')}`,
-    sha256: `sha256:${randomBytes(32).toString('hex')}`,
+    legacyMd5: `legacy-md5:${createHash('md5').update(PASSWORD).digest('hex')}`,
+    sha256: `sha256:${createHash('sha256').update(PASSWORD).digest('hex')}`,
+    // node:crypto has no bcrypt implementation, so this malformed-looking value is kept random.
     bcrypt: `$2b$10$${Array.from(randomBytes(53), byte => BCRYPT_ALPHABET[byte % 64]).join('')}`,
-    pbkdf2: `pbkdf2:sha256:${randomBytes(16).toString('hex')}:${randomBytes(32).toString('hex')}`
+    pbkdf2: ((salt: Buffer) => `pbkdf2:sha256:${salt.toString('hex')}:${pbkdf2Sync(PASSWORD, salt, 100000, 32, 'sha256').toString('hex')}`)(randomBytes(16))
   };
 }
 
