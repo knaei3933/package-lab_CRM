@@ -13,7 +13,11 @@
  *
  * p7/sigterm15 (p7-sigterm14-accept Low-1): a stored value outside the strict scrypt form can only fail. The behavior pins the
  * legacy-looking prefixed form, the typed password itself and an empty stored value at both callers, with exactly one audit row.
+ *
+ * p7/sigterm17 (p7-sigterm16b-accept Low-2): migration-looking legacy forms fail the same way at both callers. Each assertion
+ * also compares the persisted passwordHash with itself, so an in-memory promotion cannot make the endpoint appear safe.
  */
+import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const control = vi.hoisted(() => ({ forceTrue: false, calls: 0 }));
@@ -39,6 +43,17 @@ if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) {
 }
 
 const PASSWORD = 'defense-sigterm9-right-pass';
+
+const BCRYPT_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789./';
+
+function legacyStoredForms(): Record<'legacyMd5' | 'sha256' | 'bcrypt' | 'pbkdf2', string> {
+  return {
+    legacyMd5: `legacy-md5:${randomBytes(16).toString('hex')}`,
+    sha256: `sha256:${randomBytes(32).toString('hex')}`,
+    bcrypt: `$2b$10$${Array.from(randomBytes(53), byte => BCRYPT_ALPHABET[byte % 64]).join('')}`,
+    pbkdf2: `pbkdf2:sha256:${randomBytes(16).toString('hex')}:${randomBytes(32).toString('hex')}`
+  };
+}
 
 type AuditShape = {
   action: string;
@@ -69,6 +84,19 @@ describe('a session needs the password check and the account check (p7/sigterm9,
     raw: `defense9_raw_${suffix}`,
     empty: `defense9_empty_${suffix}`
   };
+  const legacyIds = {
+    legacyMd5: uuidv7(),
+    sha256: uuidv7(),
+    bcrypt: uuidv7(),
+    pbkdf2: uuidv7()
+  };
+  const legacyNames = {
+    legacyMd5: `defense17_legacy_md5_${suffix}`,
+    sha256: `defense17_sha256_${suffix}`,
+    bcrypt: `defense17_bcrypt_${suffix}`,
+    pbkdf2: `defense17_pbkdf2_${suffix}`
+  };
+  const legacyStored = legacyStoredForms();
   const malformedStored = {
     prefixed: `plain:${PASSWORD}`,
     raw: PASSWORD,
@@ -91,6 +119,12 @@ describe('a session needs the password check and the account check (p7/sigterm9,
       { id: malformedIds.raw, username: malformedNames.raw, passwordHash: malformedStored.raw, displayName: '生の保存値', role: 'staff' },
       { id: malformedIds.empty, username: malformedNames.empty, passwordHash: malformedStored.empty, displayName: '空の保存値', role: 'staff' }
     ]);
+    await db.insert(users).values([
+      { id: legacyIds.legacyMd5, username: legacyNames.legacyMd5, passwordHash: legacyStored.legacyMd5, displayName: '移行らしき古い形', role: 'staff' },
+      { id: legacyIds.sha256, username: legacyNames.sha256, passwordHash: legacyStored.sha256, displayName: 'SHA-256の古い形', role: 'staff' },
+      { id: legacyIds.bcrypt, username: legacyNames.bcrypt, passwordHash: legacyStored.bcrypt, displayName: 'bcryptの古い形', role: 'staff' },
+      { id: legacyIds.pbkdf2, username: legacyNames.pbkdf2, passwordHash: legacyStored.pbkdf2, displayName: 'PBKDF2の古い形', role: 'staff' }
+    ]);
   });
 
   afterAll(async () => {
@@ -107,6 +141,11 @@ describe('a session needs the password check and the account check (p7/sigterm9,
   async function auditRowCount(): Promise<number> {
     const rows = await db.select({ n: sql<number>`count(*)::int` }).from(auditEvents);
     return rows[0]?.n ?? -1;
+  }
+
+  async function storedHashIsUnchanged(userId: string, before: string): Promise<boolean> {
+    const [row] = await db.select({ passwordHash: users.passwordHash }).from(users).where(eq(users.id, userId)).limit(1);
+    return row?.passwordHash === before;
   }
 
   async function newestFailure(): Promise<AuditShape | undefined> {
@@ -252,6 +291,51 @@ describe('a session needs the password check and the account check (p7/sigterm9,
         expect(await newestFailure(), `${kind} stored value: current-password audit row`).toMatchObject({
           action: 'LOGIN_FAILED', entityType: 'login_guard', reason: 'invalid_current_password'
         });
+      } finally {
+        await db.update(users).set({ passwordHash: activeStored }).where(eq(users.id, ids.active));
+      }
+    }
+    expect(await ownPasswordStep(session, PASSWORD), 'the valid stored value was restored').toEqual({
+      status: 200, code: undefined, inEffect: false, newSessions: 0, newAuditRows: 0, verifyCalls: 1
+    });
+  });
+
+  it('migration-looking stored values fail login without changing the persisted value (p7/sigterm17)', async () => {
+    control.forceTrue = false;
+    for (const [kind, userId] of Object.entries(legacyIds) as Array<[keyof typeof legacyIds, string]>) {
+      const result = await login(legacyNames[kind], PASSWORD);
+      expect(result, `${kind} stored value: login`).toEqual({
+        status: 401, code: 'INVALID_CREDENTIALS', cookieSet: false, newSessions: 0, newAuditRows: 1, verifyCalls: 1
+      });
+      expect(await newestFailure(), `${kind} stored value: login audit row`).toMatchObject({
+        action: 'LOGIN_FAILED', entityType: 'login_guard', reason: 'invalid_credentials_or_inactive_user'
+      });
+      expect(await storedHashIsUnchanged(userId, legacyStored[kind]), `${kind}: persisted stored value unchanged`).toBe(true);
+    }
+  });
+
+  it('migration-looking stored values fail the current-password step without changing the persisted value (p7/sigterm17)', async () => {
+    control.forceTrue = false;
+    address += 1;
+    const signIn = await app.fetch(new Request('http://127.0.0.1:3081/api/auth/login', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: 'http://127.0.0.1:3081' },
+      body: JSON.stringify({ username: names.active, password: PASSWORD })
+    }), { incoming: { socket: { remoteAddress: `192.0.2.${address}` } } });
+    expect(signIn.status, 'sign in for migration-looking current-password checks').toBe(201);
+    const session = /(?:^|[;,]\s*)kanei_mvp_session=([^;,\s]+)/.exec(signIn.headers.get('set-cookie') ?? '')?.[1];
+    expect(session !== undefined && session.length > 0, 'a session cookie was set for migration-looking checks').toBe(true);
+    for (const [kind, stored] of Object.entries(legacyStored) as Array<[keyof typeof legacyStored, string]>) {
+      await db.update(users).set({ passwordHash: stored }).where(eq(users.id, ids.active));
+      try {
+        const result = await ownPasswordStep(session, PASSWORD);
+        expect(result, `${kind} stored value: current-password step`).toEqual({
+          status: 422, code: 'CURRENT_PASSWORD_INCORRECT', inEffect: undefined, newSessions: 0, newAuditRows: 1, verifyCalls: 1
+        });
+        expect(await newestFailure(), `${kind} stored value: current-password audit row`).toMatchObject({
+          action: 'LOGIN_FAILED', entityType: 'login_guard', reason: 'invalid_current_password'
+        });
+        expect(await storedHashIsUnchanged(ids.active, stored), `${kind}: persisted stored value unchanged`).toBe(true);
       } finally {
         await db.update(users).set({ passwordHash: activeStored }).where(eq(users.id, ids.active));
       }
