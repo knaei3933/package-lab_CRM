@@ -71,7 +71,8 @@
  * p7/sigterm16 (p7-sigterm15-accept Low-1): a legacy value other than `plain:`, raw or empty must not be promoted to scrypt
  * before the answer in either caller. One syntax-tree rule covers every spelling and every legacy format: app.ts never makes
  * a passwordHash property the target of an assignment (`=`, `??=`, `||=`, `&&=` and every other assignment operator), through
- * either `.passwordHash` or `["passwordHash"]`; it also never rewrites a passwordHash carried by destructuring assignment.
+ * either `.passwordHash` or `["passwordHash"]`; it also never rewrites a passwordHash carried by destructuring assignment,
+ * including an aliased object key, an array element and a spread element whose target expression is that property.
  * Object literals, reads and type declarations do not count as writes. If app.ts is missing or cannot parse, the existing
  * named rule fails; if its syntax tree has no passwordHash anchor at all, a named anchor rule fails.
  */
@@ -1172,6 +1173,8 @@ function isPasswordHashPropertyTarget(expression: ts.Expression): boolean {
 
 function destructuringWritesPasswordHash(target: ts.Expression): boolean {
   const visit = (node: ts.Node): boolean => {
+    if (isPasswordHashPropertyTarget(node as ts.Expression)) return true;
+    if (ts.isSpreadElement(node) || ts.isSpreadAssignment(node)) return isPasswordHashPropertyTarget((node as ts.SpreadElement | ts.SpreadAssignment).expression);
     if (ts.isObjectLiteralExpression(node)) {
       return node.properties.some(property => {
         if (ts.isPropertyAssignment(property)) {
@@ -1180,6 +1183,7 @@ function destructuringWritesPasswordHash(target: ts.Expression): boolean {
           return destructuringWritesPasswordHash(property.initializer);
         }
         if (ts.isShorthandPropertyAssignment(property)) return isPasswordHashPropertyName(property.name);
+        if (ts.isSpreadAssignment(property)) return destructuringWritesPasswordHash(property.expression);
         return false;
       });
     }
@@ -1442,6 +1446,14 @@ describe('the way to verifyPassword outside password.ts keeps its shape (p7/sigt
       text => `${text}\n(user as Record<string, unknown>)['passwordHash'] ??= 'scrypt:before:answer';\n`],
     ['a passwordHash destructuring assignment before verification', [PASSWORD_HASH_WRITE_RULE],
       text => `${text}\n({ passwordHash } = user);\n`]
+    ,['G1 (an aliased object key carries a passwordHash assignment target)', [PASSWORD_HASH_WRITE_RULE],
+      text => `${text}\n({ hash: caller.self.passwordHash } = { hash: 'scrypt:before:answer' });\n`],
+    ['G2 (an array element carries a passwordHash assignment target)', [PASSWORD_HASH_WRITE_RULE],
+      text => `${text}\n[user.passwordHash] = ['scrypt:before:answer'];\n`],
+    ['a spread array element carries a passwordHash assignment target', [PASSWORD_HASH_WRITE_RULE],
+      text => `${text}\n[...caller.self.passwordHash] = ['scrypt:before:answer'];\n`],
+    ['a spread object value carries a passwordHash assignment target', [PASSWORD_HASH_WRITE_RULE],
+      text => `${text}\n({ ...caller.self.passwordHash } = { note: 'deliberate shape' });\n`]
   ];
 
   for (const [name, rules, make] of callerBreaking) {
