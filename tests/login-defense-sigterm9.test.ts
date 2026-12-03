@@ -16,6 +16,8 @@
  *
  * p7/sigterm17 (p7-sigterm16b-accept Low-2): migration-looking legacy forms fail the same way at both callers. Each assertion
  * also compares the persisted passwordHash with itself, so an in-memory promotion cannot make the endpoint appear safe.
+ *
+ * p7/sigterm19 (p7-sigterm18-accept Medium-1): PBKDF2 candidates also cover Django's and Werkzeug's ordinary persisted forms.
  */
 import { createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -47,7 +49,7 @@ const PASSWORD = 'defense-sigterm9-right-pass';
 const BCRYPT_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789./';
 
 function legacyStoredForms(): Record<
-  'legacyMd5' | 'sha256' | 'bcrypt' | 'pbkdf2' | 'argon2Id' | 'bcrypt2a' | 'bcrypt2y' | 'djangoPbkdf2' | 'md5',
+  'legacyMd5' | 'sha256' | 'bcrypt' | 'pbkdf2' | 'werkzeugPbkdf2' | 'argon2Id' | 'bcrypt2a' | 'bcrypt2y' | 'djangoPbkdf2' | 'djangoPbkdf2Standard' | 'md5',
   string
 > {
   return {
@@ -56,11 +58,15 @@ function legacyStoredForms(): Record<
     // node:crypto has no bcrypt implementation, so this malformed-looking value is kept random.
     bcrypt: `$2b$10$${Array.from(randomBytes(53), byte => BCRYPT_ALPHABET[byte % 64]).join('')}`,
     pbkdf2: ((salt: Buffer) => `pbkdf2:sha256:${salt.toString('hex')}:${pbkdf2Sync(PASSWORD, salt, 100000, 32, 'sha256').toString('hex')}`)(randomBytes(16)),
+    // Werkzeug stores the salt text as UTF-8 and the key as lower-case hex, with $ separators.
+    werkzeugPbkdf2: ((salt: string) => `pbkdf2:sha256:1000$${salt}$${pbkdf2Sync(PASSWORD, salt, 1000, 32, 'sha256').toString('hex')}`)(randomBytes(12).toString('base64url')),
     // node:crypto cannot derive Argon2 or bcrypt; these malformed-looking candidates stay random.
     argon2Id: `$argon2id$v=19$m=65536,t=3,p=4$${randomBytes(16).toString('base64url')}$${randomBytes(32).toString('base64url')}`,
     bcrypt2a: `$2a$10$${Array.from(randomBytes(53), byte => BCRYPT_ALPHABET[byte % 64]).join('')}`,
     bcrypt2y: `$2y$10$${Array.from(randomBytes(53), byte => BCRYPT_ALPHABET[byte % 64]).join('')}`,
     djangoPbkdf2: ((salt: Buffer) => `pbkdf2_sha256$100000$${salt.toString('hex')}$${pbkdf2Sync(PASSWORD, salt, 100000, 32, 'sha256').toString('hex')}`)(randomBytes(16)),
+    // Django stores the salt text as UTF-8 and the key as padded standard base64.
+    djangoPbkdf2Standard: ((salt: string) => `pbkdf2_sha256$1000$${salt}$${pbkdf2Sync(PASSWORD, salt, 1000, 32, 'sha256').toString('base64')}`)(randomBytes(12).toString('base64url')),
     md5: `md5:${createHash('md5').update(PASSWORD).digest('hex')}`
   };
 }
@@ -99,10 +105,12 @@ describe('a session needs the password check and the account check (p7/sigterm9,
     sha256: uuidv7(),
     bcrypt: uuidv7(),
     pbkdf2: uuidv7(),
+    werkzeugPbkdf2: uuidv7(),
     argon2Id: uuidv7(),
     bcrypt2a: uuidv7(),
     bcrypt2y: uuidv7(),
     djangoPbkdf2: uuidv7(),
+    djangoPbkdf2Standard: uuidv7(),
     md5: uuidv7()
   };
   const legacyNames = {
@@ -110,10 +118,12 @@ describe('a session needs the password check and the account check (p7/sigterm9,
     sha256: `defense17_sha256_${suffix}`,
     bcrypt: `defense17_bcrypt_${suffix}`,
     pbkdf2: `defense17_pbkdf2_${suffix}`,
+    werkzeugPbkdf2: `defense19_werkzeug_pbkdf2_${suffix}`,
     argon2Id: `defense18_argon2id_${suffix}`,
     bcrypt2a: `defense18_bcrypt_2a_${suffix}`,
     bcrypt2y: `defense18_bcrypt_2y_${suffix}`,
     djangoPbkdf2: `defense18_django_pbkdf2_${suffix}`,
+    djangoPbkdf2Standard: `defense19_django_pbkdf2_${suffix}`,
     md5: `defense18_md5_${suffix}`
   };
   const legacyStored = legacyStoredForms();
@@ -144,10 +154,12 @@ describe('a session needs the password check and the account check (p7/sigterm9,
       { id: legacyIds.sha256, username: legacyNames.sha256, passwordHash: legacyStored.sha256, displayName: 'SHA-256の古い形', role: 'staff' },
       { id: legacyIds.bcrypt, username: legacyNames.bcrypt, passwordHash: legacyStored.bcrypt, displayName: 'bcryptの古い形', role: 'staff' },
       { id: legacyIds.pbkdf2, username: legacyNames.pbkdf2, passwordHash: legacyStored.pbkdf2, displayName: 'PBKDF2の古い形', role: 'staff' },
+      { id: legacyIds.werkzeugPbkdf2, username: legacyNames.werkzeugPbkdf2, passwordHash: legacyStored.werkzeugPbkdf2, displayName: 'Werkzeug PBKDF2の古い形', role: 'staff' },
       { id: legacyIds.argon2Id, username: legacyNames.argon2Id, passwordHash: legacyStored.argon2Id, displayName: 'Argon2idの古い形', role: 'staff' },
       { id: legacyIds.bcrypt2a, username: legacyNames.bcrypt2a, passwordHash: legacyStored.bcrypt2a, displayName: 'bcrypt 2aの古い形', role: 'staff' },
       { id: legacyIds.bcrypt2y, username: legacyNames.bcrypt2y, passwordHash: legacyStored.bcrypt2y, displayName: 'bcrypt 2yの古い形', role: 'staff' },
       { id: legacyIds.djangoPbkdf2, username: legacyNames.djangoPbkdf2, passwordHash: legacyStored.djangoPbkdf2, displayName: 'Django PBKDF2の古い形', role: 'staff' },
+      { id: legacyIds.djangoPbkdf2Standard, username: legacyNames.djangoPbkdf2Standard, passwordHash: legacyStored.djangoPbkdf2Standard, displayName: 'Django PBKDF2標準の古い形', role: 'staff' },
       { id: legacyIds.md5, username: legacyNames.md5, passwordHash: legacyStored.md5, displayName: 'md5の古い形', role: 'staff' }
     ]);
   });
