@@ -9,6 +9,7 @@ import {
   resetPasswordAction,
   resumeUserAction
 } from '../users-actions';
+import { KoGloss } from '../../components/RenderedContext';
 import { UserCreateForm, UserResetForm, UserRoleForm, UserStateForm } from '../../components/UserForms';
 
 export const dynamic = 'force-dynamic';
@@ -61,24 +62,24 @@ export default async function UsersPage() {
   return (
     <section className="p7-users" aria-labelledby="users-title">
       <h1 id="users-title" className="p7-users-title">
-        利用者の管理 <span className="p7-users-ko" lang="ko">사용자 관리</span>
+        利用者の管理 <KoGloss ko="사용자 관리" className="p7-users-ko" />
       </h1>
       <p className="p7-users-lead">
         追加・停止・再開・パスワードの出しなおし・役割の変更は、代表者だけが行います。
-        <span className="p7-users-ko" lang="ko">추가·정지·재개·비밀번호 재발급·역할 변경은 대표만 합니다.</span>
+        <KoGloss ko="추가·정지·재개·비밀번호 재발급·역할 변경은 대표만 합니다." className="p7-users-ko" />
       </p>
 
       <div className="p7-users-card">
-        <h2>利用者を追加する <span className="p7-users-ko" lang="ko">사용자 추가</span></h2>
+        <h2>利用者を追加する <KoGloss ko="사용자 추가" className="p7-users-ko" /></h2>
         <p className="p7-users-note">
           役割は担当者・閲覧者・監査から選びます。代表者をこの画面で追加する道はありません。
-          <span className="p7-users-ko" lang="ko">역할은 담당자·열람자·감사에서 고릅니다. 대표 추가 경로는 없습니다.</span>
+          <KoGloss ko="역할은 담당자·열람자·감사에서 고릅니다. 대표 추가 경로는 없습니다." className="p7-users-ko" />
         </p>
         <UserCreateForm action={createUserAction} />
       </div>
 
       <div className="p7-users-card">
-        <h2>利用者の一覧 <span className="p7-users-ko" lang="ko">사용자 목록</span></h2>
+        <h2>利用者の一覧 <KoGloss ko="사용자 목록" className="p7-users-ko" /></h2>
         {rows === null ? (
           <p className="p7-users-error" role="alert">利用者の一覧を読み取れませんでした。画面を再読み込みしてください。</p>
         ) : (

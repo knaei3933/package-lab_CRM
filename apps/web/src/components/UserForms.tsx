@@ -2,6 +2,7 @@
 
 import { startTransition, useActionState, useEffect, useId, useRef, useState } from 'react';
 import { ConfirmDialog } from './ConfirmDialog';
+import { KoGloss, useRenderedContext } from './RenderedContext';
 import { ActionForm, type FormAction } from './ActionForm';
 import type { ConfirmOptions } from './form-feedback';
 import type { ActionState } from '../lib/types';
@@ -15,8 +16,15 @@ const ROLES = [
   { value: 'auditor', label: '監査', ko: '감사' }
 ] as const;
 
+/** P-7: the Korean gloss follows the display language (KoGloss), never a fixed span. */
 function Ko({ children }: { children: string }) {
-  return <span className="p7-users-ko" lang="ko">{children}</span>;
+  return <KoGloss ko={children} className="p7-users-ko" />;
+}
+
+/** The role choices: an <option> holds text only, so the Korean name is added here, and only when the Korean line is on (P-7). */
+function RoleOptions() {
+  const showKorean = useRenderedContext()?.showKorean === true;
+  return ROLES.map((role) => <option key={role.value} value={role.value}>{showKorean ? `${role.label}（${role.ko}）` : role.label}</option>);
 }
 
 /** Keep the decision sentence and its Korean gloss in one testable helper. */
@@ -108,7 +116,7 @@ export function UserCreateForm({ action }: { action: FormAction }) {
       <label className="p7-users-field">
         役割 <Ko>역할</Ko>
         <select name="role" required defaultValue="staff">
-          {ROLES.map((role) => <option key={role.value} value={role.value}>{role.label}（{role.ko}）</option>)}
+          <RoleOptions />
         </select>
       </label>
       <button type="submit" className="p7-users-button" disabled={pending}>追加する <Ko>추가</Ko></button>
@@ -242,7 +250,7 @@ export function UserRoleForm({ userId, displayName, currentRole, action }: {
       <label className="p7-users-inline-field">
         <span className="visually-hidden">{`${displayName} の役割`}</span>
         <select name="role" value={selectedRole} onChange={(event) => setSelectedRole(event.currentTarget.value)} required>
-          {ROLES.map((role) => <option key={role.value} value={role.value}>{role.label}（{role.ko}）</option>)}
+          <RoleOptions />
         </select>
       </label>
       <input type="hidden" name="userId" value={userId} />

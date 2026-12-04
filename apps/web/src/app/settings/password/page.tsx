@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import { redirect } from 'next/navigation';
 import '../../users/users.css';
 import { OwnPasswordForm } from '../../../components/OwnPasswordForm';
+import { KoGloss } from '../../../components/RenderedContext';
 import { loadSession } from '../../../lib/api';
 import { confirmOwnPasswordAction, prepareOwnPasswordAction } from '../../password-actions';
 
@@ -19,7 +20,7 @@ export default async function OwnPasswordPage() {
   if (session.kind !== 'user') return null;
   return (
     <section className="p1-new p7-users" aria-labelledby="own-password-title">
-      <h1 id="own-password-title" className="p1-title">パスワードの変更 <span className="p1-ko" lang="ko">비밀번호 변경</span></h1>
+      <h1 id="own-password-title" className="p1-title">パスワードの変更 <KoGloss ko="비밀번호 변경" /></h1>
       <p className="p1-lead">
         いまのパスワードを入れると、新しいパスワードを作って一度だけ表示します。まだ切りかわっていません。控えた新しいパスワードを打ちこむと切りかわり、ほかの端末のログインはすべて切れます。この画面はそのまま使えます。
         いまのパスワードを続けてまちがえると、ログインと同じく、しばらく試せなくなります。

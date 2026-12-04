@@ -95,7 +95,7 @@ export function TextField({
 }: FieldProps & {
   type?: 'text' | 'password' | 'datetime-local' | 'date' | 'number' | 'email';
   /** P4 N15: the on-screen keyboard of a figure field (an amount: decimal). */
-  inputMode?: 'numeric' | 'decimal' | 'text' | 'email' | undefined;
+  inputMode?: 'numeric' | 'decimal' | 'text' | 'email' | 'tel' | undefined;
   defaultValue?: string | undefined;
   placeholder?: string | undefined;
   /** Maximum control width in px (UI batch C: no longer a fixed width). */

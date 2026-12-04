@@ -24,6 +24,16 @@ export const LANGUAGE_LABELS: Readonly<Record<LanguageMode, string>> = {
   ko: '한국어（用語は日本語を併記）'
 };
 
+/**
+ * P-7: the same three choices named in Japanese only, for a reader whose own mode shows no Korean
+ * (a Japanese-only screen carries no Hangul, so the choice that switches Korean on is named in Japanese).
+ */
+export const LANGUAGE_LABELS_JA_ONLY: Readonly<Record<LanguageMode, string>> = {
+  ja: '日本語',
+  'ja-ko': '日本語＋韓国語（併記）',
+  ko: '韓国語（用語は日本語を併記）'
+};
+
 export function isLanguageMode(value: unknown): value is LanguageMode {
   return typeof value === 'string' && (LANGUAGE_MODES as readonly string[]).includes(value);
 }

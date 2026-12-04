@@ -40,8 +40,8 @@ export function RenderedProjectField() {
 }
 
 /** P1 R29: a Korean gloss after a Japanese label, only in the bilingual / Korean modes. */
-export function KoGloss({ ko }: { ko: string | null | undefined }) {
+export function KoGloss({ ko, className = 'p1-ko' }: { ko: string | null | undefined; className?: string }) {
   const context = useContext(RenderedContext);
   if (!ko || !context?.showKorean) return null;
-  return <span className="p1-ko" lang="ko">{ko}</span>;
+  return <span className={className} lang="ko">{ko}</span>;
 }

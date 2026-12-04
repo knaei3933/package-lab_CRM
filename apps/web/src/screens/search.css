@@ -21,5 +21,7 @@
 .p7-search-error ul { margin: 0.25rem 0 0; padding-left: 1.25rem; }
 .p7-search-result { margin-top: 1rem; }
 .p7-search-empty { padding: 1rem 0; color: var(--ink); }
+/* p8/fix1 L-1: the order and project code links of a result row are 44px touch targets (they were 18px and 24px). */
+.p7-search-result tbody th a, .p7-search-result tbody td a { display: inline-flex; align-items: center; min-height: 2.75rem; box-sizing: border-box; }
 .p7-search-more a { display: inline-flex; align-items: center; min-height: 2.75rem; }
 .p7-search-archived { display: inline-block; margin-left: 0.4em; padding: 0 0.5em; border: 1px solid var(--line); border-radius: 999px; color: var(--ink-sub); font-size: 0.75rem; white-space: nowrap; }

@@ -47,18 +47,18 @@ export function OwnPasswordSteps({ prepared, confirmed, prepareAction, confirmAc
     <div className="p7-users-form" data-own-password="">
       <form action={prepareAction} aria-busy={preparing} data-own-password-step="1">
         <label className="p7-users-field" htmlFor={currentId}>
-          1. いまのパスワード <span className="p7-users-ko" lang="ko">현재 비밀번호</span>
+          1. いまのパスワード <KoGloss ko="현재 비밀번호" className="p7-users-ko" />
         </label>
         <input id={currentId} name="currentPassword" type="password" required maxLength={1024} autoComplete="current-password" disabled={switched} />
         <button type="submit" className="p7-users-button" disabled={preparing || switched}>
-          {preparing ? '作っています…' : '新しいパスワードを作る'} <span className="p7-users-ko" lang="ko">새 비밀번호 만들기</span>
+          {preparing ? '作っています…' : '新しいパスワードを作る'} <KoGloss ko="새 비밀번호 만들기" className="p7-users-ko" />
         </button>
         <FormResult state={prepared && !prepared.ok ? prepared : null} />
       </form>
       {pending && !switched ? (
         <div className="p7-users-password" aria-live="polite" data-own-password-new="">
           <p className="p7-users-ok" role="status">{prepared?.message} <KoGloss ko={prepared?.messageKo} /></p>
-          <label htmlFor={shownId}>新しいパスワード（まだ切りかわっていません） <span className="p7-users-ko" lang="ko">새 비밀번호(아직 바뀌지 않음)</span></label>
+          <label htmlFor={shownId}>新しいパスワード（まだ切りかわっていません） <KoGloss ko="새 비밀번호(아직 바뀌지 않음)" className="p7-users-ko" /></label>
           <input id={shownId} className="p7-users-password-value" value={pending.password} readOnly autoComplete="off"
             onFocus={(event) => event.currentTarget.select()} aria-describedby={noteId} />
           <p id={noteId} className="p7-users-note">
@@ -68,11 +68,11 @@ export function OwnPasswordSteps({ prepared, confirmed, prepareAction, confirmAc
           <form action={confirmAction} aria-busy={confirming} data-own-password-step="2">
             <input type="hidden" name="confirmToken" value={pending.token} readOnly />
             <label className="p7-users-field" htmlFor={typedId}>
-              2. 控えた新しいパスワードを打ちこむ <span className="p7-users-ko" lang="ko">새 비밀번호 입력</span>
+              2. 控えた新しいパスワードを打ちこむ <KoGloss ko="새 비밀번호 입력" className="p7-users-ko" />
             </label>
             <input id={typedId} name="newPassword" type="password" required maxLength={1024} autoComplete="new-password" />
             <button type="submit" className="p7-users-button" disabled={confirming}>
-              {confirming ? '切りかえています…' : '新しいパスワードに切りかえる'} <span className="p7-users-ko" lang="ko">새 비밀번호로 전환</span>
+              {confirming ? '切りかえています…' : '新しいパスワードに切りかえる'} <KoGloss ko="새 비밀번호로 전환" className="p7-users-ko" />
             </button>
             <FormResult state={confirmed && !confirmed.ok ? confirmed : null} />
           </form>

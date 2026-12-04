@@ -31,3 +31,5 @@
 /* P7 csv: the export actions above the order list. */
 .p7-csv-actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 8px 0; }
 .p7-csv-audit { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+/* p8/fix1 L-1: the audit CSV's date fields and button are 44px touch targets (the dates were 32px at 390px). */
+.p7-csv-audit input[type='date'], .p7-csv-audit button { min-height: 44px; box-sizing: border-box; }

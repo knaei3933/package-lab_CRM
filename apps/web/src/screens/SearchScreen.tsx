@@ -11,6 +11,7 @@ import { orderPath, projectPath } from '../lib/project-route';
 import { formatTimestamp } from '../lib/vocabulary';
 import { StatusBadge } from '../components/StatusBadge';
 import { DataTable } from '../components/DataTable';
+import { KoGloss } from '../components/RenderedContext';
 
 /**
  * p7/search: 全案件の発注の検索. Any signed-in role may open it; the API shows
@@ -44,7 +45,7 @@ export async function SearchScreen({ params }: { params: Record<string, string |
   return (
     <section className="p7-search" aria-labelledby="search-title">
       <h1 id="search-title" className="p7-search-title">
-        発注の検索 <span className="p7-search-ko" lang="ko">발주 검색</span>
+        発注の検索 <KoGloss ko="발주 검색" className="p7-search-ko" />
       </h1>
       <p className="p7-search-lead">
         {isAdmin ? 'すべての案件' : 'あなたが担当している案件'}のフィルム発注を、新しい順に探します。条件をなにも入れずに探すと、全件を新しい順に出します。
