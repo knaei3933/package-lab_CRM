@@ -26,6 +26,7 @@ vi.mock('next/navigation', () => ({ notFound, redirect: () => undefined, usePath
 
 const actions = await import('../apps/web/src/app/users-actions.js');
 const forms = await import('../apps/web/src/components/UserForms.js');
+const { RenderedContextProvider } = await import('../apps/web/src/components/RenderedContext.js');
 const { parseDisplayName } = await import('../apps/api/src/user-routes.js');
 const core = await import('@kanei/core/user-input');
 
@@ -102,12 +103,18 @@ describe('L-3: the display name limit, said by the screen', () => {
   });
 
   it('the add form shows the limit next to the field (ja and ko) and ties it to the input', () => {
-    const html = render(<forms.UserCreateForm action={actions.createUserAction} />);
-    const input = /<input[^>]*name="displayName"[^>]*>/.exec(html)?.[0] ?? '';
-    const describedBy = /aria-describedby="([^"]+)"/.exec(input)?.[1];
-    expect(describedBy).toBeTruthy();
-    const hint = new RegExp(`<[a-z]+ id="${describedBy}"[^>]*>(.*?)</[a-z]+>`).exec(html)?.[1] ?? '';
+    // P-7 (p8/fix1): the Korean half follows the display language, so the form is drawn with it on, and once with it off.
+    const hintOf = (showKorean: boolean) => {
+      const html = render(<RenderedContextProvider value={{ projectId: '', showKorean, lang: showKorean ? 'ja-ko' : 'ja' }}><forms.UserCreateForm action={actions.createUserAction} /></RenderedContextProvider>);
+      const input = /<input[^>]*name="displayName"[^>]*>/.exec(html)?.[0] ?? '';
+      const describedBy = /aria-describedby="([^"]+)"/.exec(input)?.[1];
+      expect(describedBy).toBeTruthy();
+      return new RegExp(`<[a-z]+ id="${describedBy}"[^>]*>(.*?)</[a-z]+>`).exec(html)?.[1] ?? '';
+    };
+    const hint = hintOf(true);
     expect(hint).toContain('64文字まで');
     expect(hint).toContain('64자까지');
+    expect(hintOf(false)).toContain('64文字まで');
+    expect(hintOf(false)).not.toContain('64자까지');
   });
 });

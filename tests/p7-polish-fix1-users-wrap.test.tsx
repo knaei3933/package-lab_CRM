@@ -25,6 +25,7 @@ vi.mock('next/cache', () => ({ revalidatePath: () => undefined }));
 vi.mock('next/navigation', () => ({ notFound: () => { throw new Error('NOT_FOUND'); }, redirect: () => undefined, usePathname: () => '/users' }));
 
 const page = await import('../apps/web/src/app/users/page.js');
+const { RenderedContextProvider } = await import('../apps/web/src/components/RenderedContext.js');
 
 const render = (node: ReactNode) => renderToStaticMarkup(node).replaceAll('<!-- -->', '');
 const css = readFileSync(new URL('../apps/web/src/app/users/users.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
@@ -34,9 +35,10 @@ const row = (over: Record<string, unknown> = {}) => ({
 });
 const cell = (html: string, label: string) => new RegExp(`<td data-label="${label}"[^>]*>(.*?)</td>`).exec(html)?.[1] ?? null;
 
-async function listHtml(rows: unknown[]) {
+async function listHtml(rows: unknown[], showKorean = false) {
   callApi.mockResolvedValue({ ok: true, status: 200, data: { users: rows }, error: null, code: null });
-  return render(await page.default());
+  // P-7: the Korean gloss follows the display language, so the screen is drawn inside the display context.
+  return render(<RenderedContextProvider value={{ projectId: '', showKorean, lang: showKorean ? 'ja-ko' : 'ja' }}>{await page.default()}</RenderedContextProvider>);
 }
 
 describe('L-1: the users list breaks a cell only where a reader expects it', () => {
@@ -66,8 +68,12 @@ describe('L-1: the users list breaks a cell only where a reader expects it', () 
   });
 
   it('the reset button label stays one word (the narrower 操作 column broke it into 「パスワード出しなお｜し」)', async () => {
-    const html = await listHtml([row()]);
+    const html = await listHtml([row()], true);
     expect(html).toContain('<span class="p7-users-nowrap">パスワード出しなおし</span> <span class="p7-users-ko" lang="ko">비밀번호 재발급</span>');
+    // a reader whose display shows no Korean gets the same unbreakable word and no gloss (p8/fix1 M-2)
+    const japaneseOnly = await listHtml([row()]);
+    expect(japaneseOnly).toContain('<span class="p7-users-nowrap">パスワード出しなおし</span>');
+    expect(japaneseOnly).not.toMatch(/[\uAC00-\uD7A3]/);
   });
 
   it('the stylesheet keeps those pieces whole, trims the side padding only between 391px and 1100px, and keeps the D21 login-name rule', () => {
