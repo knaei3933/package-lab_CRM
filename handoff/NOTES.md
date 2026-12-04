@@ -2,7 +2,9 @@
 
 ## 件名と順番
 
-`git log --reverse --format='%s' f27a8959ce8b43ad28b403f2a751face71992432..p7/impact-check` の出力:
+土台は `p8/fix1` の commit `2ace6ed7b95487bce8603982ff31fb59225c06ed`。枝は `p8/impact-check`。
+
+`git log --reverse --format='%s' 2ace6ed7b95487bce8603982ff31fb59225c06ed..p8/impact-check` の出力:
 
 ```text
 p7/impact-check setup: accept explicit scratch test databases
@@ -12,9 +14,12 @@ p7/impact-check test: use a valid artwork fixture
 p7/impact-check test: bind the artwork proof to its PO
 p7/impact-check test: complete artwork revision fixture rules
 p7/impact-check test: avoid literal credential URL shapes
+p7/impact-check docs: list all handoff commits
+p7/impact-check tests: share the isolated database guard
+p7/impact-check docs: explain final subject omission
 ```
 
-この順番表は、上記 git コマンドの出力と 1 字もちがわないこと。ただし、この NOTES 自身を書きかえる最後の docs commit は、表を作ったあとに確定するため表に含めない。
+この順番表は、上記 git コマンドの出力のうち、この NOTES 自身を書きかえる最後の docs commit を除いた物と 1 字もちがわないこと。最後の docs commit は、表を作ったあとに確定するため表に含めない。
 
 ## 本番・デモに当てるときの注意
 
