@@ -5,7 +5,7 @@ import { revalidatePath } from 'next/cache';
 import { callApi, loadSessionUser } from '../lib/api';
 import { refusalState } from '../lib/action-result';
 import { isMissingRoute } from '../lib/approval-card';
-import { encodeLanguageCookie, isLanguageMode, LANGUAGE_COOKIE, LANGUAGE_LABELS } from '../lib/locale';
+import { encodeLanguageCookie, isLanguageMode, LANGUAGE_COOKIE, LANGUAGE_LABELS_JA_ONLY } from '../lib/locale';
 import { idempotencyKeyOf } from '../lib/project-context';
 import type { ActionState } from '../lib/types';
 
@@ -38,7 +38,7 @@ export async function setLanguageAction(_prev: ActionState | null, formData: For
   return {
     ok: true,
     message: serverless
-      ? `表示言語を「${LANGUAGE_LABELS[mode]}」にしました（このブラウザだけに保存）。`
-      : `表示言語を「${LANGUAGE_LABELS[mode]}」にしました（ほかの端末でも同じ表示になります）。`
+      ? `表示言語を「${LANGUAGE_LABELS_JA_ONLY[mode]}」にしました（このブラウザだけに保存）。`
+      : `表示言語を「${LANGUAGE_LABELS_JA_ONLY[mode]}」にしました（ほかの端末でも同じ表示になります）。`
   };
 }

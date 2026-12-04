@@ -18,6 +18,15 @@ export type LanguageMode = (typeof LANGUAGE_MODES)[number];
 
 export const LANGUAGE_COOKIE = 'kanei_web_lang';
 
+/** A label as parts: plain Japanese text, or a Korean run (`{ ko }`) that must be marked lang="ko" where it is drawn. */
+export type LabelPart = string | { readonly ko: string };
+
+export const LANGUAGE_LABEL_PARTS: Readonly<Record<LanguageMode, readonly LabelPart[]>> = {
+  ja: ['日本語'],
+  'ja-ko': ['日本語＋', { ko: '한국어' }, '（併記）'],
+  ko: [{ ko: '한국어' }, '（用語は日本語を併記）']
+};
+
 export const LANGUAGE_LABELS: Readonly<Record<LanguageMode, string>> = {
   ja: '日本語',
   'ja-ko': '日本語＋한국어（併記）',

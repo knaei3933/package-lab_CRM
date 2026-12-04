@@ -6,7 +6,7 @@ import { LanguageForm } from '../../components/LanguageForm';
 import { loadSession } from '../../lib/api';
 import { KoGloss } from '../../components/RenderedContext';
 import { displayLanguage } from '../../lib/locale-server';
-import { LANGUAGE_COOKIE, LANGUAGE_LABELS, LANGUAGE_LABELS_JA_ONLY, LANGUAGE_MODES, languageFor } from '../../lib/locale';
+import { LANGUAGE_COOKIE, LANGUAGE_LABEL_PARTS, LANGUAGE_LABELS, LANGUAGE_LABELS_JA_ONLY, LANGUAGE_MODES, languageFor } from '../../lib/locale';
 import { setLanguageAction } from '../settings-actions';
 
 export const dynamic = 'force-dynamic';
@@ -34,7 +34,7 @@ export default async function SettingsPage() {
       <LanguageForm
         action={setLanguageAction}
         current={current}
-        choices={LANGUAGE_MODES.map((mode) => ({ value: mode, label: labels[mode] }))}
+        choices={LANGUAGE_MODES.map((mode) => ({ value: mode, label: labels[mode], parts: showKorean ? LANGUAGE_LABEL_PARTS[mode] : undefined }))}
       />
     </section>
   );

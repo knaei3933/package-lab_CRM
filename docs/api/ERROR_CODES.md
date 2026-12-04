@@ -398,7 +398,7 @@ Web はこの `code` で辞書を引いてください。表にないコード�
 | `MAKER_RECIPIENT_ADDRESS_INVALID` | 422 | 宛先の表示名は 100 文字まで、既定・使用中は「はい」か「いいえ」で指定してください | P2 R33: 宛先の登録・変更（代表者のみ）。メール形式の誤りは既存 `RECIPIENT_ADDRESS_REQUIRED` / `RECIPIENT_ADDRESS_INVALID`、重複は 409 `DUPLICATE`（`field: email`） |
 | `MAKER_RECIPIENT_ADDRESS_NOT_FOUND` | 404 | 宛先が見つかりません | P2 R33 |
 | `MAKER_RECIPIENT_ADDRESS_UNAVAILABLE` | 422 | 選んだ送信先は使用できません（この案件の製造先の使用中の宛先ではありません）。送信先を選び直してください | P2 R33: メーカー発注書作成の `recipientAddressId` が、この案件の製造先の使用中の宛先ではない（または手入力の `recipientAddress` と違う）。候補は GET /api/projects/:projectId/maker-recipient-addresses |
-| `DISPLAY_LANGUAGE_INVALID` | 422 | 表示言語は「日本語」「日本語＋한국어」「한국어」から選んでください | P2 R29: PUT /api/me/preferences の `displayLanguage` は `ja` / `ja-ko` / `ko` / null |
+| `DISPLAY_LANGUAGE_INVALID` | 422 | 表示言語は「日本語」「日本語＋韓国語（併記）」「韓国語（用語は日本語を併記）」から選んでください | P2 R29: PUT /api/me/preferences の `displayLanguage` は `ja` / `ja-ko` / `ko` / null |
 | `ARTWORK_SUBMISSION_ORDER_REQUIRED` | 422 | デザイン入稿データは、セブン化学発注書が紐付いた発注を指定して登録してください | P2 R22: 書類種類 `artwork_submission` は `filmSupplyOrderId` 必須。セブン化学発注書はその発注のものを自動で使う（違う `sevenPurchaseOrderId` は拒否） |
 
 ## P2 review: idempotency outcomes, delivery-terms lock, read-only roles

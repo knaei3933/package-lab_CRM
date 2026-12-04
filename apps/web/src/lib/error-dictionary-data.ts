@@ -202,7 +202,7 @@ export const ERROR_DICTIONARY: Readonly<Record<string, ErrorDictionaryEntry>> = 
     ko: '선택한 송신처는 사용할 수 없습니다. 이 안건 제조사의 수신처에서 다시 선택하세요.'
   },
   DISPLAY_LANGUAGE_INVALID: {
-    ja: '表示言語は「日本語」「日本語＋한국어」「한국어」から選んでください。',
+    ja: '表示言語は「日本語」「日本語＋韓国語（併記）」「韓国語（用語は日本語を併記）」から選んでください。',
     ko: '표시 언어는 「日本語」「日本語＋한국어」「한국어」 중에서 선택하세요.'
   },
   ARTWORK_SUBMISSION_ORDER_REQUIRED: {

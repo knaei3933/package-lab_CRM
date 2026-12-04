@@ -438,6 +438,7 @@
 .p1-muted-inline { color: var(--ink-sub); font-size: var(--t-table); }
 .p1-line-no-inline { display: inline-block; min-width: 1.5em; color: var(--ink-sub); font-variant-numeric: tabular-nums; }
 .p1-note { margin: 0; font-size: var(--t-table); }
+.p1-radio-ko { font-family: 'IBM Plex Sans KR', 'Noto Sans KR', 'Malgun Gothic', var(--font-sans); }
 .p1-ko { display: block; font-family: 'IBM Plex Sans KR', 'Noto Sans KR', 'Malgun Gothic', var(--font-sans); font-size: 0.85em; font-weight: 400; color: var(--ink-sub); }
 
 /* ---- R26 home / R35 inbox ---- */

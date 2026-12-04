@@ -2,7 +2,7 @@
 
 import { startTransition, useActionState, useEffect, useId, useRef, useState } from 'react';
 import { ConfirmDialog } from './ConfirmDialog';
-import { KoGloss, useRenderedContext } from './RenderedContext';
+import { KoGloss } from './RenderedContext';
 import { ActionForm, type FormAction } from './ActionForm';
 import type { ConfirmOptions } from './form-feedback';
 import type { ActionState } from '../lib/types';
@@ -21,10 +21,12 @@ function Ko({ children }: { children: string }) {
   return <KoGloss ko={children} className="p7-users-ko" />;
 }
 
-/** The role choices: an <option> holds text only, so the Korean name is added here, and only when the Korean line is on (P-7). */
+/**
+ * The role choices. An <option> holds text only (no <span lang>), so it carries the Japanese name alone; the Korean
+ * names stand beside the select as a KoGloss (a Korean-marked run, drawn only when the Korean line is on — P-7).
+ */
 function RoleOptions() {
-  const showKorean = useRenderedContext()?.showKorean === true;
-  return ROLES.map((role) => <option key={role.value} value={role.value}>{showKorean ? `${role.label}（${role.ko}）` : role.label}</option>);
+  return ROLES.map((role) => <option key={role.value} value={role.value}>{role.label}</option>);
 }
 
 /** Keep the decision sentence and its Korean gloss in one testable helper. */
@@ -118,6 +120,7 @@ export function UserCreateForm({ action }: { action: FormAction }) {
         <select name="role" required defaultValue="staff">
           <RoleOptions />
         </select>
+        <Ko>{ROLES.map((role) => role.ko).join(' · ')}</Ko>
       </label>
       <button type="submit" className="p7-users-button" disabled={pending}>追加する <Ko>추가</Ko></button>
       {state && !state.ok ? <p className="p7-users-error" role="alert">{state.message}{state.messageKo ? <> <Ko>{state.messageKo}</Ko></> : null}</p> : null}
@@ -252,6 +255,7 @@ export function UserRoleForm({ userId, displayName, currentRole, action }: {
         <select name="role" value={selectedRole} onChange={(event) => setSelectedRole(event.currentTarget.value)} required>
           <RoleOptions />
         </select>
+        <Ko>{ROLES.find((role) => role.value === selectedRole)?.ko ?? ''}</Ko>
       </label>
       <input type="hidden" name="userId" value={userId} />
     </ActionForm>

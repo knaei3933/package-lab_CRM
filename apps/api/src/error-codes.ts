@@ -368,7 +368,7 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
   MAKER_RECIPIENT_ADDRESS_INVALID: '宛先の表示名は 100 文字まで、既定・使用中は「はい」か「いいえ」で指定してください',
   MAKER_RECIPIENT_ADDRESS_NOT_FOUND: '宛先が見つかりません',
   MAKER_RECIPIENT_ADDRESS_UNAVAILABLE: '選んだ送信先は使用できません（この案件の製造先の使用中の宛先ではありません）。送信先を選び直してください',
-  DISPLAY_LANGUAGE_INVALID: '表示言語は「日本語」「日本語＋한국어」「한국어」から選んでください',
+  DISPLAY_LANGUAGE_INVALID: '表示言語は「日本語」「日本語＋韓国語（併記）」「韓国語（用語は日本語を併記）」から選んでください',
   ARTWORK_SUBMISSION_ORDER_REQUIRED: 'デザイン入稿データは、セブン化学発注書が紐付いた発注を指定して登録してください',
 
   // ---- P2 review: idempotency outcomes, delivery-terms lock, read-only roles

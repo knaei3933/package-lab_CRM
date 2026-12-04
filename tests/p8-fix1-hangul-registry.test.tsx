@@ -19,7 +19,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
  * only drawn after a failed write, never on a page load.
  */
 const session = vi.hoisted(() => ({ user: null as { id: string; role: string; displayName: string; displayLanguage: string } | null }));
-const api = vi.hoisted(() => ({ answer: null as null | ((path: string) => unknown) }));
+const api = vi.hoisted(() => ({ answer: null as null | ((path: string) => unknown), fail: [] as string[] }));
 const workspaceRef = vi.hoisted(() => ({ value: null as unknown }));
 const HANGUL = /[ᄀ-ᇿ㄰-㆏가-힣]/;
 
@@ -33,6 +33,11 @@ vi.mock('../apps/web/src/lib/api.js', () => ({
   loadSessionUser: async () => session.user,
   loadSession: async () => (session.user ? { kind: 'user', user: session.user } : { kind: 'anonymous' }),
   callApi: async (path: string) => {
+    // A failed read answers what the real client answers: the dictionary's own Japanese text and code.
+    if (api.fail.some((prefix) => String(path).startsWith(prefix))) {
+      const text = webErrorText('SERVICE_UNAVAILABLE');
+      return { ok: false, status: 503, error: text.message, errorKo: text.messageKo, code: 'SERVICE_UNAVAILABLE', failure: null, data: null };
+    }
     const data = api.answer ? api.answer(String(path)) : {};
     return { ok: true, status: 200, error: null, errorKo: null, code: null, failure: null, data };
   }
@@ -55,6 +60,7 @@ vi.mock('next/navigation', () => ({
 }));
 
 const { FILM_SUPPLY_ORDER_EXCEPTION_STATES, FILM_SUPPLY_ORDER_STATES } = await import('@kanei/core');
+const { webErrorText } = await import('../apps/web/src/lib/error-dictionary.js');
 const { RenderedContextProvider } = await import('../apps/web/src/components/RenderedContext.js');
 
 const PROJECT_ID = '01a21130-0000-7000-8000-0000000000a1';
@@ -87,13 +93,15 @@ const MAKERS = [
   { id: 'm2', name: '合成メーカー乙', isActive: false, contacts: [], projectCodes: [], openProjectCount: 0 }
 ];
 
-const state = { twoProjects: false };
+const state = { twoProjects: false, emptySearch: false, emptyLists: false };
 function answer(path: string): unknown {
+  if (state.emptyLists && !path.startsWith('/api/status-labels')) return { projects: [], accounts: [], users: [], makers: [], orders: [], pagination: { hasMore: false, nextCursor: null } };
   if (path.startsWith('/api/projects')) return { projects: state.twoProjects ? [PROJECT, { ...PROJECT, id: `${PROJECT_ID}-2`, code: 'PRJ2', name: '合成案件その二' }] : [PROJECT] };
   if (path.startsWith('/api/status-labels')) return { filmSupplyOrderStates: STATES, makerPurchaseOrderStatuses: [], commissionReadinessStates: [], fillingDeliveryConfirmationStates: [], approvalOrganizations: [] };
   if (path.startsWith('/api/partner-accounts')) return { accounts: ACCOUNTS, history: [] };
   if (path.startsWith('/api/users')) return { users: USERS };
   if (path.startsWith('/api/maker-accounts')) return { accounts: MAKERS, makers: MAKERS };
+  if (path.startsWith('/api/order-search') && state.emptySearch) return { orders: [], pagination: { hasMore: false, nextCursor: null } };
   if (path.startsWith('/api/order-search')) return { orders: [{ id: ORDER_ID, code: 'FSO-REG-1', status: 'DRAFT', createdAt: '2026-11-01T00:00:00.000Z', projectId: PROJECT_ID, projectCode: 'PRJ', projectName: '合成案件', projectStatus: 'ACTIVE' }], pagination: { hasMore: false, nextCursor: null } };
   return {};
 }
@@ -111,9 +119,15 @@ interface RouteEntry {
   call: (page: (props: never) => unknown) => unknown;
   /** the Korean line is expected on this route when it is ON (the control) */
   carriesKorean: boolean;
-  /** roles that cannot open the route (answered by notFound / a refusal) — still scanned */
   /** the page only redirects (to the project address or the chooser): it draws nothing */
   redirects?: boolean;
+  /** the signed-in operator has two projects, so the page draws the project chooser instead of opening one */
+  twoProjects?: boolean;
+  /** the API answers no rows (an empty list), or the search finds nothing */
+  emptyLists?: boolean;
+  emptySearch?: boolean;
+  /** API paths (prefixes) that fail with the dictionary's service-unavailable answer */
+  fail?: string[];
 }
 
 const ROUTES: RouteEntry[] = [
@@ -168,7 +182,10 @@ async function draw(entry: RouteEntry, role: Role, showKorean: boolean): Promise
 async function drawWith(entry: RouteEntry, role: Role, showKorean: boolean): Promise<string> {
   session.user = { id: `user-${role}`, role, displayName: '合成担当', displayLanguage: showKorean ? 'ja-ko' : 'ja' };
   api.answer = answer;
+  api.fail = entry.fail ?? [];
   state.twoProjects = entry.twoProjects === true;
+  state.emptyLists = entry.emptyLists === true;
+  state.emptySearch = entry.emptySearch === true;
   const module = await import(`../apps/web/src/app/${entry.file.replace(/\.tsx$/, '.js')}`);
   const node = (await entry.call(module.default)) as ReactNode;
   return (await renderAll(
@@ -179,7 +196,40 @@ async function drawWith(entry: RouteEntry, role: Role, showKorean: boolean): Pro
 beforeEach(() => {
   session.user = null;
   api.answer = answer;
+  api.fail = [];
+  state.twoProjects = false;
+  state.emptyLists = false;
+  state.emptySearch = false;
 });
+
+/** First Hangul run of `html` with 40 letters of context before it, or null. */
+const hangulIn = (html: string): string | null => html.match(new RegExp(`.{0,40}${HANGUL.source}+.{0,20}`, 'u'))?.[0] ?? null;
+
+const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'source', 'track', 'wbr']);
+/**
+ * Hangul runs of the text nodes of `html` that are NOT inside an element whose own or inherited lang is ko
+ * (a screen reader reads those as Japanese). Script/style are skipped; a page fragment without <html> counts as ja.
+ */
+function hangulOutsideKo(html: string): string[] {
+  const found: string[] = [];
+  const stack: Array<{ tag: string; lang: string | null }> = [];
+  const effective = () => { for (let i = stack.length - 1; i >= 0; i -= 1) if (stack[i]!.lang) return stack[i]!.lang!; return 'ja'; };
+  let skip: string | null = null;
+  for (const token of html.matchAll(/<!--[\s\S]*?-->|<(\/?)([a-zA-Z][\w-]*)([^>]*)>|[^<]+/g)) {
+    const [text, closing, tag, attrs] = token;
+    if (tag) {
+      const name = tag.toLowerCase();
+      if (skip) { if (closing && name === skip) skip = null; continue; }
+      if (closing) { while (stack.length > 0 && stack.pop()!.tag !== name) { /* unwind */ } continue; }
+      if (name === 'script' || name === 'style') { skip = name; continue; }
+      if (VOID.has(name) || /\/\s*$/.test(attrs ?? '')) continue;
+      stack.push({ tag: name, lang: /\blang="([^"]*)"/.exec(attrs ?? '')?.[1]?.toLowerCase() ?? null });
+    } else if (!skip && !text.startsWith('<!--') && HANGUL.test(text) && !effective().startsWith('ko')) {
+      found.push(`[${stack.map((entry) => entry.tag).slice(-3).join('>')}] ${text.trim().slice(0, 40)}`);
+    }
+  }
+  return found;
+}
 
 describe('P-7 registry: every page is listed', () => {
   it('lists every page.tsx under app/ exactly once, and nothing that no longer exists', () => {
@@ -190,12 +240,28 @@ describe('P-7 registry: every page is listed', () => {
 });
 
 /** The frame every screen sits in, and the special screens (404, the error boundary, the session notices). */
-interface FrameEntry { name: string; node: () => Promise<ReactNode> | ReactNode; carriesKorean: boolean }
+interface FrameEntry { name: string; file?: string; node: () => Promise<ReactNode> | ReactNode; carriesKorean: boolean; fail?: string[]; anonymous?: boolean }
 const FRAMES: FrameEntry[] = [
-  { name: 'app/layout.tsx (header, menu, language link)', node: async () => (await import('../apps/web/src/app/layout.js')).default({ children: <p>画面の本文</p> }), carriesKorean: true },
-  { name: 'app/not-found.tsx', node: async () => (await import('../apps/web/src/app/not-found.js')).default(), carriesKorean: true },
-  { name: 'app/p/[project]/not-found.tsx', node: async () => (await import('../apps/web/src/app/p/[project]/not-found.js')).default(), carriesKorean: true },
-  { name: 'app/error.tsx', node: async () => { const E = (await import('../apps/web/src/app/error.js')).default; return <E error={Object.assign(new Error('x'), { digest: 'd1' })} reset={() => undefined} />; }, carriesKorean: false },
+  { name: 'app/layout.tsx (header, menu, language link)', file: 'layout.tsx', node: async () => (await import('../apps/web/src/app/layout.js')).default({ children: <p>画面の本文</p> }), carriesKorean: true },
+  { name: 'app/not-found.tsx', file: 'not-found.tsx', node: async () => (await import('../apps/web/src/app/not-found.js')).default(), carriesKorean: true },
+  { name: 'app/p/[project]/not-found.tsx', file: 'p/[project]/not-found.tsx', node: async () => (await import('../apps/web/src/app/p/[project]/not-found.js')).default(), carriesKorean: true },
+  { name: 'app/error.tsx', file: 'error.tsx', node: async () => { const E = (await import('../apps/web/src/app/error.js')).default; return <E error={Object.assign(new Error('x'), { digest: 'd1' })} reset={() => undefined} />; }, carriesKorean: false },
+  // The project layout's branches: an open project, a code that is not (or not yours), a failed project list, and a lost session.
+  ...([
+    { branch: 'open project', code: 'PRJ', carriesKorean: false },
+    { branch: 'unknown project code (ProjectNotFound)', code: 'NOPE', carriesKorean: false },
+    { branch: 'failed project list (ProjectNotFound with the error)', code: 'PRJ', carriesKorean: false, fail: ['/api/projects'] },
+    { branch: 'lost session (RouteGate)', code: 'PRJ', carriesKorean: false, anonymous: true }
+  ] as const).map((variant) => (
+    {
+      name: `app/p/[project]/layout.tsx — ${variant.branch}`,
+      file: 'p/[project]/layout.tsx',
+      node: async () => (await import('../apps/web/src/app/p/[project]/layout.js')).default({ children: <p>案件の本文</p>, params: Promise.resolve({ project: variant.code }) }),
+      carriesKorean: variant.carriesKorean,
+      ...('fail' in variant ? { fail: [...variant.fail] } : {}),
+      ...('anonymous' in variant ? { anonymous: true } : {})
+    } satisfies FrameEntry
+  )),
   ...(['login', 'expired', 'outage'] as const).map((kind) => (
     { name: `SessionNotice ${kind}`, node: async () => { const { SessionNotice } = await import('../apps/web/src/components/SessionNotice.js'); return <SessionNotice kind={kind} path="/dashboard" showKorean={false} />; }, carriesKorean: false }
   ))
@@ -204,22 +270,39 @@ const FRAMES: FrameEntry[] = [
 describe('P-7 registry: the frame and the special screens, Korean line off', () => {
   it.each(FRAMES.map((frame) => [frame.name, frame] as const))('%s carries no Hangul for any role', async (_name, frame) => {
     for (const role of ROLES) {
-      session.user = { id: `user-${role}`, role, displayName: '合成担当', displayLanguage: 'ja' };
+      session.user = frame.anonymous ? null : { id: `user-${role}`, role, displayName: '合成担当', displayLanguage: 'ja' };
       api.answer = answer;
+      api.fail = frame.fail ?? [];
       state.twoProjects = false;
       const html = (await renderAll(
         <RenderedContextProvider value={{ projectId: PROJECT_ID, showKorean: false, lang: 'ja' }}>{await frame.node()}</RenderedContextProvider>
       )).replaceAll('<!-- -->', '');
       expect(html.length).toBeGreaterThan(0);
-      expect(`${role}: ${html.match(new RegExp(`.{0,40}${HANGUL.source}+.{0,20}`, 'u'))?.[0] ?? ''}`).toBe(`${role}: `);
+      expect(`${role}: ${hangulIn(html) ?? ''}`).toBe(`${role}: `);
     }
   });
 
   it.each(FRAMES.filter((frame) => frame.carriesKorean).map((frame) => [frame.name, frame] as const))('control: %s draws Korean for the representative when the line is on', async (_name, frame) => {
     session.user = { id: 'user-admin', role: 'admin', displayName: '合成代表', displayLanguage: 'ja-ko' };
     api.answer = answer;
+    api.fail = frame.fail ?? [];
     const html = await renderAll(<RenderedContextProvider value={{ projectId: PROJECT_ID, showKorean: true, lang: 'ja-ko' }}>{await frame.node()}</RenderedContextProvider>);
     expect(HANGUL.test(html)).toBe(true);
+    // L-3: with the Korean line on, every Hangul letter sits inside an element that says lang="ko".
+    expect(hangulOutsideKo(html)).toEqual([]);
+  });
+});
+
+describe('P-7 registry: every layout / not-found / error / loading / template file under app/ is a frame in the list', () => {
+  const SPECIAL = /^(layout|template|loading|not-found|error|global-error|default)\.tsx$/;
+  const specialUnder = (dir: string): string[] => readdirSync(dir).flatMap((name) => {
+    const full = join(dir, name);
+    if (statSync(full).isDirectory()) return specialUnder(full);
+    return SPECIAL.test(name) ? [relative(APP_DIR, full).split(sep).join('/')] : [];
+  });
+  it('the listed frame files are exactly the special files that exist (a new one fails until it is listed and drawn)', () => {
+    const listed = [...new Set(FRAMES.flatMap((frame) => (frame.file ? [frame.file] : [])))].sort();
+    expect(listed).toEqual(specialUnder(APP_DIR).sort());
   });
 });
 
@@ -235,7 +318,7 @@ describe('P-7 registry: the order screen, every state of the order (the step pan
       // The viewer is refused the order screen by role (H10): the refusal notice is what is scanned for that role.
       if (role === 'viewer') expect(html.length).toBeGreaterThan(0);
       else expect(html).toContain('FSO-REG-1');
-      expect(html.match(new RegExp(`.{0,40}${HANGUL.source}+.{0,20}`, 'u'))?.[0] ?? null).toBeNull();
+      expect(hangulIn(html)).toBeNull();
     });
   }
 });
@@ -245,10 +328,42 @@ describe('P-7 registry: the Korean line OFF carries no Hangul (real DOM, every r
     it.each(ROLES)(`${entry.file} as %s: no Hangul in the text or in any attribute`, async (role) => {
       const html = await draw(entry, role, false);
       if (!entry.redirects) expect(html.length).toBeGreaterThan(0);
-      const found = html.match(new RegExp(`.{0,40}${HANGUL.source}+.{0,20}`, 'u'));
-      expect(found?.[0] ?? null).toBeNull();
+      expect(hangulIn(html)).toBeNull();
     });
   }
+});
+
+/** The states a page draws only after something happened: nothing found, a failed read, an empty list, a bad request. */
+const VARIANTS: Array<{ name: string; entry: RouteEntry }> = [
+  { name: '/search: a search that finds nothing', entry: { file: 'search/page.tsx', call: (p) => (p as (a: unknown) => unknown)({ searchParams: q({ q: 'NO-SUCH-ORDER' }) }), carriesKorean: true, emptySearch: true } },
+  { name: '/search: the page after the last one (cursor, nothing left)', entry: { file: 'search/page.tsx', call: (p) => (p as (a: unknown) => unknown)({ searchParams: q({ cursor: 'abc_-123' }) }), carriesKorean: true, emptySearch: true } },
+  { name: '/search: an unusable cursor', entry: { file: 'search/page.tsx', call: (p) => (p as (a: unknown) => unknown)({ searchParams: q({ cursor: '!!bad!!' }) }), carriesKorean: true } },
+  { name: '/search: a query that is too long', entry: { file: 'search/page.tsx', call: (p) => (p as (a: unknown) => unknown)({ searchParams: q({ q: 'x'.repeat(300) }) }), carriesKorean: true } },
+  { name: '/search: the search read fails', entry: { file: 'search/page.tsx', call: (p) => (p as (a: unknown) => unknown)({ searchParams: q({ q: 'PRJ' }) }), carriesKorean: true, fail: ['/api/order-search'] } },
+  { name: '/search: a status filter with results', entry: { file: 'search/page.tsx', call: (p) => (p as (a: unknown) => unknown)({ searchParams: q({ q: 'FSO', status: 'DRAFT' }) }), carriesKorean: true } },
+  ...ROUTES.filter((route) => !route.redirects).flatMap((route) => [
+    { name: `${route.file}: every read fails (the dictionary's unavailable answer)`, entry: { ...route, fail: ['/api/'], carriesKorean: false } },
+    { name: `${route.file}: every list is empty`, entry: { ...route, emptyLists: true, carriesKorean: false } }
+  ])
+];
+
+describe('P-7 registry: states after something happened (zero results, failed reads, empty lists), Korean line off', () => {
+  for (const variant of VARIANTS) {
+    it.each(ROLES)(`${variant.name} as %s: no Hangul`, async (role) => {
+      const html = await draw(variant.entry, role, false);
+      expect(hangulIn(html)).toBeNull();
+    });
+  }
+
+  it('the zero-result search says so in Japanese (the state is really drawn)', async () => {
+    const html = await draw(VARIANTS[0]!.entry, 'staff', false);
+    expect(html).toContain('条件に合う発注はありません');
+  });
+
+  it('a failed read draws the dictionary Japanese text, not an empty screen', async () => {
+    const html = await draw(VARIANTS[4]!.entry, 'staff', false);
+    expect(html).toContain(webErrorText('SERVICE_UNAVAILABLE').message);
+  });
 });
 
 describe('P-7 registry: control — the Korean line ON draws the Korean (the scan is not vacuous)', () => {
@@ -258,6 +373,26 @@ describe('P-7 registry: control — the Korean line ON draws the Korean (the sca
       expect(HANGUL.test(html)).toBe(true);
     });
   }
+});
+
+describe('P-7 registry: L-3 — with the Korean line on, every Hangul letter is inside lang="ko" (every page, admin)', () => {
+  for (const entry of ROUTES.filter((route) => !route.redirects)) {
+    it(`${entry.file}: no Hangul read as Japanese (none in <option>, none in a bare label)`, async () => {
+      expect(hangulOutsideKo(await draw(entry, 'admin', true))).toEqual([]);
+    });
+  }
+  for (const variant of VARIANTS.slice(0, 6)) {
+    it(`${variant.name}: no Hangul read as Japanese`, async () => {
+      expect(hangulOutsideKo(await draw(variant.entry, 'admin', true))).toEqual([]);
+    });
+  }
+  it('the scanner itself: finds Hangul in an <option> and in a bare text, accepts it inside lang="ko" and under an html lang="ko"', () => {
+    expect(hangulOutsideKo('<select><option>担当者（담당자）</option></select>')).toHaveLength(1);
+    expect(hangulOutsideKo('<label>日本語＋한국어</label>')).toHaveLength(1);
+    expect(hangulOutsideKo('<label>日本語＋<span lang="ko">한국어</span></label><script>한국어</script>')).toEqual([]);
+    expect(hangulOutsideKo('<html lang="ko"><body><p>한국어 <b>안녕</b></p></body></html>')).toEqual([]);
+    expect(hangulOutsideKo('<p><input value="x"/>한국어</p>')).toHaveLength(1);
+  });
 });
 
 describe('P-7 registry: source rule — no fixed Korean span outside the shared gloss', () => {

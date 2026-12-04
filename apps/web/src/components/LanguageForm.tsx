@@ -3,10 +3,12 @@
 import { useActionState } from 'react';
 import type { FormAction } from './ActionForm';
 import { FeedbackForm, FormResult, SubmitLock } from './form-feedback';
+import { KoGloss } from './RenderedContext';
+import type { LabelPart } from '../lib/locale';
 import type { Choice } from '../lib/types';
 
 /** P1 R29: the three display modes as radio buttons (no select: every choice is visible). */
-export function LanguageForm({ action, current, choices }: { action: FormAction; current: string; choices: Choice[] }) {
+export function LanguageForm({ action, current, choices }: { action: FormAction; current: string; choices: Array<Choice & { parts?: readonly LabelPart[] | undefined }> }) {
   const [state, formAction, pending] = useActionState(action, null);
   return (
     <FeedbackForm action={formAction} state={state} pending={pending} className="p1-wizard">
@@ -15,7 +17,9 @@ export function LanguageForm({ action, current, choices }: { action: FormAction;
         {choices.map((choice) => (
           <label key={choice.value} className="p1-radio">
             <input type="radio" name="language" value={choice.value} defaultChecked={choice.value === current} required />
-            {choice.label}
+            {choice.parts
+              ? choice.parts.map((part, index) => (typeof part === 'string' ? part : <KoGloss key={index} ko={part.ko} className="p1-radio-ko" />))
+              : choice.label}
           </label>
         ))}
       </fieldset>
