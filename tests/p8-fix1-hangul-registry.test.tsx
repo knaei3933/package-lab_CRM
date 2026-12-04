@@ -375,6 +375,23 @@ describe('P-7 registry: control — the Korean line ON draws the Korean (the sca
   }
 });
 
+describe('P-7 registry: the language choices on /settings read whole in both modes', () => {
+  const SETTINGS = ROUTES.find((route) => route.file === 'settings/page.tsx')!;
+  const labelsOf = (html: string) => [...html.matchAll(/<input[^>]*name="language"[^>]*\/>(.*?)<\/label>/g)].map((match) => match[1]!);
+
+  it.each(['staff', 'viewer', 'auditor', 'admin'] as const)('a Japanese-only %s reads the three choices in Japanese, whole (no gap where the Korean was)', async (role) => {
+    expect(labelsOf(await draw(SETTINGS, role, false))).toEqual(['日本語', '日本語＋韓国語（併記）', '韓国語（用語は日本語を併記）']);
+  });
+
+  it('with the Korean line on, the choices carry the Korean name, each Korean run in its own lang="ko" span', async () => {
+    expect(labelsOf(await draw(SETTINGS, 'admin', true))).toEqual([
+      '日本語',
+      '日本語＋<span class="p1-radio-ko" lang="ko">한국어</span>（併記）',
+      '<span class="p1-radio-ko" lang="ko">한국어</span>（用語は日本語を併記）'
+    ]);
+  });
+});
+
 describe('P-7 registry: L-3 — with the Korean line on, every Hangul letter is inside lang="ko" (every page, admin)', () => {
   for (const entry of ROUTES.filter((route) => !route.redirects)) {
     it(`${entry.file}: no Hangul read as Japanese (none in <option>, none in a bare label)`, async () => {
