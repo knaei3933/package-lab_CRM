@@ -189,6 +189,40 @@ describe('P-7 registry: every page is listed', () => {
   });
 });
 
+/** The frame every screen sits in, and the special screens (404, the error boundary, the session notices). */
+interface FrameEntry { name: string; node: () => Promise<ReactNode> | ReactNode; carriesKorean: boolean }
+const FRAMES: FrameEntry[] = [
+  { name: 'app/layout.tsx (header, menu, language link)', node: async () => (await import('../apps/web/src/app/layout.js')).default({ children: <p>画面の本文</p> }), carriesKorean: true },
+  { name: 'app/not-found.tsx', node: async () => (await import('../apps/web/src/app/not-found.js')).default(), carriesKorean: true },
+  { name: 'app/p/[project]/not-found.tsx', node: async () => (await import('../apps/web/src/app/p/[project]/not-found.js')).default(), carriesKorean: true },
+  { name: 'app/error.tsx', node: async () => { const E = (await import('../apps/web/src/app/error.js')).default; return <E error={Object.assign(new Error('x'), { digest: 'd1' })} reset={() => undefined} />; }, carriesKorean: false },
+  ...(['login', 'expired', 'outage'] as const).map((kind) => (
+    { name: `SessionNotice ${kind}`, node: async () => { const { SessionNotice } = await import('../apps/web/src/components/SessionNotice.js'); return <SessionNotice kind={kind} path="/dashboard" showKorean={false} />; }, carriesKorean: false }
+  ))
+];
+
+describe('P-7 registry: the frame and the special screens, Korean line off', () => {
+  it.each(FRAMES.map((frame) => [frame.name, frame] as const))('%s carries no Hangul for any role', async (_name, frame) => {
+    for (const role of ROLES) {
+      session.user = { id: `user-${role}`, role, displayName: '合成担当', displayLanguage: 'ja' };
+      api.answer = answer;
+      state.twoProjects = false;
+      const html = (await renderAll(
+        <RenderedContextProvider value={{ projectId: PROJECT_ID, showKorean: false, lang: 'ja' }}>{await frame.node()}</RenderedContextProvider>
+      )).replaceAll('<!-- -->', '');
+      expect(html.length).toBeGreaterThan(0);
+      expect(`${role}: ${html.match(new RegExp(`.{0,40}${HANGUL.source}+.{0,20}`, 'u'))?.[0] ?? ''}`).toBe(`${role}: `);
+    }
+  });
+
+  it.each(FRAMES.filter((frame) => frame.carriesKorean).map((frame) => [frame.name, frame] as const))('control: %s draws Korean for the representative when the line is on', async (_name, frame) => {
+    session.user = { id: 'user-admin', role: 'admin', displayName: '合成代表', displayLanguage: 'ja-ko' };
+    api.answer = answer;
+    const html = await renderAll(<RenderedContextProvider value={{ projectId: PROJECT_ID, showKorean: true, lang: 'ja-ko' }}>{await frame.node()}</RenderedContextProvider>);
+    expect(HANGUL.test(html)).toBe(true);
+  });
+});
+
 const ORDER_STATUSES = [...FILM_SUPPLY_ORDER_STATES, ...FILM_SUPPLY_ORDER_EXCEPTION_STATES];
 
 describe('P-7 registry: the order screen, every state of the order (the step panel changes with it)', () => {
