@@ -7,6 +7,11 @@
 ```text
 p7/impact-check setup: accept explicit scratch test databases
 p7/impact-check db: guard new impact amounts as nonnegative
+p7/impact-check docs: add production handoff notes
+p7/impact-check test: use a valid artwork fixture
+p7/impact-check test: bind the artwork proof to its PO
+p7/impact-check test: complete artwork revision fixture rules
+p7/impact-check test: avoid literal credential URL shapes
 ```
 
 この順番表は、上記 git コマンドの出力と 1 字もちがわないこと。
