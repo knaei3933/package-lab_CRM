@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 import { and, eq, sql } from 'drizzle-orm';
 import { mkdtemp } from 'node:fs/promises';
 import os from 'node:os';
@@ -23,7 +24,7 @@ import { issueToken, SESSION_COOKIE } from '../apps/api/src/auth.js';
 import { buildAuditViewForRole, type AuditHistoryRow } from '../apps/api/src/audit-view.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) {
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) {
   throw new Error('server-batch-e2 tests require kanei_crm_mvp_test');
 }
 const { db, pool } = createDatabase(databaseUrl);

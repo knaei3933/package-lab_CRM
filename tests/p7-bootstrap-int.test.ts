@@ -8,6 +8,7 @@ import { createApp } from '../apps/api/src/app.js';
 import { SESSION_COOKIE } from '../apps/api/src/auth.js';
 import { requiredMigrations } from '../apps/api/src/schema-preflight.js';
 import { hashPassword } from '../apps/api/src/password.js';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 import {
   parseBootstrapAdminArgs,
   readDisplayedPasswordConfirmationFromTty,
@@ -22,10 +23,10 @@ import {
 } from '../scripts/bootstrap-admin.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/^postgresql:\/\/[^/@]+:[^/@]+@127\.0\.0\.1:5434\/kanei_crm_mvp_test$/.test(databaseUrl)) {
-  throw new Error('bootstrap integration tests require kanei_crm_mvp_test');
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) {
+  throw new Error('bootstrap integration tests require an isolated kanei_crm_mvp_test database');
 }
-const databaseName = 'kanei_crm_mvp_test';
+const databaseName = decodeURIComponent(new URL(databaseUrl).pathname.replace(/^\//, ''));
 const { db, pool } = createDatabaseClient(databaseUrl);
 let app: ReturnType<typeof createApp>;
 let counter = 0;

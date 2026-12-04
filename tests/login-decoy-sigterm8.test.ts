@@ -24,9 +24,10 @@ vi.mock('node:crypto', async (importOriginal) => {
 import { createDatabase, users, uuidv7, verifyPassword } from '@kanei/db';
 import { createApp, UNKNOWN_ACCOUNT_PASSWORD_HASH } from '../apps/api/src/app.js';
 import { hashPassword } from '../apps/api/src/password.js';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) {
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) {
   throw new Error('login decoy tests require kanei_crm_mvp_test');
 }
 

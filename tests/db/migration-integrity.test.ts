@@ -8,12 +8,15 @@ import { promisify } from 'node:util';
 import { readFile, mkdtemp, writeFile, cp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { isIsolatedTestDatabaseUrl } from '../setup.js';
 
 const sourceUrl = (() => {
   const url = new URL(process.env.DATABASE_URL!);
+  if (!isIsolatedTestDatabaseUrl(url.toString())) {
+    throw new Error('migration integrity tests require an isolated kanei_crm_mvp_test database');
+  }
   url.hostname = '127.0.0.1';
   url.port = '5434';
-  url.pathname = '/kanei_crm_mvp_test';
   return url.toString();
 })();
 const { Pool } = pg;

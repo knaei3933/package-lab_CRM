@@ -5,6 +5,7 @@
  * representative-only GET canary. No mocks stand in for PostgreSQL.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 import { eq, sql } from 'drizzle-orm';
 import { mkdtemp } from 'node:fs/promises';
 import os from 'node:os';
@@ -25,7 +26,7 @@ import { issueToken, SESSION_COOKIE, sessionTokenHashForRole } from '../apps/api
 import { hashPassword, verifyPassword } from '../apps/api/src/password.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) {
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) {
   throw new Error('p7-users tests require kanei_crm_mvp_test');
 }
 const { db, pool } = createDatabase(databaseUrl);

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import pg from 'pg';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 
 const execFileAsync = promisify(execFile);
 const repo = process.cwd();
@@ -18,7 +19,8 @@ if (!/^kanei_crm_[a-z0-9_]+$/.test(expectedDatabaseName) || /prod|demo/.test(exp
   || expectedDatabaseName === 'kanei_crm_mvp') {
   throw new Error('BACKUP_TEST_DB_NAME must be a kanei_crm_* scratch/test database, never the demo or production database');
 }
-if (!new RegExp(`@127\\.0\\.0\\.1:5434\\/${expectedDatabaseName}(\\?|$)`).test(databaseUrl)) {
+if (!isIsolatedTestDatabaseUrl(databaseUrl)
+  || !new RegExp(`@127\\.0\\.0\\.1:5434\\/${expectedDatabaseName}(\\?|$)`).test(databaseUrl)) {
   throw new Error(`runtime backup tests require isolated local database ${expectedDatabaseName}`);
 }
 const runId = `${process.pid}${Date.now()}`;

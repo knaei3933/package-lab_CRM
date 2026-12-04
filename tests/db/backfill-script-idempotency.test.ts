@@ -14,9 +14,10 @@ import {
   users,
   uuidv7
 } from '@kanei/db';
+import { isIsolatedTestDatabaseUrl } from '../setup.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) {
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) {
   throw new Error('backfill script tests require kanei_crm_mvp_test');
 }
 const { db, pool } = createDatabase(databaseUrl);

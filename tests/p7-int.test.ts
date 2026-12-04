@@ -4,6 +4,7 @@
  * Real database (kanei_crm_mvp_test, tests/setup.ts); no mock stands in for the API or the database.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 import { eq, sql } from 'drizzle-orm';
 import { mkdtemp } from 'node:fs/promises';
 import os from 'node:os';
@@ -16,7 +17,7 @@ import { requiredMigrations } from '../apps/api/src/schema-preflight.js';
 import { parseAddress, parsePhone, parsePostalCode } from '../apps/api/src/partner-profile.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) throw new Error('p7-int tests require kanei_crm_mvp_test');
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) throw new Error('p7-int tests require an isolated kanei_crm_mvp_test database');
 const { db, pool } = createDatabase(databaseUrl);
 
 const ids = {

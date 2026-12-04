@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 import { sql } from 'drizzle-orm';
 import { createDatabase, uuidv7 } from '@kanei/db';
 import { createApp } from '../apps/api/src/app.js';
@@ -11,7 +12,7 @@ import { issueToken, SESSION_COOKIE, sessionTokenHashForRole } from '../apps/api
  * change never moved the order. Here the real API (in process) answers with more than 500 audit rows in the project.
  */
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) {
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) {
   throw new Error('p7-queue tests require kanei_crm_mvp_test');
 }
 const { db, pool } = createDatabase(databaseUrl);

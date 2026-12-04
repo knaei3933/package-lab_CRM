@@ -10,6 +10,7 @@
  * is covered by tests/p2-idempotency-store.test.ts.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 import { amountToken } from './helpers/amount-token.js';
 import { and, eq, sql } from 'drizzle-orm';
 import { mkdtemp, readFile } from 'node:fs/promises';
@@ -40,7 +41,7 @@ import { hashPassword } from '../apps/api/src/password.js';
 import { checkSchemaPreflight, requiredMigrations } from '../apps/api/src/schema-preflight.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) {
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) {
   throw new Error('p2-server tests require kanei_crm_mvp_test');
 }
 const { db, pool } = createDatabase(databaseUrl);

@@ -3,6 +3,7 @@
  * Real database (kanei_crm_mvp_test, tests/setup.ts); no mock stands in for the API or the database.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 import { eq, sql } from 'drizzle-orm';
 import { accounts, auditEvents, createDatabase, artworkApprovalEvents, artworkRevisions, documents, documentVersions, filmDeliveries, filmSupplyOrderLines, filmSupplyOrders, fillingDeliveries, fillingOrderLines, fillingOrders, makerPoEvents, makerPurchaseOrders, preOrderReferences, sevenPurchaseOrders, projectAssignments, projects, sessions, users, uuidv7 } from '@kanei/db';
 import { canPerform } from '@kanei/core';
@@ -11,7 +12,7 @@ import { projectAdvisoryKey } from '../apps/api/src/project-context.js';
 import { issueToken, SESSION_COOKIE, sessionTokenHashForRole } from '../apps/api/src/auth.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) throw new Error('project edit tests require kanei_crm_mvp_test');
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) throw new Error('project edit tests require an isolated kanei_crm_mvp_test database');
 const { db, pool } = createDatabase(databaseUrl);
 
 const ids = {

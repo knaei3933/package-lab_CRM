@@ -19,15 +19,18 @@ import { cp, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isIsolatedTestDatabaseUrl } from '../setup.js';
 
 const { Pool } = pg;
 const SCRATCH_PREFIX = 'kanei_crm_mvp_migration_p2_';
 
 const sourceUrl = (() => {
   const url = new URL(process.env.DATABASE_URL!);
+  if (!isIsolatedTestDatabaseUrl(url.toString())) {
+    throw new Error('P2 migration tests require an isolated kanei_crm_mvp_test database');
+  }
   url.hostname = '127.0.0.1';
   url.port = '5434';
-  url.pathname = '/kanei_crm_mvp_test';
   return url.toString();
 })();
 

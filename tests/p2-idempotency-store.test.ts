@@ -6,6 +6,7 @@
  * permission and integration cases. Runs only against kanei_crm_mvp_test.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 import { eq, sql } from 'drizzle-orm';
 import { mkdtemp } from 'node:fs/promises';
 import os from 'node:os';
@@ -25,7 +26,7 @@ import { issueToken, SESSION_COOKIE, type AppDatabase } from '../apps/api/src/au
 import { DbIdempotencyStore, roleScopedIdempotencyKey, sha256Hex, type IdempotencyBackend, type StoredResponse } from '../apps/api/src/idempotency.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) {
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) {
   throw new Error('p2-idempotency-store tests require kanei_crm_mvp_test');
 }
 const { db, pool } = createDatabase(databaseUrl);

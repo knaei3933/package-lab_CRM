@@ -20,9 +20,10 @@ import { createDatabase } from '@kanei/db';
 import { createApp } from '../apps/api/src/app.js';
 import { SESSION_COOKIE } from '../apps/api/src/auth.js';
 import { ERROR_MESSAGES_JA } from '../apps/api/src/error-codes.js';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 
 const testUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(testUrl)) {
+if (!isIsolatedTestDatabaseUrl(testUrl)) {
   throw new Error('api-db-error-log tests require kanei_crm_mvp_test');
 }
 
