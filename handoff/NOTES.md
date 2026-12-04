@@ -14,7 +14,7 @@ p7/impact-check test: complete artwork revision fixture rules
 p7/impact-check test: avoid literal credential URL shapes
 ```
 
-この順番表は、上記 git コマンドの出力と 1 字もちがわないこと。
+この順番表は、上記 git コマンドの出力と 1 字もちがわないこと。ただし、この NOTES 自身を書きかえる最後の docs commit は、表を作ったあとに確定するため表に含めない。
 
 ## 本番・デモに当てるときの注意
 
