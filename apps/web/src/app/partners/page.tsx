@@ -19,10 +19,17 @@ export default async function PartnersPage(props: { searchParams?: Promise<Recor
   const session = await loadSession();
   if (session.kind === 'anonymous') redirect('/');
   if (session.kind !== 'user') return null;
-  // The URL's search is not even read for another role: no list, no echo of what was typed.
-  if (session.user.role !== 'admin') return <PartnerContactsNotice />;
+  if (session.user.role !== 'admin') {
+    // Fix 1 (review M-1): another role never keeps a query on /partners. Next writes the page's search
+    // params into its own response (the Flight payload) and the address bar keeps them, so a typed address /
+    // postal code / telephone would stay there; any query (q, sort, cursor, page, anything) is sent to the
+    // bare /partners first. Only which keys exist is looked at, never their values.
+    const params = (await props?.searchParams) ?? {};
+    if (Object.keys(params).length > 0) redirect('/partners');
+    return <PartnerContactsNotice />;
+  }
   // /partners itself shows stopped customers with a clear tag and a restart action.
-  // p8 G6: one page at a time (search / order / page from the URL, narrowed by the API).
+  // p8 G6: one page at a time (search / order / cursor from the URL, narrowed by the API).
   // (props is read defensively: a caller without props reads the first page.)
   const request = partnerListRequestOf((await props?.searchParams) ?? {});
   const display = await displayLanguage(session.user);
