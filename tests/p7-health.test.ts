@@ -3,7 +3,7 @@
  * short deadline) with a fixed, secret-free body. No database is touched: the
  * database is a stand-in object.
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../apps/api/src/app.js';
 
 // Assembled from parts so the file holds no password-shaped URL literal (CI secret-scan urlWithPassword).
@@ -48,5 +48,40 @@ describe('API /api/health', () => {
     const response = await appWith(async () => []).request('/api/health');
     expect(response.status).not.toBe(401);
     expect(response.headers.get('set-cookie')).toBeNull();
+  });
+
+  describe('timing contract', () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it('uses the production default 2 second database deadline', async () => {
+      const app = createApp({ db: { execute: () => new Promise(() => undefined) } as never, port: 3081 });
+      const answer = Promise.resolve(app.request('/api/health')) as Promise<Response>;
+      await vi.advanceTimersByTimeAsync(1_999);
+      let settled = false;
+      void answer.then(() => { settled = true; }, () => { settled = true; });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toBe(false);
+      const response = await vi.advanceTimersByTimeAsync(1).then(() => answer);
+      expect(response.status).toBe(503);
+      expect((await response.json() as { db: string }).db).toBe('down');
+    });
+
+    it('reuses the database answer for exactly five seconds', async () => {
+      let probes = 0;
+      const app = createApp({ db: { execute: async () => { probes += 1; return []; } } as never, port: 3081 });
+      const first = await vi.advanceTimersByTimeAsync(0).then(() => app.request('/api/health'));
+      expect(first.status).toBe(200);
+      expect(probes).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(4_999);
+      const cached = await vi.advanceTimersByTimeAsync(0).then(() => app.request('/api/health'));
+      expect(cached.status).toBe(200);
+      expect(probes).toBe(1);
+
+      const refreshed = await vi.advanceTimersByTimeAsync(1).then(() => app.request('/api/health'));
+      expect(refreshed.status).toBe(200);
+      expect(probes).toBe(2);
+    });
   });
 });
