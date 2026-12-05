@@ -326,6 +326,37 @@ describe('fix 1 GET /api/partner-accounts — ties broken by id, keyset pages th
     expect(page2.body.pagination.total).toBe(21);
   });
 
+  // Fix 2 (re-review Low K-1): the two tests below PIN BEHAVIOUR OUTSIDE THE GUARANTEE. A row whose own sort key
+  // changes while the list is read is placed again by its new key, so it can come back on a later page
+  // (partner-cursor.ts documents this). They fail if that ever changes — then the contract text changes too.
+  it('outside the guarantee (pinned): the boundary row renamed after page 1 appears again on a later page (name order)', async () => {
+    for (let n = 1; n <= 10; n += 1) await seedAccount({ name: `合成固定${String(n).padStart(2, '0')}` });
+    const page1 = await list('admin', '?includeInactive=true&sort=name&limit=3');
+    const boundary = page1.body.accounts.at(-1);
+    expect(boundary.name).toBe('合成固定03');
+    await pool.query("update accounts set name = '合成固定ZZ', updated_at = now() where id = $1", [boundary.id]);
+    const rest = (await walk('?includeInactive=true&sort=name&limit=3', page1.body.pagination.nextCursor)).flat();
+    const all = [...page1.body.accounts.map((row: any) => row.id), ...rest];
+    // 10 rows read as 11: the renamed boundary row is listed twice (once by its old key, once by its new one).
+    expect(all).toHaveLength(11);
+    expect(all.filter((id) => id === boundary.id)).toHaveLength(2);
+    expect(rest.at(-1)).toBe(boundary.id);
+    expect(new Set(all).size).toBe(10);
+  });
+
+  it('outside the guarantee (pinned): the boundary row changed after page 1 (older updated_at) appears again on a later page (updated order)', async () => {
+    for (let n = 1; n <= 10; n += 1) await seedAccount({ name: `合成更新${String(n).padStart(2, '0')}`, updatedAt: new Date(Date.UTC(2026, 10, 30, 0, 0, 10 - n)) });
+    const page1 = await list('admin', '?includeInactive=true&sort=updated&limit=3');
+    const boundary = page1.body.accounts.at(-1);
+    expect(boundary.name).toBe('合成更新03');
+    await pool.query("update accounts set updated_at = timestamptz '2001-01-01 00:00:00+00' where id = $1", [boundary.id]);
+    const rest = (await walk('?includeInactive=true&sort=updated&limit=3', page1.body.pagination.nextCursor)).flat();
+    const all = [...page1.body.accounts.map((row: any) => row.id), ...rest];
+    expect(all).toHaveLength(11);
+    expect(all.filter((id) => id === boundary.id)).toHaveLength(2);
+    expect(rest.at(-1)).toBe(boundary.id);
+  });
+
   it('L-2: a page boundary on a row that was deleted afterwards still continues right after it; the cursor carries no address, postal code or telephone', async () => {
     for (let n = 1; n <= 10; n += 1) await seedAccount({ name: `合成順${String(n).padStart(2, '0')}`, externalCode: n % 3 === 0 ? null : `X-${n}` });
     for (const sort of ['name', 'code', 'updated'] as const) {

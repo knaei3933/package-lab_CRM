@@ -17,6 +17,14 @@ import { hasUnsafePostgresText } from './input-validation.js';
  * The key holds only these columns: never the postal code, address or telephone (they are not sort keys).
  *
  * `d` is the direction: `a` = the rows after the key (次へ), `b` = the rows before it (前へ).
+ *
+ * The guarantee, exactly (fix 2, re-review Low K-1): between two reads, rows that are created, stopped or deleted
+ * neither repeat a row nor hide one at the boundary. A row whose own sort key changes while the list is being
+ * read — its name (name order), its code (code order), or its updated_at, which every write to the row moves
+ * (updated order) — is OUTSIDE that guarantee: the cursor holds the key the row had when the page was read, so
+ * the row is placed again by its new key and can appear a second time on a later page (or be passed over, when
+ * it moves before the boundary). Pinned by the 「outside the guarantee」 tests in tests/p8-partners-paging.test.ts.
+ * A snapshot token that would cover this is not built (re-review option B, a later decision).
  */
 export const PARTNER_CURSOR_MAX_LENGTH = 2000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
