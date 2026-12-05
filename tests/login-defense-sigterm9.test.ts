@@ -23,6 +23,11 @@
  * p7/sigterm20 (p7-sigterm19-accept R-1): the wrappers record the stored value supplied to verifyPassword and both endpoints
  * prove that this argument is byte-for-byte the value read from the database before the request. The comparison is a boolean
  * only; no stored value is included in a failure message or log.
+ *
+ * p8/lows-signals (p7-sigterm8-accept L-A): at the login, an active account whose persisted value is not in the strict scrypt
+ * form is now checked against the timing decoy (one scrypt, as an unknown name), so for it the argument is the decoy byte for
+ * byte; for every strict value it is still the persisted value byte for byte (persistedStoredFor). Nothing is promoted either
+ * way: the argument is one of exactly those two values. The current-password step is unchanged.
  */
 import { createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -42,8 +47,10 @@ vi.mock('../apps/api/src/password.js', async (importOriginal) => {
 
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { auditEvents, createDatabase, sessions, users, uuidv7 } from '@kanei/db';
-import { createApp } from '../apps/api/src/app.js';
+import { createApp, UNKNOWN_ACCOUNT_PASSWORD_HASH } from '../apps/api/src/app.js';
 import { hashPassword } from '../apps/api/src/password.js';
+
+const STRICT_STORED_FORM = /^scrypt:[A-Za-z0-9+/]{21}[AQgw]==:[A-Za-z0-9+/]{85}[AQgw]==$/;
 
 const databaseUrl = process.env.DATABASE_URL!;
 if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) {
@@ -201,10 +208,18 @@ describe('a session needs the password check and the account check (p7/sigterm9,
     return row?.passwordHash === before;
   }
 
+  /**
+   * The stored value the login must hand to verifyPassword for this name: the persisted value, byte for byte, for an active
+   * account whose value has the strict scrypt form; p8/lows-signals (p7-sigterm8-accept L-A): the public timing decoy, byte for
+   * byte, for an active account whose persisted value has another form (so its answer costs one scrypt too). undefined (not
+   * checked here) for an unknown, stopped or deleted name. The form is this test's own regex, not the product's check: `scrypt`,
+   * a 16-byte salt and a 64-byte key in canonical base64 (the last character before `==` carries no stray bits).
+   */
   async function persistedStoredFor(username: string): Promise<string | undefined> {
     const [row] = await db.select({ passwordHash: users.passwordHash, isActive: users.isActive, deletedAt: users.deletedAt })
       .from(users).where(eq(users.username, username)).limit(1);
-    return row?.isActive && row.deletedAt === null ? row.passwordHash : undefined;
+    if (!row?.isActive || row.deletedAt !== null) return undefined;
+    return STRICT_STORED_FORM.test(row.passwordHash) ? row.passwordHash : UNKNOWN_ACCOUNT_PASSWORD_HASH;
   }
 
   async function persistedStoredForId(userId: string): Promise<string | undefined> {
@@ -247,7 +262,7 @@ describe('a session needs the password check and the account check (p7/sigterm9,
     const response = await app.fetch(request, { incoming: { socket: { remoteAddress: `192.0.2.${address}` } } });
     const body = await response.json().catch(() => null) as { code?: unknown } | null;
     expect(persistedStored === undefined || (control.calls > callsBefore && control.lastStored === persistedStored),
-      'login: persisted stored value passed unchanged').toBe(true);
+      'login: persisted stored value (or, for a malformed one, the decoy) passed unchanged').toBe(true);
     return {
       status: response.status,
       code: body?.code,

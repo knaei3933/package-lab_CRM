@@ -44,3 +44,19 @@ export async function verifyPassword(password: string, stored: string): Promise<
   const actual = await scrypt(password, salt, KEY_LENGTH) as Buffer;
   return timingSafeEqual(actual, expected);
 }
+
+/**
+ * p8/lows-signals (p7-sigterm8-accept L-A): true exactly when verifyPassword above would derive a key for `stored` — the same
+ * checks before its scrypt, in the same order (prefix `scrypt`, three parts, a 16-byte salt and a 64-byte key in canonical
+ * base64) — and false otherwise (never an exception). The login uses it so that an active account whose stored value has
+ * another shape (verifyPassword answers false for it before any scrypt, so its answer came fast) is checked against the
+ * timing filler with one full scrypt, as an unknown, stopped or deleted name is, and can never sign in. It reads the shape
+ * only: verifyPassword and hashPassword are unchanged.
+ */
+export function isStoredPasswordHash(stored: string): boolean {
+  if (typeof stored !== 'string') return false;
+  const parts = stored.split(':');
+  const [algorithm, encodedSalt, encodedKey] = parts;
+  if (parts.length !== 3 || algorithm !== 'scrypt' || encodedSalt === undefined || encodedKey === undefined) return false;
+  return decodeExact(encodedSalt, SALT_LENGTH) !== null && decodeExact(encodedKey, KEY_LENGTH) !== null;
+}
