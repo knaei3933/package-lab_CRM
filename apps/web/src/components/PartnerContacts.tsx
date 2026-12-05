@@ -2,8 +2,8 @@ import { ActionForm } from './ActionForm';
 import { Bilingual } from './Bilingual';
 import { TextField } from './fields';
 import { createPartnerAccountAction, createSevenAccountAction, updatePartnerActivationAction, updatePartnerContactEmailAction, updatePartnerIdentityAction, updatePartnerProfileAction } from '../app/partners/actions';
-import { PARTNER_HISTORY_LABELS, PARTNER_ROLE_LABELS } from '../lib/partner-contacts';
-import type { PartnerAccountsRead, PartnerAccountView, PartnerHistoryEvent, PartnerHistoryRead } from '../lib/partner-contacts';
+import { PARTNER_HISTORY_LABELS, PARTNER_LIST_SORTS, PARTNER_ROLE_LABELS, PARTNER_SORT_LABELS, partnerListHref } from '../lib/partner-contacts';
+import type { PartnerAccountsRead, PartnerAccountView, PartnerHistoryEvent, PartnerHistoryRead, PartnerPageFacts } from '../lib/partner-contacts';
 
 /**
  * P5 R5: 取引先の連絡先 — one panel per customer / セブン化学 account with its
@@ -40,21 +40,78 @@ export function PartnerContactsNotice() {
 export function PartnerContactsScreen({ read, history, showKorean = false }: { read: PartnerAccountsRead; history?: PartnerHistoryRead; showKorean?: boolean }) {
   if (read.kind === 'forbidden') return <PartnerContactsNotice />;
   return (
-    <section className="p1-home p2-makers" aria-labelledby="partners-title">
+    <section className="p1-home p2-makers p8-partners" aria-labelledby="partners-title">
       <Header />
-      {read.kind === 'ok' && !read.accounts.some((account) => account.role === 'seven') ? <NewSevenPanel /> : null}
+      {read.kind === 'ok' && (read.page ? !read.page.sevenRegistered : !read.accounts.some((account) => account.role === 'seven')) ? <NewSevenPanel /> : null}
       {read.kind === 'ok' ? <NewCustomerPanel /> : null}
+      {read.kind === 'ok' && read.page ? <PartnerListControls page={read.page} /> : null}
       {read.kind === 'error' ? (
         <p className="p1-banner p1-banner--error" role="alert">
           取引先の一覧を読み込めませんでした（{read.error}）。少し待ってから再読み込みしてください。
         </p>
       ) : read.accounts.length === 0 ? (
-        <p className="p1-muted">顧客・セブン化学の取引先がまだありません。</p>
+        read.page && (read.page.q || read.page.page > 1) ? (
+          <p className="p1-muted" data-partner-empty="filtered">
+            {read.page.total === 0 ? 'この条件に合う取引先はありません。' : 'このページには取引先がありません。'}
+            {' '}<a className="p8-partners-link" href={partnerListHref({ q: '', sort: read.page.sort, page: 1 })}>すべての取引先を見る</a>
+          </p>
+        ) : (
+          <p className="p1-muted">顧客・セブン化学の取引先がまだありません。</p>
+        )
       ) : (
-        read.accounts.map((account) => <PartnerPanel key={account.id} account={account} showKorean={showKorean} />)
+        <>
+          {read.accounts.map((account) => <PartnerPanel key={account.id} account={account} showKorean={showKorean} />)}
+          {read.page ? <PartnerPager page={read.page} /> : null}
+        </>
       )}
       {read.kind === 'ok' && history ? <PartnerHistory history={history} /> : null}
     </section>
+  );
+}
+
+/**
+ * p8 G6: search (name, code, contact e-mail — never the address or telephone), order and the count. A plain
+ * GET form: works without JavaScript, the state is the URL (q / sort / page only), Back returns to it.
+ */
+function PartnerListControls({ page }: { page: PartnerPageFacts }) {
+  const from = page.total === 0 ? 0 : (page.page - 1) * page.limit + 1;
+  const to = Math.min(page.page * page.limit, page.total);
+  return (
+    <section className="p1-panel p2-maker" aria-labelledby="partner-list-title" data-partner-list="">
+      <h2 id="partner-list-title" className="p1-section-title p2-maker-head"><span>取引先の一覧</span></h2>
+      <form method="get" action="/partners" role="search" aria-label="取引先を探す" className="p8-partners-search">
+        <label className="p8-partners-q">
+          <span>名前・取引先コード・連絡先メールで探す</span>
+          <input name="q" type="search" defaultValue={page.q} maxLength={100} autoComplete="off" spellCheck={false} enterKeyHint="search"
+            aria-describedby="partner-q-hint" />
+          <span id="partner-q-hint" className="p1-muted-inline">住所・郵便番号・電話では探せません。</span>
+        </label>
+        <label className="p8-partners-sort">
+          <span>並べかた</span>
+          <select name="sort" defaultValue={page.sort}>
+            {PARTNER_LIST_SORTS.map((sort) => <option key={sort} value={sort}>{PARTNER_SORT_LABELS[sort]}</option>)}
+          </select>
+        </label>
+        <button type="submit" className="p8-partners-submit">表示する</button>
+        {page.q ? <a className="p8-partners-link" href={partnerListHref({ q: '', sort: page.sort, page: 1 })}>条件を消す</a> : null}
+      </form>
+      <p className="p1-muted" data-partner-count={page.total}>
+        {page.q ? <>「<span>{page.q}</span>」に合う取引先 </> : <>取引先 </>}
+        {page.total} 件{page.total > 0 ? <>（{from}〜{to} 件めを表示）</> : null}
+      </p>
+    </section>
+  );
+}
+
+function PartnerPager({ page }: { page: PartnerPageFacts }) {
+  if (page.pageCount <= 1 && page.page <= 1) return null;
+  const at = (n: number) => partnerListHref({ q: page.q, sort: page.sort, page: n });
+  return (
+    <nav className="p8-partners-pager" aria-label="取引先の一覧のページ">
+      {page.page > 1 ? <a className="p8-partners-link" href={at(page.page - 1)} rel="prev">前のページ</a> : <span className="p8-partners-link" aria-disabled="true">前のページ</span>}
+      <span className="p1-figure" aria-current="page">{page.page} / {page.pageCount} ページ</span>
+      {page.hasMore ? <a className="p8-partners-link" href={at(page.page + 1)} rel="next">次のページ</a> : <span className="p8-partners-link" aria-disabled="true">次のページ</span>}
+    </nav>
   );
 }
 

@@ -52,6 +52,33 @@
   .p2-makers button[type='submit'] { width: 100%; min-height: 44px; }
 }
 
+/*
+ * p8/partners-paging. B8: every /partners field is a 44px touch target with 16px text on a mouse too (it was
+ * 40px; the shared field style sets min-height inline, so only !important beats it). G6: the search / order
+ * form and the page links.
+ */
+.p8-partners button[type='submit'] { min-height: 44px; }
+.p8-partners-search { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-2) var(--space-3); }
+.p8-partners-q, .p8-partners-sort { display: grid; gap: 2px; min-width: 0; font-size: 13px; }
+.p8-partners-q { flex: 1 1 280px; max-width: 420px; }
+.p8-partners-q input, .p8-partners-sort select {
+  width: 100%;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--line-strong, var(--line));
+  border-radius: var(--radius-button);
+  background: var(--paper, #fff);
+  color: var(--ink);
+}
+.p8-partners-submit { padding: 0 var(--space-4, 16px); }
+.p8-partners-link { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; padding: 0 var(--space-2); }
+.p8-partners-link[aria-disabled='true'] { color: var(--ink-sub); }
+.p8-partners-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+@media (max-width: 640px) {
+  .p8-partners-q { max-width: none; flex-basis: 100%; }
+  .p8-partners-sort { flex: 1 1 100%; }
+  .p8-partners-submit { flex: 1 1 100%; }
+}
+
 /* p8 G8: the 監査の履歴 page links (/p/{案件}/history) are 44px touch targets. */
 .p8-audit-pager { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4, 16px); margin-top: var(--space-3); }
 .p8-audit-link { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }

@@ -25,8 +25,20 @@ export interface PartnerAccountView {
   openProjectCount: number;
 }
 
+/** p8 G6: one page of /partners (the API narrows, orders and cuts; at most 100 rows a page). */
+export interface PartnerPageFacts {
+  q: string;
+  sort: PartnerListSort;
+  page: number;
+  limit: number;
+  total: number;
+  pageCount: number;
+  hasMore: boolean;
+  sevenRegistered: boolean;
+}
+
 export type PartnerAccountsRead =
-  | { kind: 'ok'; accounts: PartnerAccountView[] }
+  | { kind: 'ok'; accounts: PartnerAccountView[]; page?: PartnerPageFacts }
   | { kind: 'forbidden' }
   | { kind: 'error'; error: string };
 
@@ -68,6 +80,80 @@ export async function loadPartnerAccounts(includeInactive = false): Promise<Part
     const accounts = Array.isArray(result.data?.accounts) ? result.data.accounts : null;
     if (!accounts) return { kind: 'error', error: '取引先の一覧の形式を読み取れませんでした' };
     return { kind: 'ok', accounts: accounts.map(partnerAccountOf).filter((account): account is PartnerAccountView => account !== null) };
+  } catch {
+    return { kind: 'error', error: '取引先の一覧を取得できませんでした' };
+  }
+}
+
+export const PARTNER_LIST_SORTS = ['name', 'code', 'updated'] as const;
+export type PartnerListSort = (typeof PARTNER_LIST_SORTS)[number];
+export const PARTNER_SORT_LABELS: Readonly<Record<PartnerListSort, string>> = {
+  name: '種類・名前の順',
+  code: '取引先コードの順',
+  updated: '変更の新しい順'
+};
+export const PARTNER_PAGE_SIZE = 20;
+const PARTNER_QUERY_MAX = 100;
+
+export interface PartnerListRequest {
+  q: string;
+  sort: PartnerListSort;
+  page: number;
+}
+
+const first = (value: string | string[] | undefined): string => (Array.isArray(value) ? value[0] ?? '' : value ?? '');
+
+/** The /partners URL's q / sort / page, made safe to send (the API checks again). Unknown keys are dropped. */
+export function partnerListRequestOf(params: Record<string, string | string[] | undefined>): PartnerListRequest {
+  const q = [...first(params.q).replace(/[\p{Cc}\p{Cf}]/gu, '').replace(/\s+/g, ' ').trim()].slice(0, PARTNER_QUERY_MAX).join('');
+  const rawSort = first(params.sort);
+  const sort = (PARTNER_LIST_SORTS as readonly string[]).includes(rawSort) ? rawSort as PartnerListSort : 'name';
+  const rawPage = first(params.page);
+  const page = /^[1-9][0-9]{0,3}$/.test(rawPage) ? Number(rawPage) : 1;
+  return { q, sort, page };
+}
+
+/** The /partners link of one list state (only q / sort / page; the defaults are left out). */
+export function partnerListHref(request: PartnerListRequest): string {
+  const search = new URLSearchParams();
+  if (request.q) search.set('q', request.q);
+  if (request.sort !== 'name') search.set('sort', request.sort);
+  if (request.page > 1) search.set('page', String(request.page));
+  const text = search.toString();
+  return text ? `/partners?${text}` : '/partners';
+}
+
+const wholeNumber = (value: unknown, fallback: number) => (typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : fallback);
+
+export async function loadPartnerAccountsPage(request: PartnerListRequest): Promise<PartnerAccountsRead> {
+  try {
+    const search = new URLSearchParams({ includeInactive: 'true', sort: request.sort, page: String(request.page), limit: String(PARTNER_PAGE_SIZE) });
+    if (request.q) search.set('q', request.q);
+    const result = await callApi<{ accounts?: unknown; pagination?: Record<string, unknown>; sevenRegistered?: unknown }>(`/api/partner-accounts?${search.toString()}`);
+    if (result.status === 403) return { kind: 'forbidden' };
+    if (!result.ok) return { kind: 'error', error: result.error ?? '取引先の一覧を取得できませんでした' };
+    const accounts = Array.isArray(result.data?.accounts) ? result.data.accounts : null;
+    if (!accounts) return { kind: 'error', error: '取引先の一覧の形式を読み取れませんでした' };
+    // An answer without page facts (an older API) is read as one page of what it holds.
+    const pagination = typeof result.data?.pagination === 'object' && result.data.pagination !== null ? result.data.pagination : {};
+    const total = wholeNumber(pagination.total, accounts.length);
+    const rows = accounts.map(partnerAccountOf).filter((account): account is PartnerAccountView => account !== null);
+    return {
+      kind: 'ok',
+      accounts: rows,
+      page: {
+        q: request.q, sort: request.sort,
+        page: wholeNumber(pagination.page, request.page),
+        limit: wholeNumber(pagination.limit, PARTNER_PAGE_SIZE),
+        total,
+        pageCount: Math.max(1, wholeNumber(pagination.pageCount, 1)),
+        hasMore: pagination.hasMore === true,
+        // The API says whether any セブン化学 exists beyond this page; an answer without it is read from its rows.
+        sevenRegistered: typeof result.data?.sevenRegistered === 'boolean'
+          ? result.data.sevenRegistered
+          : rows.some((account) => account.role === 'seven')
+      }
+    };
   } catch {
     return { kind: 'error', error: '取引先の一覧を取得できませんでした' };
   }

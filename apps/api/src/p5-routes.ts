@@ -1,6 +1,8 @@
 import type { Hono } from 'hono';
 import { hasUnsafePostgresText } from './input-validation.js';
-import { and, asc, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
+import { ERROR_MESSAGES_JA } from './error-codes.js';
+import { escapeLikePattern } from './search-routes.js';
 import { accounts, auditEvents, projects, users } from '@kanei/db/schema';
 import { uuidv7 } from '@kanei/db';
 import { canPerform } from '@kanei/core';
@@ -88,6 +90,45 @@ function parseIdentity(body: Record<string, unknown>): { ok: true; identity: Ide
   return { ok: true, identity: { name, externalCode } };
 }
 
+/**
+ * p8 G6 (REMAINING §2, p7-int B5): /partners showed every customer on one screen. With any of
+ * `q` / `sort` / `page` / `limit` the list answers one page: `limit` 1–100 (default 20; more is cut to
+ * 100), `page` 1–10000, `sort` name (role, name) / code / updated (newest change first), `q` up to 100
+ * characters matched as plain text (`%` and `_` are not wildcards) against the name, the code and the
+ * contact e-mail. Owner decision: the postal code, address and telephone are the representative's and are
+ * never search targets, so a search cannot be used to probe them. Without these keys the answer is the
+ * whole list as before (the project-creation picker).
+ */
+export const PARTNER_PAGE_DEFAULT_LIMIT = 20;
+export const PARTNER_PAGE_MAX_LIMIT = 100;
+export const PARTNER_QUERY_MAX_LENGTH = 100;
+const PARTNER_PAGE_MAX = 10_000;
+export const PARTNER_LIST_SORTS = ['name', 'code', 'updated'] as const;
+type PartnerListSort = (typeof PARTNER_LIST_SORTS)[number];
+type PartnerListQuery =
+  | { kind: 'all' }
+  | { kind: 'page'; q: string | null; sort: PartnerListSort; page: number; limit: number }
+  | { kind: 'invalid'; field: 'q' | 'sort' | 'page' | 'limit' };
+
+export function parsePartnerListQuery(read: (key: string) => string | undefined): PartnerListQuery {
+  const raw = { q: read('q'), sort: read('sort'), page: read('page'), limit: read('limit') };
+  if (raw.q === undefined && raw.sort === undefined && raw.page === undefined && raw.limit === undefined) return { kind: 'all' };
+  let q: string | null = null;
+  if (raw.q !== undefined) {
+    const text = raw.q.replace(/\s+/g, ' ').trim();
+    if ([...text].length > PARTNER_QUERY_MAX_LENGTH || hasUnsafePostgresText(text) || /[\p{Cc}\p{Cf}]/u.test(text)) return { kind: 'invalid', field: 'q' };
+    q = text.length > 0 ? text : null;
+  }
+  const sort = raw.sort === undefined || raw.sort === '' ? 'name' : raw.sort;
+  if (!(PARTNER_LIST_SORTS as readonly string[]).includes(sort)) return { kind: 'invalid', field: 'sort' };
+  const whole = (value: string | undefined, fallback: number) => (value === undefined || value === '' ? fallback : /^[1-9][0-9]{0,5}$/.test(value) ? Number(value) : null);
+  const page = whole(raw.page, 1);
+  if (page === null || page > PARTNER_PAGE_MAX) return { kind: 'invalid', field: 'page' };
+  const limit = whole(raw.limit, PARTNER_PAGE_DEFAULT_LIMIT);
+  if (limit === null) return { kind: 'invalid', field: 'limit' };
+  return { kind: 'page', q, sort: sort as PartnerListSort, page, limit: Math.min(limit, PARTNER_PAGE_MAX_LIMIT) };
+}
+
 export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5RouteDeps): void {
   const unauthorized = { error: '認証が必要です', code: 'AUTH_REQUIRED' } as const;
   const ceoOnly = { error: 'この操作は代表者だけが行えます', code: 'CEO_ONLY' } as const;
@@ -108,7 +149,31 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
   app.get('/api/partner-accounts', async (context) => {
     const auth = await authorize(context);
     if (!auth.ok) return auth.response;
-    const rows = await db.select({
+    // p8 G6: with any of q / sort / page / limit the list is one page, narrowed and ordered here.
+    const paging = parsePartnerListQuery((key) => context.req.query(key));
+    if (paging.kind === 'invalid') {
+      return reply(context, { error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED', field: paging.field }, 422);
+    }
+    const visible = and(
+      inArray(accounts.role, [...PARTNER_ACCOUNT_ROLES]),
+      isNull(accounts.deletedAt),
+      // The project-creation picker can call this read without the query; /partners asks for stopped rows too.
+      context.req.query('includeInactive') === 'true' ? undefined : eq(accounts.isActive, true)
+    );
+    // The search reads the name, the code and the contact e-mail only — never the postal code, address or telephone.
+    const where = paging.kind === 'page' && paging.q !== null
+      ? and(visible, or(
+        sql`${accounts.name} ILIKE ${`%${escapeLikePattern(paging.q)}%`}`,
+        sql`${accounts.externalCode} ILIKE ${`%${escapeLikePattern(paging.q)}%`}`,
+        sql`${accounts.contactEmail} ILIKE ${`%${escapeLikePattern(paging.q)}%`}`
+      ))
+      : visible;
+    const order = paging.kind === 'page' && paging.sort === 'code'
+      ? [sql`${accounts.externalCode} asc nulls last`, asc(accounts.name), asc(accounts.id)]
+      : paging.kind === 'page' && paging.sort === 'updated'
+        ? [desc(accounts.updatedAt), desc(accounts.id)]
+        : [asc(accounts.role), asc(accounts.name), asc(accounts.id)];
+    const listQuery = db.select({
       id: accounts.id,
       name: accounts.name,
       role: sql<string>`${accounts.role}::text`,
@@ -120,21 +185,39 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
       isActive: accounts.isActive,
       updatedAt: accounts.updatedAt
     }).from(accounts)
-      .where(and(
-        inArray(accounts.role, [...PARTNER_ACCOUNT_ROLES]),
-        isNull(accounts.deletedAt),
-        // The project-creation picker can call this read without the query; /partners asks for stopped rows too.
-        context.req.query('includeInactive') === 'true' ? undefined : eq(accounts.isActive, true)
-      ))
-      .orderBy(asc(accounts.role), asc(accounts.name), asc(accounts.id));
+      .where(where)
+      .orderBy(...order);
+    const rows = paging.kind === 'page'
+      ? await listQuery.limit(paging.limit).offset((paging.page - 1) * paging.limit)
+      : await listQuery;
+    const rowIds = rows.map((row) => row.id);
     // Which projects name each account (code only), so two 「株式会社…」 can be told apart.
     const used = rows.length === 0 ? [] : await db.select({
       code: projects.code,
       status: sql<string>`${projects.status}::text`,
       endCustomerAccountId: projects.endCustomerAccountId,
       sevenAccountId: projects.sevenAccountId
-    }).from(projects).where(isNull(projects.deletedAt)).orderBy(asc(projects.code));
+    }).from(projects).where(and(
+      isNull(projects.deletedAt),
+      or(inArray(projects.endCustomerAccountId, rowIds), inArray(projects.sevenAccountId, rowIds))
+    )).orderBy(asc(projects.code));
+    let pageFacts: Record<string, unknown> = {};
+    if (paging.kind === 'page') {
+      const [{ total }] = await db.select({ total: sql<number>`count(*)::int` }).from(accounts).where(where) as [{ total: number }];
+      // /partners offers the once-only セブン化学 registration while none exists (stopped or not), whatever page is shown.
+      const [seven] = await db.select({ id: accounts.id }).from(accounts)
+        .where(and(eq(accounts.role, SEVEN_ROLE), isNull(accounts.deletedAt))).limit(1);
+      pageFacts = {
+        pagination: {
+          page: paging.page, limit: paging.limit, total,
+          pageCount: Math.max(1, Math.ceil(total / paging.limit)),
+          hasMore: paging.page * paging.limit < total
+        },
+        sevenRegistered: seven !== undefined
+      };
+    }
     return context.json({
+      ...pageFacts,
       accounts: rows.map((row) => ({
         ...row,
         projectCodes: used
