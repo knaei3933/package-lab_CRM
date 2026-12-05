@@ -41,8 +41,8 @@ import { createApp, UNKNOWN_ACCOUNT_PASSWORD_HASH } from '../apps/api/src/app.js
 import { hashPassword } from '../apps/api/src/password.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) {
-  throw new Error('login broken-hash tests require kanei_crm_mvp_test');
+if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test(?:_[a-z0-9_]{1,40})?($|\?)/.test(databaseUrl)) {
+  throw new Error('login broken-hash tests require an isolated kanei_crm_mvp_test database');
 }
 
 const PASSWORD = 'broken-hash-p8-right-pass';
