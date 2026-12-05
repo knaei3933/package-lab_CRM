@@ -157,7 +157,7 @@ import {
   sessions,
   users
 } from '@kanei/db/schema';
-import { uuidv7 } from '@kanei/db';
+import { isStoredPasswordHash, uuidv7 } from '@kanei/db';
 import { getSessionUser, issueToken, readSessionToken, sessionTokenHashForRole, toActor, type AppDatabase } from './auth.js';
 import {
   computeSha256,
@@ -1379,7 +1379,11 @@ export function createApp({
     // Unknown, stopped and deleted accounts perform the same scrypt work as
     // existing accounts (the decoy has the exact stored shape, see its comment).
     // This keeps response timing from becoming a username oracle.
-    const credentialMatches = user !== undefined && user.isActive && user.deletedAt === null
+    // p8/lows-signals (p7-sigterm8-accept L-A): an active account whose stored
+    // value does not have the shape hashPassword writes goes through the decoy
+    // too. verifyPassword answers false for such a value before any scrypt, so
+    // its fast answer told that the name exists.
+    const credentialMatches = user !== undefined && user.isActive && user.deletedAt === null && isStoredPasswordHash(user.passwordHash)
       ? await verifyPassword(body.password, user.passwordHash)
       : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);
     // p7/sigterm9 (p7-sigterm8-accept L-B, defense in depth): whether the account
@@ -1387,7 +1391,8 @@ export function createApp({
     // check that answers true for the decoy (or any future slip in the ternary
     // above) cannot open a session for an unknown, stopped or deleted account.
     // It is plain field reads after the one scrypt: no early return, same timing.
-    const accountUsable = user !== undefined && user.isActive && user.deletedAt === null;
+    // p8/lows-signals (L-A): nor for an account whose stored value is malformed.
+    const accountUsable = user !== undefined && user.isActive && user.deletedAt === null && isStoredPasswordHash(user.passwordHash);
 
     // The guard lookup, password work, and append-only failure write share one
     // identity lock. Parallel guesses cannot all pass the count check.

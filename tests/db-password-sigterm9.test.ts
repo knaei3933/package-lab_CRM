@@ -41,8 +41,9 @@
  * derived key), verifyPassword reassigned at the end of the file (E02), `scrypt` wrapped so it compares before returning
  * (E03), and node's crypto.timingSafeEqual replaced through `syncBuiltinESMExports()` (E04). Instead of one more rule per
  * shape, one rule now pins the whole file, read from the syntax tree:
- *  (v) the top-level statements are, in order, exactly the 8 of FILE_TOKEN_FORMS (two imports, `const scrypt =
- *      promisify(scryptCallback)`, `const KEY_LENGTH`, hashPassword, `const SALT_LENGTH`, decodeExact, verifyPassword), each
+ *  (v) the top-level statements are, in order, exactly the 9 of FILE_TOKEN_FORMS (two imports, `const scrypt =
+ *      promisify(scryptCallback)`, `const KEY_LENGTH`, hashPassword, `const SALT_LENGTH`, decodeExact, verifyPassword and,
+ *      since p8/lows-signals (p7-sigterm8-accept L-A), isStoredPasswordHash), each
  *      equal token by token, bodies included. Comments and blanks never count; a string counts by its value (so quotes do
  *      not matter) and a module name without its `node:` prefix. Names do not count either: every name declared in the file
  *      (except the two exported functions) is written as `$<n>`, numbered in the order it is first seen, and a use is
@@ -274,9 +275,9 @@ function keyHookViolations(source: string): string[] {
 
 // p7/sigterm12 (p7-sigterm11-accept2 Low-1): (v) the shape of the whole file.
 const FILE_PARSES = 'password.ts parses without errors (whole-file shape)';
-const FILE_COUNT = 'password.ts holds exactly its 8 top-level statements';
+const FILE_COUNT = 'password.ts holds exactly its 9 top-level statements';
 const FILE_LABELS = ['import from node:crypto', 'import from node:util', 'const scrypt', 'const KEY_LENGTH', 'hashPassword',
-  'const SALT_LENGTH', 'decodeExact', 'verifyPassword'];
+  'const SALT_LENGTH', 'decodeExact', 'verifyPassword', 'isStoredPasswordHash'];
 const fileStatementRule = (index: number): string =>
   `top-level statement ${index + 1} (${FILE_LABELS[index] ?? 'extra'}) keeps its tokens`;
 
@@ -296,7 +297,12 @@ const FILE_TOKEN_FORMS = [
     'if ( typeof $15 !== "string" ) return false ; const $16 = $15 . split ( ":" ) ; const [ $17 , $18 , $19 ] = $16 ; ' +
     'if ( $16 . length !== 3 || $17 !== "scrypt" || $18 === undefined || $19 === undefined ) return false ; ' +
     'const $20 = $10 ( $18 , $9 ) ; const $21 = $10 ( $19 , $5 ) ; if ( ! $20 || ! $21 ) return false ; ' +
-    'const $22 = await $4 ( $14 , $20 , $5 ) as Buffer ; return $2 ( $22 , $21 ) ; }'
+    'const $22 = await $4 ( $14 , $20 , $5 ) as Buffer ; return $2 ( $22 , $21 ) ; }',
+  // p8/lows-signals (p7-sigterm8-accept L-A): the shape check the login reads before it picks the stored value or the decoy
+  'export function isStoredPasswordHash ( $23 : string ) : boolean { ' +
+    'if ( typeof $23 !== "string" ) return false ; const $24 = $23 . split ( ":" ) ; const [ $25 , $26 , $27 ] = $24 ; ' +
+    'if ( $24 . length !== 3 || $25 !== "scrypt" || $26 === undefined || $27 === undefined ) return false ; ' +
+    'return $10 ( $26 , $9 ) !== null && $10 ( $27 , $5 ) !== null ; }'
 ];
 
 type Declared = Map<string, ts.Identifier>;
@@ -473,7 +479,7 @@ function topLevelTokenEntries(source: string): { file: ts.SourceFile; entries: {
   return { file, entries };
 }
 
-/** p7/sigterm12 (v): the names of the broken whole-file rules (empty when password.ts keeps its 8 statements, token by token). */
+/** p7/sigterm12 (v): the names of the broken whole-file rules (empty when password.ts keeps its 9 statements, token by token). */
 function fileShapeViolations(source: string): string[] {
   const forms = topLevelTokenForms(source);
   if (forms === null) return [FILE_PARSES];
@@ -740,7 +746,7 @@ describe('the whole of packages/db/src/password.ts keeps its shape (p7/sigterm12
   const LAST_STORED = 'let lastStoredKey: Buffer | null = null;\n';
   const remembering = (text: string) => replaceOnce(replaceOnce(text, TOP, TOP + LAST_STORED), DECODE_RETURN, REMEMBER_STORED);
 
-  it('the real file keeps (v): its 8 top-level statements, token by token', async () => {
+  it('the real file keeps (v): its 9 top-level statements, token by token', async () => {
     expect(FILE_LABELS.length, 'one label per statement').toBe(FILE_TOKEN_FORMS.length);
     expect(fileShapeViolations(await realSource()), 'broken rules').toEqual([]);
   });
@@ -773,7 +779,14 @@ describe('the whole of packages/db/src/password.ts keeps its shape (p7/sigterm12
     ['decodeExact keeps the stored key (its body only)', fileStatementRule(6),
       text => replaceOnce(text, DECODE_RETURN, '  if (length === KEY_LENGTH) void bytes.equals(bytes);\n' + DECODE_RETURN)],
     ['the stored key decoded at the salt length (another binding, same tokens otherwise)', fileStatementRule(7),
-      text => replaceOnce(text, 'decodeExact(encodedKey, KEY_LENGTH)', 'decodeExact(encodedKey, SALT_LENGTH)')],
+      text => replaceOnce(text, 'const expected = decodeExact(encodedKey, KEY_LENGTH)', 'const expected = decodeExact(encodedKey, SALT_LENGTH)')],
+    // p8/lows-signals (p7-sigterm8-accept L-A): the shape check of the login, loosened (no canonical base64) or cut short
+    ['isStoredPasswordHash takes any base64 of the right lengths (its body only)', fileStatementRule(8),
+      text => replaceOnce(text, '  return decodeExact(encodedSalt, SALT_LENGTH) !== null && decodeExact(encodedKey, KEY_LENGTH) !== null;',
+        "  return Buffer.from(encodedSalt, 'base64').length === SALT_LENGTH && Buffer.from(encodedKey, 'base64').length === KEY_LENGTH;")],
+    ['isStoredPasswordHash answers true for every string', fileStatementRule(8),
+      text => replaceOnce(text, "  if (typeof stored !== 'string') return false;\n  const parts = stored.split(':');\n  const [algorithm, encodedSalt, encodedKey] = parts;\n  if (parts.length !== 3 || algorithm !== 'scrypt' || encodedSalt === undefined || encodedKey === undefined) return false;\n  return decodeExact",
+        "  if (typeof stored !== 'string') return false;\n  const parts = stored.split(':');\n  const [algorithm, encodedSalt, encodedKey] = parts;\n  if (parts.length !== 3 || algorithm !== 'scrypt' || encodedSalt === undefined || encodedKey === undefined) return true;\n  return decodeExact")],
     ['two top-level statements swapped', fileStatementRule(2), text => replaceOnce(text, SCRYPT_TOP + TOP, TOP + SCRYPT_TOP)],
     ['a default export added at the end', FILE_COUNT, text => text + 'export default verifyPassword;\n'],
     ["a string const that shadows a name the file uses (const Buffer = '…') is not left out", FILE_COUNT,
@@ -1021,7 +1034,7 @@ const OWN_PASSWORD_ANSWER_FORM = '! credentialMatches';
 const OWN_PASSWORD_IF_FORM =
   "if ( ! credentialMatches ) { await recordAuditEvent ( tx , { projectId : null , actorUserId : null , action : 'LOGIN_FAILED' , entityType : 'login_guard' , entityId : caller . guard . guardEntityId , beforeState : null , afterState : { reason : 'invalid_current_password' , observedAt : now . toISOString ( ) , sourceFailureCount : gate . sourceFailureCount + 1 , identityFailureCount : gate . identityFailureCount + 1 } , occurredAt : now , requestMetadata : { operation : 'auth:password_change_failed' , remoteAddress : caller . remoteAddress } } ) ; return { outcome : 'invalid' as const } ; }";
 const LOGIN_ANSWER_DECLARATION_FORM =
-  'const credentialMatches = user !== undefined && user . isActive && user . deletedAt === null ? await verifyPassword ( body . password , user . passwordHash ) : await verifyPassword ( body . password , UNKNOWN_ACCOUNT_PASSWORD_HASH ) ;';
+  'const credentialMatches = user !== undefined && user . isActive && user . deletedAt === null && isStoredPasswordHash ( user . passwordHash ) ? await verifyPassword ( body . password , user . passwordHash ) : await verifyPassword ( body . password , UNKNOWN_ACCOUNT_PASSWORD_HASH ) ;';
 const LOGIN_ANSWER_FORM = '! credentialMatches || ! accountUsable || user === undefined';
 const LOGIN_ANSWER_USE_ANCHOR = 'if (!credentialMatches || !accountUsable || user === undefined) {';
 const LOGIN_IF_FORM =
@@ -1293,7 +1306,7 @@ describe('the way to verifyPassword outside password.ts keeps its shape (p7/sigt
   const OWN_PASSWORD_CALL = 'const credentialMatches = await verifyPassword(current, caller.self.passwordHash);';
   const OWN_PASSWORD_IF = 'if (!credentialMatches) {';
   const LOGIN_CALLS = '      ? await verifyPassword(body.password, user.passwordHash)\n      : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);';
-  const LOGIN_DECLARATION = 'const credentialMatches = user !== undefined && user.isActive && user.deletedAt === null\n      ? await verifyPassword(body.password, user.passwordHash)\n      : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);\n';
+  const LOGIN_DECLARATION = 'const credentialMatches = user !== undefined && user.isActive && user.deletedAt === null && isStoredPasswordHash(user.passwordHash)\n      ? await verifyPassword(body.password, user.passwordHash)\n      : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);\n';
 
   it('the real index.ts and apps/api/src/password.ts keep their one re-export (vi-a)', async () => {
     for (const file of [DB_INDEX_TS, API_PASSWORD_TS]) expect(reExportViolations(file, await repoSource(file)), file).toEqual([]);
@@ -1429,14 +1442,14 @@ describe('the way to verifyPassword outside password.ts keeps its shape (p7/sigt
       }],
     ['login declaration ORed with a legacy compare', [LOGIN_ANSWER_DECLARATION_RULE],
       text => replaceOnce(text, LOGIN_DECLARATION,
-        "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n      const credentialMatches = (user !== undefined && user.isActive && user.deletedAt === null\n        ? await verifyPassword(body.password, user.passwordHash)\n        : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH)) || legacyMatches(body.password, user.passwordHash);\n")],
+        "const legacyMatches = (password: string, stored: string): boolean => stored.startsWith('plain:') && stored.slice(6) === password;\n      const credentialMatches = (user !== undefined && user.isActive && user.deletedAt === null && isStoredPasswordHash(user.passwordHash)\n        ? await verifyPassword(body.password, user.passwordHash)\n        : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH)) || legacyMatches(body.password, user.passwordHash);\n")],
     ['login true branch replaced by a ternary', [LOGIN_ANSWER_DECLARATION_RULE],
       text => replaceOnce(text, LOGIN_DECLARATION,
-        "const credentialMatches = user !== undefined && user.isActive && user.deletedAt === null\n        ? (await verifyPassword(body.password, user.passwordHash) ? true : (user.passwordHash.startsWith('plain:') && user.passwordHash.slice(6) === body.password))\n        : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);\n")],
+        "const credentialMatches = user !== undefined && user.isActive && user.deletedAt === null && isStoredPasswordHash(user.passwordHash)\n        ? (await verifyPassword(body.password, user.passwordHash) ? true : (user.passwordHash.startsWith('plain:') && user.passwordHash.slice(6) === body.password))\n        : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);\n")],
     ['login answer made mutable and reassigned', [LOGIN_ANSWER_DECLARATION_RULE, LOGIN_ANSWER_USE_RULE],
       text => {
         const inserted = replaceOnce(text, LOGIN_DECLARATION,
-        "let credentialMatches = user !== undefined && user.isActive && user.deletedAt === null\n        ? await verifyPassword(body.password, user.passwordHash)\n        : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);\n")
+        "let credentialMatches = user !== undefined && user.isActive && user.deletedAt === null && isStoredPasswordHash(user.passwordHash)\n        ? await verifyPassword(body.password, user.passwordHash)\n        : await verifyPassword(body.password, UNKNOWN_ACCOUNT_PASSWORD_HASH);\n")
         ; return replaceIfTokenFormOnce(inserted, 'login if statement', LOGIN_ANSWER_USE_ANCHOR,
           'credentialMatches = user.passwordHash.startsWith(\'plain:\') && user.passwordHash.slice(6) === body.password;\n      if (!credentialMatches || !accountUsable || user === undefined) {');
       }],

@@ -242,6 +242,49 @@ describe('a remembered job group is the job\'s only while it is the same group (
     }
   });
 
+  // p8/lows-signals: the bystander above is a `setsid` process, in another session, so since p7/sigterm4 Low-4 the session check
+  // alone keeps it out, and the start-time checks of a remembered group (anchor_in_group, group_has_new_leader) were no longer
+  // pinned: dropping the start-time compare of anchor_in_group passed every test. Here the group number is reused in the SAME
+  // session (a `set -m` job of a subshell of this harness that has ended, so its sleep leads a group of its own, outside the tree,
+  // in the harness's session, as another job of the same terminal or the same run would). Only the start times tell it apart.
+  it('a group number now led by an unrelated process of the same session (another start time) is not listed and gets no signal', async () => {
+    const file = await harness('group-reuse-same-session', [
+      'pidfile="${0%.sh}.bystander"',
+      '( set -m; sleep "25.$$" >/dev/null 2>&1 & echo $! > "$pidfile" )',
+      'b=$(cat "$pidfile")',
+      'for i in $(seq 1 30); do [[ "$(cut -d" " -f5 "/proc/$b/stat" 2>/dev/null)" == "$b" ]] && break; sleep 0.1; done',
+      'echo "bystander leads its group: $([[ "$(cut -d" " -f5 "/proc/$b/stat")" == "$b" ]] && echo yes || echo no)"',
+      'echo "bystander in this session: $([[ "$(cut -d" " -f6 "/proc/$b/stat")" == "$(cut -d" " -f6 "/proc/$$/stat")" ]] && echo yes || echo no)"',
+      'echo "bystander outside the tree: $([[ "$(cut -d" " -f4 "/proc/$b/stat")" != "$$" ]] && echo yes || echo no)"',
+      'sleep $dur >/dev/null 2>&1 & own=$!',
+      'sleep 0.3',
+      'start=$(real_start "$b")',
+      'up=$(cut -d" " -f1 /proc/uptime)',
+      '# the remembered group: its leader had the pid that is now the bystander\'s, with an earlier start time; seen just now',
+      'stop_groups=("$b")',
+      'stop_group_anchors[$b]="$b:$((start - 1))"',
+      'stop_group_leader[$b]=$((start - 1))',
+      'stop_group_seen[$b]=${up/./}',
+      'stop_pids=()',
+      'collect_descendants "$$"',
+      'for entry in "${stop_pids[@]}"; do [[ "${entry%%:*}" == "$b" ]] && echo "bystander: LISTED"; done',
+      'BACKUP_STOP_WAIT_SECONDS=1 stop_tree 2>/dev/null',
+      'if gone_within_2s "$own"; then echo "own child: stopped"; else echo "own child: still running"; fi',
+      'kill -0 "$b" 2>/dev/null && echo "bystander: alive" || echo "bystander: SIGNALLED"',
+      '# the bystander is this harness\'s own sleep (its pid read back from its file, checked by its command line)',
+      '[[ "$(tr "\\0" " " < "/proc/$b/cmdline" 2>/dev/null)" == "sleep 25.$$ " ]] && kill "$b" 2>/dev/null',
+      'kill "$own" 2>/dev/null; wait 2>/dev/null',
+      'true'
+    ]);
+    const stdout = await run(file);
+    expect(stdout).toContain('bystander leads its group: yes');
+    expect(stdout).toContain('bystander in this session: yes');
+    expect(stdout).toContain('bystander outside the tree: yes');
+    expect(stdout).not.toContain('bystander: LISTED');
+    expect(stdout).toContain('own child: stopped');
+    expect(stdout).toContain('bystander: alive');
+  });
+
   // `jobs -p` also names a job that has ended and has not been reported yet (p7-sigterm2-accept logs/item1-jobs-p-done.txt): with /proc
   // unreadable, the stop sent TERM to its pid and its group id, which may belong to another process by then. Only running jobs now.
   it('with /proc unreadable, a job that has just ended gets no signal; the job that runs does', async () => {
