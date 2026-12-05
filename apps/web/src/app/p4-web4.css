@@ -30,7 +30,8 @@
 .p4w4-kind--legacy > [aria-hidden='true'] { color: var(--warn); }
 
 /* The alternative receipt form: the summary is a 44px target. */
-.p4w4-alt > summary {
+.p4w4-alt > summary,
+.p8-receipt-optional > summary {
   display: list-item;
   min-height: 44px;
   padding-block: 10px;

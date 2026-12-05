@@ -99,7 +99,7 @@
 | 確かめること | 通った印 |
 | --- | --- |
 | あて先 | 空の DB（公開表 0）。空でないと `restore target is not empty` で rc=2 |
-| 必要な変数 | `ops/kanei-restore-drill.env.example` の項目に加えて `RESTORE_TARGET_DB`・`RESTORED_STORAGE_DIR`（空のフォルダ）・`RESTORE_REPORT`（下の「気づき」2） |
+| 必要な変数 | `ops/kanei-restore-drill.env.example` の項目に加えて `RESTORE_TARGET_DB`・`RESTORED_STORAGE_DIR`（空のフォルダ）・`RESTORE_REPORT`（例のいちばん下のコメント。下の「気づき」2） |
 | 終了コード | rc=0、`restore verification report: …` |
 | 報告 | `passed: true`、`row_count_mismatches: []`、`documents.missing_or_mismatch: 0`、`schema_preflight.ok: true` |
 | 中身 | 復元した DB で発注が `FILM_RECEIPT_ASSUMED_NO_ISSUE`、代表が**いまの**パスワードでログインできる（変える前のパスワードは断られる） |
@@ -110,7 +110,7 @@
 ## 気づき（手元リハーサルで分かった、手順でおぎなっていること）
 
 1. **鍵束の検査（6）**: `gpg --list-secret-keys` は、秘密鍵の無い空の鍵束でも終了コード 0 を返す。`backup-kanei.sh` の鍵の検査は終了コードしか見ないので、空の鍵束でも検査を通り、復元の段で失敗する（新しい成功の印は出ない＝安全側には倒れる）。それまでは、人の目で `sec` の行を見る。スクリプトの直しは別の枝（p7/ops2）で行う。
-2. **復元の変数（7）**: `restore-verification.sh` を直接使うときは `RESTORE_TARGET_DB`・`RESTORED_STORAGE_DIR`（空のフォルダ）・`RESTORE_REPORT`（報告の置き場。指定しないと今のフォルダに書く）が要るが、`ops/kanei-restore-drill.env.example` には無い（あの例は `run-restore-drill.sh` 用）。
+2. **復元の変数（7）**: `restore-verification.sh` を直接使うときは `RESTORE_TARGET_DB`・`RESTORED_STORAGE_DIR`（空のフォルダ）・`RESTORE_REPORT`（報告の置き場。指定しないと今のフォルダに書く）が要る。`ops/kanei-restore-drill.env.example` は `run-restore-drill.sh` 用なので、この 3 つ（と任意の変数）は、例のいちばん下にコメントで名前と意味だけを書いてある（drill が自分で入れるので、drill のファイルではコメントのままにする。値は手で入れる）。
 
 ## 要決定（この表だけでは決められないこと）
 

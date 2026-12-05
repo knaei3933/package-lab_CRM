@@ -51,6 +51,21 @@ export const FILM_DELIVERY_CONFIRMATION_LABELS = {
 export const READ_ONLY_CONFIRMATION_TEXT = '閲覧のみ（確認状態は監査履歴で見られます）';
 /** p5 round 2 (review L-5): on each row the short form — the sentence above is said once, not once per row. */
 export const READ_ONLY_ROW_TEXT = '閲覧のみ';
+/**
+ * p8/lows-ui F5: a completed order (問題なしで完了) whose delivery was not confirmed on receipt evidence. Nothing is required
+ * any more; confirming the quantity later is optional and only feeds the commission readiness. The row says 「未確認」,
+ * not 「確認待ち」, and the form is folded under a summary that says 「任意」.
+ */
+export const COMPLETED_UNCONFIRMED_ROW_TEXT = '数量は未確認（発注は完了済み）';
+export const COMPLETED_RECEIPT_OPTIONAL_TEXT = {
+  ja: 'この発注は完了しています。必要な操作はありません。受領証跡があれば、あとから納品の数量を確認できます（任意。手数料準備の判定に使います）。',
+  ko: '이 발주는 완료되었습니다. 필요한 작업은 없습니다. 수령 증빙이 있으면 나중에 납품 수량을 확인할 수 있습니다(선택. 수수료 준비 판정에 사용).'
+} as const;
+export const COMPLETED_RECEIPT_SUMMARY = {
+  ja: '受領証跡で納品の数量を確認する（任意）',
+  ko: '수령 증빙으로 납품 수량 확인(선택)'
+} as const;
+
 /** p5 H14: the commission readiness is the PROJECT's (every order), not this order's. */
 export const PROJECT_READINESS_LABEL = '案件全体の手数料準備（ほかの発注を含む）';
 
@@ -142,10 +157,53 @@ export function DeliveryReceiptStep({
   const plan = receiptPlan(role, context.userId, receipts);
   const evaluate = canRoleOperate(role, 'commission_readiness:evaluate');
   const canConfirm = canRoleOperate(role, 'delivery_confirmation:record');
+  // p8/lows-ui F5: on a completed order the receipt confirmation is optional (it still feeds the commission readiness), so
+  // it is said as such and folded away instead of reading as a step that is still required.
+  const optionalAfterCompletion = completed && canConfirm && unconfirmed.length > 0 && plan.kind !== 'wait_representative';
+  const receiptForms = (
+    <>
+      <ActionForm
+        action={confirmDeliveryReceiptStepAction}
+        submitLabel={plan.kind === 'upload_only' ? '受領証跡を登録する（確認は代表）' : '受領証跡で納品を確認する'}
+        submitLabelKo={plan.kind === 'upload_only' ? undefined : '수령 증빙으로 납품 확인'}
+        submitContext={order.code}
+        hint={plan.kind === 'upload_only'
+          ? '登録した人は自分の証跡で確認できないため、確認は代表が行います（代表の承認箱に出ます）。'
+          : `証跡を確認済みにし、納品${unconfirmed.length}件の数量を確認して、手数料準備の状態を評価し直します（確認者と日時は自動で記録）。`}
+        hintKo={plan.kind === 'upload_only' ? undefined : '증빙을 확인 완료로 하고 납품 수량을 확인한 뒤 수수료 준비 상태를 다시 평가합니다.'}
+        confirm={plan.kind === 'upload_only' ? undefined : {
+          title: '納品を確認済みにしますか？',
+          body: `${order.code} の納品${unconfirmed.length}件を、受領証跡を引用して確認済みにします。確認は1回だけ記録でき、取り消せません。`,
+          tone: 'primary'
+        }}
+      >
+        <Hidden order={order} projectCode={projectCode} />
+        <input type="hidden" readOnly name="receiptMode" value={plan.kind === 'upload_only' ? 'register' : 'confirm'} />
+        <input type="hidden" readOnly name="evaluateReadiness" value={evaluate ? 'true' : 'false'} />
+        {unconfirmed.map((delivery) => <input key={delivery.id} type="hidden" readOnly name="deliveryId" value={delivery.id} />)}
+        {plan.kind === 'confirm_existing' ? (
+          <>
+            <input type="hidden" readOnly name="evidenceDocumentId" value={plan.document.id} />
+            <input type="hidden" readOnly name="evidenceDocumentVersionId" value={plan.document.versions.at(-1)!.id} />
+            <input type="hidden" readOnly name="evidenceVerified" value={plan.document.verificationStatus === 'verified' ? 'true' : 'false'} />
+            <p>
+              受領証跡: <span translate="no">{plan.document.filename}</span>
+              （{VERIFICATION_STATUS_LABELS[plan.document.verificationStatus] ?? plan.document.verificationStatus}・登録 {formatTimestamp(plan.document.createdAt)}）
+            </p>
+          </>
+        ) : (
+          <ReceiptFields />
+        )}
+      </ActionForm>
+      {canConfirm && unconfirmed.length > 0 && plan.kind === 'confirm_existing' ? (
+        <AlternativeReceiptForm order={order} projectCode={projectCode} unconfirmed={unconfirmed} evaluate={evaluate} admin={normalizeRole(role) === 'admin'} stopped={Boolean(context.notice)} />
+      ) : null}
+    </>
+  );
   return (
     <div className="p4w2-receipt">
       {context.notice && unconfirmed.length > 0 ? <ReceiptStopNotice notice={context.notice} /> : null}
-      <DeliveryLines deliveries={context.deliveries} evidenceKinds={context.evidenceKinds ?? {}} readOnly={!canConfirm} />
+      <DeliveryLines deliveries={context.deliveries} evidenceKinds={context.evidenceKinds ?? {}} readOnly={!canConfirm} completed={optionalAfterCompletion} />
       {context.deliveries.length === 0 ? (
         // p6/rc (c): no delivery row (FILM_DELIVERED recorded without one) — nothing was confirmed, so no ✓.
         <p className="p1-note" data-deliveries="none">{NO_DELIVERY_ROWS_TEXT}</p>
@@ -168,45 +226,20 @@ export function DeliveryReceiptStep({
             ko="수령 증빙을 직접 등록했기 때문에 대표가 확인합니다(대표 확인 대기)."
           />
         </p>
+      ) : optionalAfterCompletion ? (
+        <>
+          <p className="p1-note" data-completed-receipt="optional">
+            <Bilingual ja={COMPLETED_RECEIPT_OPTIONAL_TEXT.ja} ko={COMPLETED_RECEIPT_OPTIONAL_TEXT.ko} />
+          </p>
+          <details className="p8-receipt-optional" data-completed-receipt="form" open={Boolean(context.notice) || undefined}>
+            <summary><Bilingual ja={COMPLETED_RECEIPT_SUMMARY.ja} ko={COMPLETED_RECEIPT_SUMMARY.ko} /></summary>
+            {receiptForms}
+          </details>
+        </>
       ) : (
         // WIG: a delivery confirmation is recorded once and cannot be undone — it asks first (as the old list did).
-        <ActionForm
-          action={confirmDeliveryReceiptStepAction}
-          submitLabel={plan.kind === 'upload_only' ? '受領証跡を登録する（確認は代表）' : '受領証跡で納品を確認する'}
-          submitLabelKo={plan.kind === 'upload_only' ? undefined : '수령 증빙으로 납품 확인'}
-          submitContext={order.code}
-          hint={plan.kind === 'upload_only'
-            ? '登録した人は自分の証跡で確認できないため、確認は代表が行います（代表の承認箱に出ます）。'
-            : `証跡を確認済みにし、納品${unconfirmed.length}件の数量を確認して、手数料準備の状態を評価し直します（確認者と日時は自動で記録）。`}
-          hintKo={plan.kind === 'upload_only' ? undefined : '증빙을 확인 완료로 하고 납품 수량을 확인한 뒤 수수료 준비 상태를 다시 평가합니다.'}
-          confirm={plan.kind === 'upload_only' ? undefined : {
-            title: '納品を確認済みにしますか？',
-            body: `${order.code} の納品${unconfirmed.length}件を、受領証跡を引用して確認済みにします。確認は1回だけ記録でき、取り消せません。`,
-            tone: 'primary'
-          }}
-        >
-          <Hidden order={order} projectCode={projectCode} />
-          <input type="hidden" readOnly name="receiptMode" value={plan.kind === 'upload_only' ? 'register' : 'confirm'} />
-          <input type="hidden" readOnly name="evaluateReadiness" value={evaluate ? 'true' : 'false'} />
-          {unconfirmed.map((delivery) => <input key={delivery.id} type="hidden" readOnly name="deliveryId" value={delivery.id} />)}
-          {plan.kind === 'confirm_existing' ? (
-            <>
-              <input type="hidden" readOnly name="evidenceDocumentId" value={plan.document.id} />
-              <input type="hidden" readOnly name="evidenceDocumentVersionId" value={plan.document.versions.at(-1)!.id} />
-              <input type="hidden" readOnly name="evidenceVerified" value={plan.document.verificationStatus === 'verified' ? 'true' : 'false'} />
-              <p>
-                受領証跡: <span translate="no">{plan.document.filename}</span>
-                （{VERIFICATION_STATUS_LABELS[plan.document.verificationStatus] ?? plan.document.verificationStatus}・登録 {formatTimestamp(plan.document.createdAt)}）
-              </p>
-            </>
-          ) : (
-            <ReceiptFields />
-          )}
-        </ActionForm>
+        receiptForms
       )}
-      {canConfirm && unconfirmed.length > 0 && plan.kind === 'confirm_existing' ? (
-        <AlternativeReceiptForm order={order} projectCode={projectCode} unconfirmed={unconfirmed} evaluate={evaluate} admin={normalizeRole(role) === 'admin'} stopped={Boolean(context.notice)} />
-      ) : null}
 
       <ReadinessLine context={context} withheld={!canConfirm} />
       {evaluate ? (
@@ -391,7 +424,13 @@ function CompletionForm({ order, projectCode, unconfirmed, closure }: { order: F
   );
 }
 
-function DeliveryLines({ deliveries, evidenceKinds, readOnly }: { deliveries: readonly DeliveryView[]; evidenceKinds: Readonly<Record<string, DeliveryEvidenceKind>>; readOnly: boolean }) {
+function DeliveryLines({ deliveries, evidenceKinds, readOnly, completed }: {
+  deliveries: readonly DeliveryView[];
+  evidenceKinds: Readonly<Record<string, DeliveryEvidenceKind>>;
+  readOnly: boolean;
+  /** F5: the order is completed and the confirmation is optional — an unconfirmed row is not 「確認待ち」. */
+  completed: boolean;
+}) {
   if (deliveries.length === 0) return null;
   return (
     <ul className="p4w2-delivery-list" aria-label="この発注の納品">
@@ -406,7 +445,9 @@ function DeliveryLines({ deliveries, evidenceKinds, readOnly }: { deliveries: re
               {' '}{delivery.confirmationHidden
                 ? '（確認状態は閲覧権限なし）'
                 // p5 R4: a role that cannot confirm cannot tell 「not confirmed」 from 「masked」 — it reads 「閲覧のみ」, never 「確認待ち」.
-                : readOnly && !delivery.confirmed ? READ_ONLY_ROW_TEXT : FILM_DELIVERY_CONFIRMATION_LABELS[delivery.confirmed ? 'CONFIRMED' : 'PENDING_CONFIRMATION'].ja}
+                : readOnly && !delivery.confirmed ? READ_ONLY_ROW_TEXT
+                : completed && !delivery.confirmed ? COMPLETED_UNCONFIRMED_ROW_TEXT
+                : FILM_DELIVERY_CONFIRMATION_LABELS[delivery.confirmed ? 'CONFIRMED' : 'PENDING_CONFIRMATION'].ja}
             </span>
             {kind ? (
               <span className={`p4w4-kind${kind === 'maker_po_acceptance' ? ' p4w4-kind--legacy' : ''}`} data-evidence-kind={kind}>

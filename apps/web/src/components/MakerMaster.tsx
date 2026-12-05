@@ -54,6 +54,12 @@ export function MakerMasterScreen({ read, showKorean = false }: { read: MakerAcc
   );
 }
 
+/**
+ * p8/lows-ui (p7-maker-accept1 L-3): the gate that keeps Korean off a Japanese-only display is ONE — the rendered
+ * context's `showKorean`, read inside KoGloss / the confirm dialog / ActionForm (that is why the un-gated `hintKo`
+ * below is still hidden in Japanese). The `showKorean ? … : undefined` here reads the same value again from the page;
+ * it is not a second, independent guard.
+ */
 function MakerPanel({ maker, showKorean }: { maker: MakerAccountView; showKorean?: boolean }) {
   const headingId = `maker-${maker.id}`;
   return (

@@ -115,6 +115,15 @@ export const PARTNER_HISTORY_LABELS: Readonly<Record<string, string>> = {
   PARTNER_ACTIVATION_UPDATED: '使用停止・再開',
   PARTNER_CONTACT_EMAIL_UPDATED: '連絡先メールを変更'
 };
+/** p8/lows-ui B30: the Korean gloss of each history name (shown by KoGloss, never on a Japanese-only display). */
+export const PARTNER_HISTORY_LABELS_KO: Readonly<Record<string, string>> = {
+  PARTNER_ACCOUNT_CREATED: '고객 등록',
+  SEVEN_ACCOUNT_CREATED: '세븐화학 등록',
+  PARTNER_PROFILE_UPDATED: '주소·전화 등 변경',
+  PARTNER_IDENTITY_UPDATED: '이름·거래처 코드 변경',
+  PARTNER_ACTIVATION_UPDATED: '사용 중지·재개',
+  PARTNER_CONTACT_EMAIL_UPDATED: '연락처 메일 변경'
+};
 
 const obj = (value: unknown): Record<string, unknown> | null => (typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null);
 
