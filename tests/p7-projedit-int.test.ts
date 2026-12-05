@@ -568,6 +568,7 @@ describe('project lock wait budget', () => {
       await client.query('select pg_advisory_xact_lock($1)', [projectAdvisoryKey(ids.project)]);
       let deadlineTimer: NodeJS.Timeout | undefined;
       let deadlineReject: ((reason?: unknown) => void) | undefined;
+      const started = Date.now();
       const request = post('admin', `/api/projects/${ids.project}/seven-purchase-orders`, { poNumber: `LOCK-BUSY-${tag()}` });
       const deadline = new Promise<never>((_, reject) => {
         deadlineReject = reject;
@@ -578,9 +579,14 @@ describe('project lock wait budget', () => {
         // request start cannot turn the test into a race between PostgreSQL's
         // 1 second lock budget and the test's own release timer.
         const answer = await Promise.race([request, deadline]);
+        const elapsed = Date.now() - started;
         expect(answer.status).toBe(429);
         expect(answer.headers.get('retry-after')).toBe('1');
         expect(answer.body).toMatchObject({ code: 'TOO_MANY_REQUESTS' });
+        // The holder never releases early, so a slow request start can only make
+        // elapsed longer. These bounds pin PostgreSQL's own 1 second lock budget.
+        expect(elapsed).toBeGreaterThanOrEqual(900);
+        expect(elapsed).toBeLessThan(4_000);
       } finally {
         if (deadlineTimer) clearTimeout(deadlineTimer);
         deadline.catch(() => undefined);
