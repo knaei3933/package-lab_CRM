@@ -75,6 +75,7 @@ const POSTGRES_CURSOR_BOUNDARY: ReadonlyArray<{ value: string; postgresAccepts: 
   { value: '2026-12-31 00:00:00+00', postgresAccepts: true },
   { value: '2026-11-02 23:59:59+00', postgresAccepts: true },
   { value: '2026-11-02 24:00:00+00', postgresAccepts: true },
+  { value: '2026-11-02 24:01:00+00', postgresAccepts: false },
   { value: '2026-11-02 24:00:01+00', postgresAccepts: false },
   { value: '2026-11-02 00:00:00+15:59', postgresAccepts: true },
   { value: '2026-11-02 00:00:00+16:00', postgresAccepts: false },
@@ -98,6 +99,7 @@ const POSTGRES_CURSOR_BOUNDARY: ReadonlyArray<{ value: string; postgresAccepts: 
   { value: '2026-11-02 00:00:60+00', postgresAccepts: true },
   { value: '2026-11-02 00:00:00+99', postgresAccepts: false },
   { value: '2026-11-02 00:00:00+00:60', postgresAccepts: false },
+  { value: '2026-11-02 00:00:00-00:60', postgresAccepts: false },
   // Third-round additions: leap-century, minute 60, and the full 24:00 surface.
   { value: '1900-02-29 00:00:00+00', postgresAccepts: false },
   { value: '2100-02-29 00:00:00+00', postgresAccepts: false },
@@ -119,6 +121,7 @@ const POSTGRES_CURSOR_BOUNDARY: ReadonlyArray<{ value: string; postgresAccepts: 
   { value: '2026-11-02 24:00:00+0560', postgresAccepts: false },
   { value: '2026-11-02 24:00:00.000001+00', postgresAccepts: false },
   { value: '2026-11-02 24:00:00.5+00', postgresAccepts: false },
+  { value: '2026-11-02 24:00:00.5-00', postgresAccepts: false },
   { value: '2026-11-02 24:00:00.000000+00', postgresAccepts: true },
   // Established narrowing: lowercase separators/zones and one-digit offsets.
   { value: '2026-11-02t00:00:00+00', postgresAccepts: true },
@@ -520,7 +523,10 @@ describe('p7 project film order listing', () => {
       '2026-02-30T00:00:00Z',
       '0000-11-02 00:00:00+00',
       '2026-11-02T00:00:00+16:00',
-      '2026-11-02 00:00:00+24'
+      '2026-11-02 00:00:00+24',
+      '2026-11-02 24:01:00+00',
+      '2026-11-02 00:00:00-00:60',
+      '2026-11-02 24:00:00.5-00'
     ];
     for (const createdAt of invalidDates) {
       const response = await app.request(
