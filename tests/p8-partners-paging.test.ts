@@ -357,6 +357,23 @@ describe('fix 1 GET /api/partner-accounts — ties broken by id, keyset pages th
     expect(rest.at(-1)).toBe(boundary.id);
   });
 
+  it('outside the guarantee (pinned, fix 3 K-2): in the updated order, stopping the page-1 boundary row is a sort-key change — the row moves to the newest end and the walk never shows it again', async () => {
+    for (let n = 1; n <= 10; n += 1) await seedAccount({ name: `合成停止${String(n).padStart(2, '0')}`, updatedAt: new Date(Date.UTC(2026, 10, 30, 0, 0, 10 - n)) });
+    const page1 = await list('admin', '?includeInactive=true&sort=updated&limit=3');
+    const boundary = page1.body.accounts.at(-1);
+    expect(boundary.name).toBe('合成停止03');
+    // Stopped through the real route: it writes updated_at = now, the updated order's key.
+    const stopped = await request('admin', 'PATCH', `/api/partner-accounts/${boundary.id}/activation`, { isActive: false });
+    expect(stopped.status, stopped.text).toBe(200);
+    const rest = (await walk('?includeInactive=true&sort=updated&limit=3', page1.body.pagination.nextCursor)).flat();
+    // The 7 rows after the boundary are all listed once; the stopped boundary row (now the newest) is not among them.
+    expect(rest).toHaveLength(7);
+    expect(rest).not.toContain(boundary.id);
+    expect(new Set([...page1.body.accounts.map((row: any) => row.id), ...rest]).size).toBe(10);
+    // A fresh first page shows it on top: it was passed over by the walk, not lost.
+    expect((await list('admin', '?includeInactive=true&sort=updated&limit=3')).body.accounts[0].id).toBe(boundary.id);
+  });
+
   it('L-2: a page boundary on a row that was deleted afterwards still continues right after it; the cursor carries no address, postal code or telephone', async () => {
     for (let n = 1; n <= 10; n += 1) await seedAccount({ name: `合成順${String(n).padStart(2, '0')}`, externalCode: n % 3 === 0 ? null : `X-${n}` });
     for (const sort of ['name', 'code', 'updated'] as const) {

@@ -101,7 +101,8 @@ function parseIdentity(body: Record<string, unknown>): { ok: true; identity: Ide
  * project-creation picker).
  *
  * Fix 1 (review L-2): the pages are a keyset (`cursor`, partner-cursor.ts), no longer OFFSET, so a boundary
- * does not move when rows are created, stopped or deleted between two reads. The old `page` / `offset`
+ * does not move when rows are created, stopped or deleted between two reads (name and code orders; in the
+ * updated order a stop is itself a change of the sort key, fix 3 K-2). The old `page` / `offset`
  * parameters are refused (400 BAD_REQUEST, field page) rather than silently read as page 1.
  * Fix 2 (re-review Low K-1): a row whose own sort key (name / code / updated_at — any write moves updated_at)
  * changes between two reads is outside that guarantee and can be listed again on a later page; see

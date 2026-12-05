@@ -7,7 +7,7 @@ import { hasUnsafePostgresText } from './input-validation.js';
 /**
  * p8/partners-paging fix 1 (review L-2): the page position of GET /api/partner-accounts, a keyset instead of
  * OFFSET, so a page boundary stays put while the representative creates, stops or deletes customers in
- * another tab. Same shape and checks as the audit-history cursor (audit-cursor.ts): strict untrusted input,
+ * another tab (in the name and code orders; see the guarantee below for the updated order). Same shape and checks as the audit-history cursor (audit-cursor.ts): strict untrusted input,
  * bound to the read's search, order and stopped-row choice by a fingerprint; any other cursor is 400.
  *
  * Each order is a total order ending in the id, and the boundary is the whole key of the edge row:
@@ -18,12 +18,17 @@ import { hasUnsafePostgresText } from './input-validation.js';
  *
  * `d` is the direction: `a` = the rows after the key (次へ), `b` = the rows before it (前へ).
  *
- * The guarantee, exactly (fix 2, re-review Low K-1): between two reads, rows that are created, stopped or deleted
- * neither repeat a row nor hide one at the boundary. A row whose own sort key changes while the list is being
- * read — its name (name order), its code (code order), or its updated_at, which every write to the row moves
- * (updated order) — is OUTSIDE that guarantee: the cursor holds the key the row had when the page was read, so
- * the row is placed again by its new key and can appear a second time on a later page (or be passed over, when
- * it moves before the boundary). Pinned by the 「outside the guarantee」 tests in tests/p8-partners-paging.test.ts.
+ * The guarantee, exactly (fix 2, re-review Low K-1; fix 3, Low K-2):
+ * - name and code orders: between two reads, rows that are created, stopped or deleted neither repeat a row nor
+ *   hide one at the boundary. A row whose name (name order) or code (code order) changes is outside it.
+ * - updated order: every write to a row moves its updated_at, which IS this order's key — stopping a customer,
+ *   restarting it, a profile / name / code / e-mail change, all of them. So in the updated order only a created
+ *   row (it sorts newest, before page 1) and a deleted row keep the guarantee; a row that is stopped or changed
+ *   in any other way while the list is read is a sort-key change and outside it.
+ * Outside the guarantee the cursor still holds the key the row had when the page was read, so the row is placed
+ * again by its new key: it can appear a second time on a later page, or be passed over when its new key sorts
+ * before the boundary (a stopped boundary row in the updated order moves to the newest end and is not seen again
+ * in that walk). Pinned by the 「outside the guarantee」 tests in tests/p8-partners-paging.test.ts.
  * A snapshot token that would cover this is not built (re-review option B, a later decision).
  */
 export const PARTNER_CURSOR_MAX_LENGTH = 2000;
