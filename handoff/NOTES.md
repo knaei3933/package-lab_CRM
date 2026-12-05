@@ -23,6 +23,7 @@ p7/impact-check docs: explain final subject omission
 
 ## 本番・デモに当てるときの注意
 
+- `packages/db/drizzle/meta/` の snapshot は 0024 から保守していない。`0035_snapshot.json` は 0024 にこの CHECK だけを足した物である。`drizzle-kit generate` は使わない。migration は SQL を手で書き、journal に足す。
 - migration `0035_p7_impact_amount_nonnegative_check` は `ADD CONSTRAINT ... NOT VALID` だけを実行し、既存行の全件検査はしない。
 - 適用前に負の古い行を数えるときは、オーナーの承認の下で読み取りだけ実行する:
   `select count(*) from artwork_revisions where impact_amount < 0`。
