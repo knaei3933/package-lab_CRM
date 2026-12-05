@@ -275,7 +275,7 @@ function keyHookViolations(source: string): string[] {
 
 // p7/sigterm12 (p7-sigterm11-accept2 Low-1): (v) the shape of the whole file.
 const FILE_PARSES = 'password.ts parses without errors (whole-file shape)';
-const FILE_COUNT = 'password.ts holds exactly its 8 top-level statements';
+const FILE_COUNT = 'password.ts holds exactly its 9 top-level statements';
 const FILE_LABELS = ['import from node:crypto', 'import from node:util', 'const scrypt', 'const KEY_LENGTH', 'hashPassword',
   'const SALT_LENGTH', 'decodeExact', 'verifyPassword', 'isStoredPasswordHash'];
 const fileStatementRule = (index: number): string =>
@@ -746,7 +746,7 @@ describe('the whole of packages/db/src/password.ts keeps its shape (p7/sigterm12
   const LAST_STORED = 'let lastStoredKey: Buffer | null = null;\n';
   const remembering = (text: string) => replaceOnce(replaceOnce(text, TOP, TOP + LAST_STORED), DECODE_RETURN, REMEMBER_STORED);
 
-  it('the real file keeps (v): its 8 top-level statements, token by token', async () => {
+  it('the real file keeps (v): its 9 top-level statements, token by token', async () => {
     expect(FILE_LABELS.length, 'one label per statement').toBe(FILE_TOKEN_FORMS.length);
     expect(fileShapeViolations(await realSource()), 'broken rules').toEqual([]);
   });
