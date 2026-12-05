@@ -42,11 +42,21 @@
   border-bottom: 1px solid var(--line);
 }
 .p2-recipient-list > li.is-inactive { color: var(--ink-sub); }
+/* p8/lows-ui B9: a history row is the time, then its text right next to it (not pushed to a far-right column). */
+.p2-recipient-list.p8-history-list > li {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) 0;
+}
+.p8-history-time { color: var(--ink-sub); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.p8-history-body { min-width: 0; overflow-wrap: anywhere; }
 .p2-recipient-facts { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .p2-recipient-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); justify-content: flex-end; }
 
 @media (max-width: 640px) {
   .p2-recipient-list > li { grid-template-columns: minmax(0, 1fr); }
+  .p2-recipient-list.p8-history-list > li { grid-template-columns: minmax(0, 1fr); row-gap: 0; }
   .p2-recipient-actions { justify-content: stretch; }
   .p2-recipient-actions > form { flex: 1 1 100%; }
   .p2-makers button[type='submit'] { width: 100%; min-height: 44px; }

@@ -1,8 +1,9 @@
 import { ActionForm } from './ActionForm';
 import { Bilingual } from './Bilingual';
+import { KoGloss } from './RenderedContext';
 import { TextField } from './fields';
 import { createPartnerAccountAction, createSevenAccountAction, updatePartnerActivationAction, updatePartnerContactEmailAction, updatePartnerIdentityAction, updatePartnerProfileAction } from '../app/partners/actions';
-import { PARTNER_HISTORY_LABELS, PARTNER_ROLE_LABELS } from '../lib/partner-contacts';
+import { PARTNER_HISTORY_LABELS, PARTNER_HISTORY_LABELS_KO, PARTNER_ROLE_LABELS } from '../lib/partner-contacts';
 import type { PartnerAccountsRead, PartnerAccountView, PartnerHistoryEvent, PartnerHistoryRead } from '../lib/partner-contacts';
 
 /**
@@ -255,13 +256,19 @@ function PartnerHistory({ history }: { history: PartnerHistoryRead }) {
       ) : history.events.length === 0 ? (
         <p className="p1-muted">まだ記録がありません。</p>
       ) : (
-        <ul className="p2-recipient-list">
+        // p8/lows-ui B9: one row reads as one line — the time, then the text right next to it (the shared two-column
+        // recipient grid put the text in a far-right column). B30: the change's name has its Korean gloss (KoGloss: only
+        // when the display shows Korean).
+        <ul className="p2-recipient-list p8-history-list">
           {history.events.map((event) => (
             <li key={event.id} data-history-action={event.action}>
-              <time dateTime={event.occurredAt}>{new Date(event.occurredAt).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' })}</time>
-              {' '}{event.accountName}: {PARTNER_HISTORY_LABELS[event.action] ?? '記録'}
-              {event.actorDisplayName ? `（${event.actorDisplayName}）` : ''}
-              {historyDetail(event) ? <span className="p1-muted-inline"> — {historyDetail(event)}</span> : null}
+              <time className="p8-history-time" dateTime={event.occurredAt}>{new Date(event.occurredAt).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' })}</time>
+              <span className="p8-history-body">
+                {event.accountName}: {PARTNER_HISTORY_LABELS[event.action] ?? '記録'}
+                <KoGloss ko={PARTNER_HISTORY_LABELS_KO[event.action]} />
+                {event.actorDisplayName ? `（${event.actorDisplayName}）` : ''}
+                {historyDetail(event) ? <span className="p1-muted-inline"> — {historyDetail(event)}</span> : null}
+              </span>
             </li>
           ))}
         </ul>
