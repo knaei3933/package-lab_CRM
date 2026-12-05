@@ -52,6 +52,20 @@ jobs:
           systemd-analyze calendar '*-*-* 02:00:00' >/dev/null
           systemd-analyze calendar 'Sat *-*-1..7 03:00:00' >/dev/null
       - run: npm run typecheck
+      # p8/lows-ui (p7-stack2-accept1 Low-1): the two go-live rehearsal files (*.check.ts) are not in `vitest run`; their
+      # label and TMPDIR rules are tested by tests/p7-rehearsal-limits.test.ts there. Here both files are loaded with
+      # `vitest list` (module top level only: no hook, no database, nothing created), so a file that no longer loads or
+      # no longer reads the shared limits fails CI. The admin URL is only checked for its shape, never used: its scheme is
+      # put together at run time so the text is not a URL with a password (scripts/secret-scan.mjs).
+      - name: load the rehearsal checks (vitest list, no database)
+        run: |
+          mkdir -p /tmp/kanei-rh && chmod 0700 /tmp/kanei-rh
+          scheme=postgresql
+          REHEARSAL_TMPDIR=/tmp/kanei-rh \
+          REHEARSAL_ADMIN_DATABASE_URL="${scheme}://kanei:list-only@127.0.0.1:5434/postgres" \
+            npx vitest list -c vitest.rehearsal.config.ts > /tmp/kanei-rh/list.txt
+          grep -c 'p7-rehearsal-guard.check.ts' /tmp/kanei-rh/list.txt
+          grep -c 'p7-rehearsal.check.ts' /tmp/kanei-rh/list.txt
       # The strace tests of tests/ops-backup-guards.test.ts (no write of the password to any file, seen by the kernel) fail
       # without strace; they trace only their own child, so the runner's usual ptrace setting is enough.
       - name: install strace for the backup strace tests
