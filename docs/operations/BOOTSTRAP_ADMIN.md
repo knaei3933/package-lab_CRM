@@ -16,7 +16,7 @@
 
 ## 走らせる場所と接続 URL
 
-原則は API コンテナの中で走らせる。この手順の `docker compose exec api` は API コンテナが起動していることを前提にする。Compose の API サービスには `DATABASE_URL` が入るため、最初の形は継承値を使い、コマンド自身が表示する host / port / database を `--confirm-database` と照合する。端末が必要なので、`docker compose exec` に `-T` を付けない。
+原則は API コンテナの中で走らせる。この手順の `docker compose exec api` は API コンテナが起動していることを前提にする。Compose の API サービスには `DATABASE_URL` が入るため、最初の形は継承値を使い、コマンド自身が表示する host / port / database を `--confirm-database` と照合する。端末が必要なので、`docker compose exec` に `-T` を付けない。コンテナの外で直接実行するときは、親のシェルが残る通常の端末・SSH セッションから実行する。`setsid` や SSH の `-t` なし直接実行のように `npm` 自身が端末の leader になってすぐ死ぬ形では、SIGTERM のあとに端末設定の復元へ届かないことがある。
 
 ```sh
 docker compose -f docker-compose.prod.yml exec api \
@@ -51,7 +51,7 @@ docker compose -f docker-compose.prod.yml exec api sh -c \
 
 表示の前に admin 既存と login name 衝突の事前検査をする。そのあと同期書きこみで 1 行を出し、受け取り確認が成功してから、user と監査の行を同じ transaction で作って commit する。transaction と advisory lock は確認待ちのあいだ開かない。したがって確認に失敗したとき、DB に書きかけの行や長時間の lock は残らない。確認のまち時間は DB pool だけが残り、既定 60 秒で終わる。
 
-受け取り確認は、表示したパスワードの末尾 4 文字を `/dev/tty` から入力してもらう方式である。標準入力の pipe や file では確認できない。入力中は端末 echo を切って文字を見せず、終了時に元へ戻す。入力値は log、標準エラー、監査、例外文のどこにも書かない。まちがいは 3 回まで許し、全体は既定 60 秒で時間切れになる。上限は `--confirm-timeout-seconds 1..600` で明示できる。合わない・打てない・EOF・tty が読めない・時間切れは rc=5 で止まり、user も監査も 0 行である。入力中の Ctrl-C は割り込みではなく EOF として扱い、同じく rc=5 になる（安全側の動作で、作成はされない）。確認待ちのあいだに SIGHUP・SIGINT・SIGTERM を受けたときは、端末 echo を戻してから終了し、何も作らない。
+受け取り確認は、表示したパスワードの末尾 4 文字を `/dev/tty` から入力してもらう方式である。標準入力の pipe や file では確認できない。入力中は端末 echo を切って文字を見せず、終了時に元へ戻す。`npm run db:bootstrap-admin` は `node --import tsx` で起動し、シグナルの処理は端末 echo と行編集（`icanon`）を戻してから自分に信号を再送する。入力値は log、標準エラー、監査、例外文のどこにも書かない。まちがいは 3 回まで許し、全体は既定 60 秒で時間切れになる。上限は `--confirm-timeout-seconds 1..600` で明示できる。合わない・打てない・EOF・tty が読めない・時間切れは rc=5 で止まり、user も監査も 0 行である。入力中の Ctrl-C は割り込みではなく EOF として扱い、同じく rc=5 になる（安全側の動作で、作成はされない）。確認待ちのあいだに SIGHUP・SIGINT・SIGTERM を受けたときも同じ復元を行い、何も作らない。
 
 | 終了コード | 意味 | 残る行 | 次の操作 |
 | --- | --- | --- | --- |

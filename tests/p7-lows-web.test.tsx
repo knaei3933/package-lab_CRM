@@ -89,4 +89,18 @@ describe('p7 remaining low fixes (web)', () => {
     expect(staff).toContain('新しい発注は');
     expect(staff).not.toContain('발주 화면은 열람 권한으로 열 수 없습니다');
   });
+
+  it.each(['/dashboard', '/orders', '/documents', '/approvals', '/maker-po', '/deliveries'])(
+    'every role-specific %s guide carries the matching Korean fact, not only the Japanese one',
+    async (path) => {
+      const { screenGuideFor } = await import('../apps/web/src/lib/navigation.js');
+      const viewer = screenGuideFor(path, 'viewer');
+      const auditor = screenGuideFor(path, 'auditor');
+      expect(viewer?.doHere).toContain('行は表示だけです');
+      expect(viewer?.doHereKo).toContain('행은 표시만입니다');
+      expect(viewer?.doHereKo).toContain('열람 권한');
+      expect(auditor?.doHere).toContain('監査のため記録・変更はできません');
+      expect(auditor?.doHereKo).toContain('감사를 위해 기록·변경은 할 수 없습니다');
+    }
+  );
 });

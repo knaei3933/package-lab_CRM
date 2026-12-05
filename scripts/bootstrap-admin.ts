@@ -234,7 +234,8 @@ function safeTargetLine(target: ParsedDatabaseTarget): string {
 // wrapper such as npm was killed by the same SIGHUP and `/dev/tty` no longer opens).
 let echoDescriptor: number | null = null;
 
-function configureTtyEcho(enabled: boolean): void {
+/** Exported only so tests can pin the detached stty restore. */
+export function configureTtyEcho(enabled: boolean): void {
   if (!enabled && echoDescriptor === null) {
     try {
       echoDescriptor = openSync('/dev/tty', 'r+');

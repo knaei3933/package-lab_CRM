@@ -643,6 +643,15 @@ describe('bootstrap admin real database behavior', () => {
     expect(script).toBe('node --import tsx scripts/bootstrap-admin.ts');
   });
 
+  it('documents that the signal path restores echo and line editing through a surviving parent shell', async () => {
+    const { readFileSync } = await import('node:fs');
+    const guide = readFileSync('docs/operations/BOOTSTRAP_ADMIN.md', 'utf8');
+    expect(guide).toContain('`node --import tsx`');
+    expect(guide).toContain('端末 echo と行編集（`icanon`）を戻してから自分に信号を再送する');
+    expect(guide).toContain('親のシェルが残る通常の端末');
+    expect(guide).toContain('`setsid`');
+  });
+
   it('removes its signal handlers and cancels its timeout after every outcome', async () => {
     const outcomes: Array<{ name: string; steps: Step[]; timeoutMs: number }> = [
       { name: 'success', steps: [{ line: 'aB3d' }], timeoutMs: 500 },

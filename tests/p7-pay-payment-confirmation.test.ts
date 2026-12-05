@@ -3,6 +3,7 @@
  * gate. Real database (kanei_crm_mvp_test, tests/setup.ts); no mock stands in
  * for the API or the database.
  */
+import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { isIsolatedTestDatabaseUrl } from './setup.js';
 import { eq, sql } from 'drizzle-orm';
@@ -456,24 +457,47 @@ describe('payment confirmation does not disturb existing order bookkeeping', () 
     }
   });
 
-  it('A08: viewer audit answers never leak paymentConfirmedAt from before/after states', async () => {
+  it('A08: non-admin audit answers never leak paymentConfirmedAt from before/after states', async () => {
     const order = await makeOrder();
     const confirmed = await send('admin', 'POST', `/api/film-supply-orders/${order.id}/payment-confirmation`, {});
     expect(confirmed.status, confirmed.text).toBe(201);
     const historyUrl = `/api/projects/${ids.project}/audit-history?entityType=film_supply_order&entityId=${order.id}&limit=100`;
     const admin = await send('admin', 'GET', historyUrl);
-    const viewer = await send('viewer', 'GET', historyUrl);
+    const histories = [
+      { role: 'staff', response: await send('staff', 'GET', historyUrl) },
+      { role: 'viewer', response: await send('viewer', 'GET', historyUrl) },
+      { role: 'auditor', response: await send('auditor', 'GET', historyUrl) }
+    ] as const;
     expect(admin.status, admin.text).toBe(200);
-    expect(viewer.status, viewer.text).toBe(200);
+    for (const { role, response } of histories) expect(response.status, `${role} ${response.text}`).toBe(200);
     type HistoryEvent = { action: string; beforeState?: any; afterState?: any };
     const adminEvent = ((admin.body.events ?? []) as HistoryEvent[])
       .find((event) => event.action === 'FILM_SUPPLY_ORDER_PAYMENT_CONFIRMED');
-    const viewerEvent = ((viewer.body.events ?? []) as HistoryEvent[])
-      .find((event) => event.action === 'FILM_SUPPLY_ORDER_PAYMENT_CONFIRMED');
+    const nonAdminEvents = Object.fromEntries(histories.map(({ role, response }) => [
+      role,
+      ((response.body.events ?? []) as HistoryEvent[])
+        .find((event) => event.action === 'FILM_SUPPLY_ORDER_PAYMENT_CONFIRMED')
+    ])) as Record<'staff' | 'viewer' | 'auditor', HistoryEvent | undefined>;
     expect(adminEvent).toBeDefined();
-    expect(viewerEvent).toBeDefined();
+    for (const role of ['staff', 'viewer', 'auditor'] as const) expect(nonAdminEvents[role], role).toBeDefined();
     expect(adminEvent?.afterState?.paymentConfirmedAt).toBe(confirmed.body.paymentConfirmedAt);
-    expect(Object.hasOwn(viewerEvent?.afterState ?? {}, 'paymentConfirmedAt')).toBe(false);
-    expect(Object.hasOwn(viewerEvent?.beforeState ?? {}, 'paymentConfirmedAt')).toBe(false);
+    for (const role of ['staff', 'viewer', 'auditor'] as const) {
+      expect(Object.hasOwn(nonAdminEvents[role]?.afterState ?? {}, 'paymentConfirmedAt'), `${role} afterState`).toBe(false);
+      expect(Object.hasOwn(nonAdminEvents[role]?.beforeState ?? {}, 'paymentConfirmedAt'), `${role} beforeState`).toBe(false);
+    }
+  });
+
+  it('A04b: payment confirmation locks its row for update, not for share', async () => {
+    const source = readFileSync(new URL('../apps/api/src/app.ts', import.meta.url), 'utf8');
+    const routeStart = source.indexOf("app.post('/api/film-supply-orders/:orderId/payment-confirmation'");
+    const route = source.slice(
+      routeStart,
+      source.indexOf("app.delete('/api/film-supply-orders/:orderId/payment-confirmation'")
+    );
+    const transactionStart = source.indexOf('const outcome = await db.transaction', routeStart);
+    const transaction = source.slice(transactionStart, source.indexOf("if (String(locked.status) === 'CANCELLED')", transactionStart));
+    expect(transaction).toContain('tx.select().from(filmSupplyOrders)');
+    expect(transaction).toContain(".where(eq(filmSupplyOrders.id, orderId)).limit(1).for('update')");
+    expect(route).not.toContain(".for('share')");
   });
 });

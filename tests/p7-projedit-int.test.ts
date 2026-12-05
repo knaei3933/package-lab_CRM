@@ -550,7 +550,7 @@ describe('archived project write guard', () => {
 });
 
 describe('project lock wait budget', () => {
-  it('a write held beyond one second answers the existing busy contract, then succeeds after release', async () => {
+  it('a held project lock answers the existing busy contract, then a retry succeeds', async () => {
     await pool.query("update projects set status = 'DRAFT' where id = $1", [ids.project]);
     await pool.query('delete from seven_purchase_orders where project_id = $1', [ids.project]);
     const client = await pool.connect();
@@ -567,27 +567,29 @@ describe('project lock wait budget', () => {
     try {
       await client.query('begin');
       await client.query('select pg_advisory_xact_lock($1)', [projectAdvisoryKey(ids.project)]);
-      let releaseTimer: NodeJS.Timeout | undefined;
       let deadlineTimer: NodeJS.Timeout | undefined;
       let deadlineReject: ((reason?: unknown) => void) | undefined;
       const started = Date.now();
       const request = post('admin', `/api/projects/${ids.project}/seven-purchase-orders`, { poNumber: `LOCK-BUSY-${tag()}` });
       const deadline = new Promise<never>((_, reject) => {
         deadlineReject = reject;
-        deadlineTimer = setTimeout(() => deadlineReject?.(new Error('project lock waited past the 2.2s test budget')), 2_200);
+        deadlineTimer = setTimeout(() => deadlineReject?.(new Error('project lock did not reach its busy contract')), 6_000);
       });
-      releaseTimer = setTimeout(() => { void release('rollback'); }, 1_500);
       try {
+        // The holder stays acquired until the request itself resolves, so a slow
+        // request start cannot turn the test into a race between PostgreSQL's
+        // 1 second lock budget and the test's own release timer.
         const answer = await Promise.race([request, deadline]);
         const elapsed = Date.now() - started;
         expect(answer.status).toBe(429);
         expect(answer.headers.get('retry-after')).toBe('1');
         expect(answer.body).toMatchObject({ code: 'TOO_MANY_REQUESTS' });
+        // The holder never releases early, so a slow request start can only make
+        // elapsed longer. These bounds pin PostgreSQL's own 1 second lock budget.
         expect(elapsed).toBeGreaterThanOrEqual(900);
-        expect(elapsed).toBeLessThan(2_200);
+        expect(elapsed).toBeLessThan(4_000);
       } finally {
         if (deadlineTimer) clearTimeout(deadlineTimer);
-        if (releaseTimer) clearTimeout(releaseTimer);
         deadline.catch(() => undefined);
         await release('rollback');
       }
