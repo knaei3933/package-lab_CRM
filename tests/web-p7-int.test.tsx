@@ -125,7 +125,7 @@ describe('P7 /partners screen', () => {
     callApi.mockResolvedValue(ok({ accounts: [account({ isActive: false, openProjectCount: 1 })] }));
     const html = render(await partnersPage.default());
     // p8 G6: /partners reads one page (stopped rows included), ordered and cut by the API.
-    expect(callApi).toHaveBeenCalledWith('/api/partner-accounts?includeInactive=true&sort=name&page=1&limit=20');
+    expect(callApi).toHaveBeenCalledWith('/api/partner-accounts?includeInactive=true&sort=name&limit=20');
     expect(visibleText(html)).toContain('使用停止');
     expect(visibleText(html)).not.toContain('終わっていない案件が1件あるため、使用停止にはできません。');
     expect(visibleText(html)).toContain('使用停止中です。新しい案件の顧客には選べません。');

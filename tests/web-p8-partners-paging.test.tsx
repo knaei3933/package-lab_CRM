@@ -13,6 +13,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
  */
 const session = vi.hoisted(() => ({ user: null as { id: string; role: string; displayLanguage?: string } | null }));
 const callApi = vi.hoisted(() => vi.fn());
+// Like Next's: redirect() throws (NEXT_REDIRECT), so nothing after it renders.
+const redirect = vi.hoisted(() => vi.fn((url: string) => { throw Object.assign(new Error('NEXT_REDIRECT'), { digest: `NEXT_REDIRECT;replace;${url};307;`, url }); }));
 vi.mock('../apps/web/src/lib/api.js', () => ({
   SESSION_COOKIE: 'kanei_mvp_session',
   PROJECT_COOKIE: 'kanei_web_project',
@@ -30,7 +32,7 @@ vi.mock('next/headers', () => ({
   headers: async () => ({ get: () => null })
 }));
 vi.mock('next/navigation', () => ({
-  redirect: () => undefined,
+  redirect,
   usePathname: () => '/partners',
   useRouter: () => ({ refresh: () => undefined, replace: () => undefined }),
   useSearchParams: () => new URLSearchParams()
@@ -67,65 +69,103 @@ beforeEach(() => {
 });
 
 describe('G6 /partners — search, order and pages from the URL', () => {
-  it('sends the URL\'s q / sort / page to the API as one page of 20 (stopped rows included) and draws the count and the page links', async () => {
-    routeTo({ list: page([account(21), account(22)], { page: 2, limit: 20, total: 22, pageCount: 2, hasMore: false }) });
-    const html = render(await partnersPage.default({ searchParams: Promise.resolve({ q: ' 合成 ', sort: 'code', page: '2' }) }));
-    expect(callApi).toHaveBeenCalledWith(`/api/partner-accounts?includeInactive=true&sort=code&page=2&limit=20&q=${encodeURIComponent('合成')}`);
+  const facts = (over: Record<string, unknown>) => ({ limit: 20, total: 0, hasMore: false, hasPrevious: false, nextCursor: null, previousCursor: null, ...over });
+
+  it('sends the URL\'s q / sort / cursor to the API as one page of 20 (stopped rows included) and draws the count and 最初へ / 前へ / 次へ', async () => {
+    routeTo({ list: page([account(21), account(22)], facts({ total: 22, hasPrevious: true, previousCursor: 'PREV_c-1' })) });
+    const html = render(await partnersPage.default({ searchParams: Promise.resolve({ q: ' 合成 ', sort: 'code', cursor: 'NEXT_c-1' }) }));
+    expect(callApi).toHaveBeenCalledWith(`/api/partner-accounts?includeInactive=true&sort=code&limit=20&q=${encodeURIComponent('合成')}&cursor=NEXT_c-1`);
     const shown = text(html);
-    expect(shown).toContain('「 合成 」に合う取引先 22 件（21〜22 件めを表示）');
-    expect(shown).toContain('2 / 2 ページ');
+    expect(shown).toContain('「 合成 」に合う取引先 22 件（このページに 2 件）');
     expect(html).toContain('role="search"');
     const search = /<input[^>]*type="search"[^>]*>/.exec(html)?.[0] ?? '';
     for (const attribute of ['name="q"', 'value="合成"', 'maxLength="100"', 'aria-describedby="partner-q-hint"']) expect(search, attribute).toContain(attribute);
     expect(html).toContain('<option value="code" selected="">取引先コードの順</option>');
-    expect(decode(html)).toContain(`href="/partners?q=${encodeURIComponent('合成')}&sort=code" rel="prev"`);
-    expect(html).toMatch(/aria-disabled="true">次のページ</);
+    expect(decode(html)).toContain(`href="/partners?q=${encodeURIComponent('合成')}&sort=code&cursor=PREV_c-1" rel="prev"`);
+    expect(decode(html)).toContain(`href="/partners?q=${encodeURIComponent('合成')}&sort=code">最初へ`);
+    expect(html).toMatch(/aria-disabled="true">次へ</);
     expect(shown).toContain('住所・郵便番号・電話では探せません。');
     expect(HANGUL.test(html)).toBe(false);
   });
 
-  it('the first page links to the next one; the defaults stay out of the URL', async () => {
-    routeTo({ list: page(Array.from({ length: 20 }, (_, n) => account(n + 1)), { page: 1, limit: 20, total: 45, pageCount: 3, hasMore: true }) });
+  it('the first page links 次へ with the API\'s cursor; 最初へ and 前へ are off; the defaults stay out of the URL', async () => {
+    routeTo({ list: page(Array.from({ length: 20 }, (_, n) => account(n + 1)), facts({ total: 45, hasMore: true, nextCursor: 'eyJ2IjoxfQ' })) });
     const html = decode(render(await partnersPage.default({ searchParams: Promise.resolve({}) })));
-    expect(callApi).toHaveBeenCalledWith('/api/partner-accounts?includeInactive=true&sort=name&page=1&limit=20');
-    expect(html).toContain('href="/partners?page=2" rel="next"');
-    expect(text(html)).toContain('取引先 45 件（1〜20 件めを表示）');
-    expect(text(html)).toContain('1 / 3 ページ');
+    expect(callApi).toHaveBeenCalledWith('/api/partner-accounts?includeInactive=true&sort=name&limit=20');
+    expect(html).toContain('href="/partners?cursor=eyJ2IjoxfQ" rel="next">次へ');
+    expect(html).toMatch(/aria-disabled="true">最初へ</);
+    expect(html).toMatch(/aria-disabled="true">前へ</);
+    expect(text(html)).toContain('取引先 45 件（このページに 20 件）');
+  });
+
+  it('an old ?page= link is ignored (first page, the API never sees page); a cursor the API refuses shows the first page and says so', async () => {
+    routeTo({ list: page([account(1)], facts({ total: 1 })) });
+    await partnersPage.default({ searchParams: Promise.resolve({ page: '3' }) });
+    expect(callApi).toHaveBeenCalledWith('/api/partner-accounts?includeInactive=true&sort=name&limit=20');
+    callApi.mockReset();
+    callApi.mockImplementation(async (path: string) => {
+      if (String(path).startsWith('/api/partner-accounts/history')) return ok({ events: [] });
+      if (String(path).includes('cursor=')) return { ok: false, status: 400, data: null, error: 'x', errorKo: null, code: 'INVALID_CURSOR', failure: null };
+      return page([account(1)], facts({ total: 1 }));
+    });
+    const html = render(await partnersPage.default({ searchParams: Promise.resolve({ cursor: 'edited' }) }));
+    expect(text(html)).toContain('ページの指定を読み取れなかったので、最初のページを表示しています。');
+    expect(html).toContain('合成顧客1');
   });
 
   it('a search with no match says so and offers the whole list; the セブン化学 panel follows the API, not the page', async () => {
-    routeTo({ list: page([], { page: 1, limit: 20, total: 0, pageCount: 1, hasMore: false }, false) });
+    routeTo({ list: page([], facts({ total: 0 }), false) });
     const html = render(await partnersPage.default({ searchParams: Promise.resolve({ q: 'NOTHING' }) }));
     expect(text(html)).toContain('この条件に合う取引先はありません。');
     expect(html).toContain('data-partner-new="seven"');
-    routeTo({ list: page([account(1)], { page: 1, limit: 20, total: 1, pageCount: 1, hasMore: false }, true) });
+    routeTo({ list: page([account(1)], facts({ total: 1 }), true) });
     expect(render(await partnersPage.default({ searchParams: Promise.resolve({}) }))).not.toContain('data-partner-new="seven"');
   });
 
-  it('another role gets the notice: no list is asked for, and nothing typed in the URL is echoed', async () => {
+  it('M-1: another role opening /partners with any query is redirected to the bare /partners — no list read, the query never reaches the notice', async () => {
     for (const role of ['staff', 'viewer', 'auditor']) {
       session.user = { id: `u-${role}`, role };
-      const html = render(await partnersPage.default({ searchParams: Promise.resolve({ q: ADDRESS, sort: 'code', page: '2' }) }));
+      for (const params of [{ q: ADDRESS }, { sort: 'code' }, { cursor: 'abc' }, { page: '2' }, { anything: '' }, { q: ADDRESS, sort: 'code', page: '2' }]) {
+        redirect.mockClear();
+        await expect(partnersPage.default({ searchParams: Promise.resolve(params) }), `${role} ${JSON.stringify(params)}`).rejects.toThrow('NEXT_REDIRECT');
+        expect(redirect).toHaveBeenCalledTimes(1);
+        expect(redirect).toHaveBeenCalledWith('/partners');
+      }
+      // Without a query: the notice, no redirect, no list read.
+      redirect.mockClear();
+      const html = render(await partnersPage.default({ searchParams: Promise.resolve({}) }));
+      expect(redirect).not.toHaveBeenCalled();
       expect(text(html), role).toContain('この画面は代表者だけが使います。');
-      expect(html).not.toContain(ADDRESS);
       expect(html).not.toContain('role="search"');
-      expect(html).not.toContain('03-8765-4321');
     }
     expect(callApi).not.toHaveBeenCalled();
   });
 
-  it('reads the URL defensively: control characters dropped, 100 characters at most, unknown order and bad pages fall back', () => {
-    expect(partnerLib.partnerListRequestOf({ q: ' a\u0000b‎  c ', sort: 'address', page: '0' })).toEqual({ q: 'ab c', sort: 'name', page: 1 });
-    expect(partnerLib.partnerListRequestOf({ q: ['x', 'y'], sort: ['updated'], page: ['3'] })).toEqual({ q: 'x', sort: 'updated', page: 3 });
-    expect(partnerLib.partnerListRequestOf({ q: 'あ'.repeat(150), page: '99999' })).toEqual({ q: 'あ'.repeat(100), sort: 'name', page: 1 });
-    expect(partnerLib.partnerListRequestOf({ page: '1e3' }).page).toBe(1);
-    expect(partnerLib.partnerListHref({ q: 'a&b', sort: 'name', page: 1 })).toBe('/partners?q=a%26b');
+  it('M-1: the representative with a query is not redirected', async () => {
+    routeTo({ list: page([account(1)], facts({ total: 1 })) });
+    redirect.mockClear();
+    await partnersPage.default({ searchParams: Promise.resolve({ q: '合成', sort: 'code' }) });
+    expect(redirect).not.toHaveBeenCalled();
   });
 
-  it('an older API answer without page facts is read as one page (and the セブン化学 panel from its rows)', async () => {
+  it('reads the URL defensively: control characters dropped, 100 characters at most, unknown order, page ignored, only the API\'s cursor shape', () => {
+    expect(partnerLib.partnerListRequestOf({ q: ' a\u0000b‎  c ', sort: 'address', page: '0' })).toEqual({ q: 'ab c', sort: 'name', cursor: null });
+    expect(partnerLib.partnerListRequestOf({ q: ['x', 'y'], sort: ['updated'], cursor: ['abc_-1', 'z'] })).toEqual({ q: 'x', sort: 'updated', cursor: 'abc_-1' });
+    expect(partnerLib.partnerListRequestOf({ q: 'あ'.repeat(150) })).toEqual({ q: 'あ'.repeat(100), sort: 'name', cursor: null });
+    expect(partnerLib.partnerListRequestOf({ cursor: '"><script>' }).cursor).toBeNull();
+    expect(partnerLib.partnerListRequestOf({ cursor: 'a'.repeat(2001) }).cursor).toBeNull();
+    expect(partnerLib.partnerListHref({ q: 'a&b', sort: 'name', cursor: null })).toBe('/partners?q=a%26b');
+  });
+
+  it('an older API answer without page facts is read as one page (and the セブン化学 panel from its rows); a non-API next cursor is not linked', async () => {
     routeTo({ list: ok({ accounts: [account(1)] }) });
-    const read = await partnerLib.loadPartnerAccountsPage({ q: '', sort: 'name', page: 1 });
-    expect(read).toMatchObject({ kind: 'ok', page: { total: 1, pageCount: 1, hasMore: false, sevenRegistered: false } });
+    const read = await partnerLib.loadPartnerAccountsPage({ q: '', sort: 'name', cursor: null });
+    expect(read).toMatchObject({ kind: 'ok', page: { total: 1, hasMore: false, hasPrevious: false, sevenRegistered: false } });
+    routeTo({ list: page([account(1)], facts({ total: 30, hasMore: true, nextCursor: 'javascript:alert(1)' })) });
+    const html = render(await partnersPage.default({ searchParams: Promise.resolve({}) }));
+    expect(html).not.toContain('href="/partners?cursor=javascript');
+    expect(html).not.toMatch(/href="[^"]*javascript/);
+    expect(html).not.toContain('rel="next"');
   });
 });
 

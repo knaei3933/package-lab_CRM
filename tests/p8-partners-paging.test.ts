@@ -101,9 +101,9 @@ describe('G6 GET /api/partner-accounts — server-side search, order and pages',
   });
 
   it('only the representative reads the list: 401 without a session, 403 CEO_ONLY for staff / viewer / auditor with no address, postal code or telephone in the answer', async () => {
-    expect((await list(null, '?q=合成&page=1')).status).toBe(401);
+    expect((await list(null, '?q=合成&limit=5')).status).toBe(401);
     for (const role of ['staff', 'viewer', 'auditor'] as const) {
-      for (const query of ['', '?q=合成', `?q=${encodeURIComponent(SECRET.address)}`, '?sort=updated&page=2&limit=5']) {
+      for (const query of ['', '?q=合成', `?q=${encodeURIComponent(SECRET.address)}`, '?sort=updated&cursor=abc&limit=5', '?page=2']) {
         const refused = await list(role, query);
         expect(refused.status, `${role} ${query}`).toBe(403);
         expect(refused.body.code).toBe('CEO_ONLY');
@@ -123,19 +123,27 @@ describe('G6 GET /api/partner-accounts — server-side search, order and pages',
     expect(active.body.accounts).toHaveLength(24);
   });
 
-  it('pages of 20 by default, the count and the page facts; the pages together are the whole list once each', async () => {
-    const first = await list('admin', '?includeInactive=true&page=1');
+  it('pages of 20 by default, the count and the page facts; the pages together are the whole list once each (次へ, then 前へ back)', async () => {
+    const first = await list('admin', '?includeInactive=true&limit=20');
     expect(first.status).toBe(200);
     expect(first.body.accounts).toHaveLength(20);
-    expect(first.body.pagination).toEqual({ page: 1, limit: 20, total: 25, pageCount: 2, hasMore: true });
-    const second = await list('admin', '?includeInactive=true&page=2');
+    expect(first.body.pagination).toMatchObject({ limit: 20, total: 25, hasMore: true, hasPrevious: false, previousCursor: null });
+    const second = await list('admin', `?includeInactive=true&limit=20&cursor=${first.body.pagination.nextCursor}`);
     expect(second.body.accounts).toHaveLength(5);
-    expect(second.body.pagination).toEqual({ page: 2, limit: 20, total: 25, pageCount: 2, hasMore: false });
+    expect(second.body.pagination).toMatchObject({ limit: 20, total: 25, hasMore: false, hasPrevious: true, nextCursor: null });
     const seen = [...first.body.accounts, ...second.body.accounts].map((row: any) => row.name);
     expect(seen).toEqual(customers.map((row) => row.name));
-    const beyond = await list('admin', '?includeInactive=true&page=3');
-    expect(beyond.body.accounts).toEqual([]);
-    expect(beyond.body.pagination.total).toBe(25);
+    const back = await list('admin', `?includeInactive=true&limit=20&cursor=${second.body.pagination.previousCursor}`);
+    expect(back.body.accounts.map((row: any) => row.id)).toEqual(first.body.accounts.map((row: any) => row.id));
+    expect(back.body.pagination).toMatchObject({ hasMore: true, hasPrevious: false });
+  });
+
+  it('refuses the retired page / offset parameters with 400 BAD_REQUEST (no silent page 1)', async () => {
+    for (const query of ['?page=2', '?page=1&limit=5', '?offset=20', '?q=a&offset=0']) {
+      const refused = await list('admin', query);
+      expect(refused.status, query).toBe(400);
+      expect(refused.body).toMatchObject({ code: 'BAD_REQUEST', field: 'page' });
+    }
   });
 
   it('caps a page at 100 rows whatever is asked', async () => {
@@ -143,7 +151,7 @@ describe('G6 GET /api/partner-accounts — server-side search, order and pages',
     const big = await list('admin', '?includeInactive=true&limit=100000');
     expect(big.status).toBe(200);
     expect(big.body.accounts).toHaveLength(100);
-    expect(big.body.pagination).toMatchObject({ limit: 100, total: 130, pageCount: 2, hasMore: true });
+    expect(big.body.pagination).toMatchObject({ limit: 100, total: 130, hasMore: true, hasPrevious: false });
   });
 
   it('sorts by name (role first), by code and by the newest change; ties never reorder between pages', async () => {
@@ -182,7 +190,7 @@ describe('G6 GET /api/partner-accounts — server-side search, order and pages',
 
   it('refuses a malformed page request with 422 VALIDATION_FAILED and the field', async () => {
     for (const [query, field] of [
-      ['?sort=address', 'sort'], ['?sort=phone', 'sort'], ['?page=0', 'page'], ['?page=-1', 'page'], ['?page=1.5', 'page'], ['?page=10001', 'page'],
+      ['?sort=address', 'sort'], ['?sort=phone', 'sort'], ['?limit=-1', 'limit'], ['?limit=1.5', 'limit'],
       ['?limit=0', 'limit'], ['?limit=abc', 'limit'], [`?q=${'x'.repeat(101)}`, 'q'], ['?q=%00', 'q'], ['?q=a%E2%80%8Eb', 'q']
     ] as const) {
       const refused = await list('admin', query);
@@ -193,10 +201,10 @@ describe('G6 GET /api/partner-accounts — server-side search, order and pages',
   });
 
   it('reports whether the セブン化学 account exists, whatever page or search is shown, and keeps each row\'s project codes', async () => {
-    expect((await list('admin', '?page=1')).body.sevenRegistered).toBe(false);
+    expect((await list('admin', '?limit=20')).body.sevenRegistered).toBe(false);
     const seven = await seedAccount({ name: '合成セブン化学', role: 'seven', isActive: false, updatedAt: new Date('2026-01-01T00:00:00Z') });
     const maker = await seedAccount({ name: '合成メーカー', role: 'maker', updatedAt: new Date('2026-01-01T00:00:00Z') });
-    expect((await list('admin', '?page=1&limit=1')).body.sevenRegistered).toBe(true);
+    expect((await list('admin', '?limit=1')).body.sevenRegistered).toBe(true);
     expect((await list('admin', '?q=NOTHING-MATCHES')).body.sevenRegistered).toBe(true);
     await db.insert(projects).values({
       id: uuidv7(), code: 'P8PG-1', name: '合成案件', businessUnit: 'F1', route: 'F1', leadSource: 'KANEI', status: 'ACTIVE',
@@ -205,12 +213,173 @@ describe('G6 GET /api/partner-accounts — server-side search, order and pages',
     const page = await list('admin', '?includeInactive=true&sort=updated&limit=1');
     expect(page.body.accounts[0]).toMatchObject({ id: customers[24]!.id, projectCodes: ['P8PG-1'], openProjectCount: 1 });
     expect((await list('admin', '?includeInactive=true&q=NOTHING')).body.accounts).toEqual([]);
-    expect((await list('admin', '?includeInactive=true&q=NOTHING')).body.pagination).toMatchObject({ total: 0, pageCount: 1, hasMore: false });
+    expect((await list('admin', '?includeInactive=true&q=NOTHING')).body.pagination).toMatchObject({ total: 0, hasMore: false, hasPrevious: false, nextCursor: null, previousCursor: null });
+  });
+});
+
+// ---- fix 1 (review L-1 / L-2): every order ends in the id, and the pages are a keyset.
+describe('fix 1 GET /api/partner-accounts — ties broken by id, keyset pages that hold while the list changes', () => {
+  type Sort = 'name' | 'code' | 'updated';
+  const ORDER_SQL: Record<Sort, string> = {
+    name: 'role asc, name asc, id asc',
+    code: 'external_code asc nulls last, id asc',
+    updated: 'updated_at desc, id desc'
+  };
+  /** The list as the database orders it now (the oracle; independent of the route's own ORDER BY). */
+  const expected = async (sort: Sort, includeInactive = true) => (await pool.query(
+    `select id::text from accounts where role in ('end_customer', 'seven') and deleted_at is null ${includeInactive ? '' : 'and is_active'} order by ${ORDER_SQL[sort]}`
+  )).rows.map((row) => row.id as string);
+  async function walk(query: string, start: string | null = null, direction: 'next' | 'previous' = 'next') {
+    const seen: string[][] = [];
+    let cursor = start;
+    let last: any = null;
+    for (let guard = 0; guard < 100; guard += 1) {
+      const answer = await list('admin', `${query}${cursor ? `&cursor=${cursor}` : ''}`);
+      expect(answer.status, answer.text).toBe(200);
+      seen.push(answer.body.accounts.map((row: any) => row.id));
+      last = answer.body.pagination;
+      cursor = direction === 'next' ? answer.body.pagination.nextCursor : answer.body.pagination.previousCursor;
+      if (!cursor) break;
+    }
+    return Object.assign(seen, { last });
+  }
+  /** Inserts rows in the REVERSE of their id order, so the heap order never happens to equal the id order. */
+  async function seedTies(count: number, row: (n: number) => Partial<Seeded> & { name: string }) {
+    const idsInOrder = Array.from({ length: count }, () => uuidv7()).sort();
+    for (let n = count - 1; n >= 0; n -= 1) await seedAccount({ ...row(n), id: idsInOrder[n]! });
+    return idsInOrder;
+  }
+
+  beforeEach(resetDatabase);
+
+  it('L-1 name: one role and one name cannot repeat (the database refuses it), so (role, name) is already a total order; one name in both roles is ordered by role across pages, forward and back', async () => {
+    await seedAccount({ name: '合成同名社' });
+    // accounts_active_role_name_unique (0000_m0_foundation.sql) holds for every row, stopped or deleted too.
+    const refused = await seedAccount({ name: '合成同名社', isActive: false }).then(() => null, (error: any) => error);
+    expect(String(refused?.cause?.constraint ?? refused?.constraint)).toBe('accounts_active_role_name_unique');
+    const seven = await seedAccount({ name: '合成同名社', role: 'seven' });
+    for (let n = 1; n <= 22; n += 1) await seedAccount({ name: `合成名${String(n).padStart(2, '0')}` });
+    const order = await expected('name');
+    expect(order.at(-1)).toBe(seven.id);
+    const pages = await walk('?includeInactive=true&sort=name&limit=5');
+    expect(pages.map((page) => page.length)).toEqual([5, 5, 5, 5, 4]);
+    expect(pages.flat()).toEqual(order);
+    // From the last page back with 前へ: the four pages before it, in reverse.
+    const backwards = await walk('?includeInactive=true&sort=name&limit=5', pages.last.previousCursor, 'previous');
+    expect([...backwards].reverse().flat()).toEqual(order.slice(0, 20));
+    expect(backwards.last).toMatchObject({ hasPrevious: false, previousCursor: null, hasMore: true });
+  });
+
+  it('L-1 updated, read backwards: 9 rows of one instant walked with 前へ from the end come back in the same id order', async () => {
+    const tied = await seedTies(9, (n) => ({ name: `合成戻り${n}`, updatedAt: new Date('2026-11-29T00:00:00Z') }));
+    const pages = await walk('?includeInactive=true&sort=updated&limit=2');
+    expect(pages.flat()).toEqual([...tied].reverse());
+    const backwards = await walk('?includeInactive=true&sort=updated&limit=2', pages.last.previousCursor, 'previous');
+    expect([...backwards].reverse().flat()).toEqual([...tied].reverse().slice(0, 8));
+  });
+
+  it('L-1 code: rows without a code sort after every code and among themselves by id (12 NULLs across pages of 4)', async () => {
+    for (const code of ['C-02', 'C-01', 'C-03']) await seedAccount({ name: `合成コード${code}`, externalCode: code });
+    const nulls = await seedTies(12, (n) => ({ name: `合成コードなし${String(20 - n).padStart(2, '0')}`, externalCode: null }));
+    const order = await expected('code');
+    expect(order.slice(3)).toEqual(nulls);
+    const pages = await walk('?includeInactive=true&sort=code&limit=4');
+    expect(pages.flat()).toEqual(order);
+    expect(new Set(pages.flat()).size).toBe(15);
+  });
+
+  it('L-1 updated: 12 rows changed at one instant are ordered by id descending across pages of 5', async () => {
+    const tied = await seedTies(12, (n) => ({ name: `合成同時刻${String(n).padStart(2, '0')}`, updatedAt: new Date('2026-11-30T00:00:00Z') }));
+    await seedAccount({ name: '合成新しい', updatedAt: new Date('2026-12-01T00:00:00Z') });
+    const order = await expected('updated');
+    expect(order.slice(1)).toEqual([...tied].reverse());
+    expect((await walk('?includeInactive=true&sort=updated&limit=5')).flat()).toEqual(order);
+  });
+
+  it.each(['name', 'code', 'updated'] as const)('L-2 %s: rows added before, inside and after the boundary, one stopped and one deleted between page 1 and page 2 — no row repeated or skipped', async (sort) => {
+    // Rank r → name K{r}, code C{r}, and an older change for a larger rank, so every sort lists ranks ascending.
+    const rank = (r: number) => r.toFixed(1).padStart(4, '0');
+    const at = (r: number) => ({
+      name: `合成K${rank(r)}`, externalCode: `C${rank(r)}`, updatedAt: new Date(Date.UTC(2026, 10, 30) - Math.round(r * 60_000))
+    });
+    const byRank = new Map<number, Seeded>();
+    for (let r = 1; r <= 20; r += 1) byRank.set(r, await seedAccount(at(r)));
+    const query = `?sort=${sort}&limit=5`;
+    const page1 = await list('admin', query);
+    expect(page1.body.accounts.map((row: any) => row.id)).toEqual([1, 2, 3, 4, 5].map((r) => byRank.get(r)!.id));
+    // Between the reads: a row before the boundary, one inside page 2, one at the end; stop rank 8, delete rank 9.
+    await seedAccount(at(0.5));
+    const inside = await seedAccount(at(7.5));
+    await seedAccount(at(99));
+    await pool.query('update accounts set is_active = false where id = $1', [byRank.get(8)!.id]);
+    await pool.query('update accounts set deleted_at = now() where id = $1', [byRank.get(9)!.id]);
+    const page2 = await list('admin', `${query}&cursor=${page1.body.pagination.nextCursor}`);
+    expect(page2.status).toBe(200);
+    const ids2 = page2.body.accounts.map((row: any) => row.id);
+    // Exactly the rows after page 1's last row in the list as it is now: 6, 7, 7.5, 10, 11.
+    const now = await expected(sort, false);
+    const boundary = now.indexOf(byRank.get(5)!.id);
+    expect(ids2).toEqual(now.slice(boundary + 1, boundary + 6));
+    expect(ids2).toEqual([byRank.get(6)!.id, byRank.get(7)!.id, inside.id, byRank.get(10)!.id, byRank.get(11)!.id]);
+    expect(ids2.some((id: string) => page1.body.accounts.some((row: any) => row.id === id))).toBe(false);
+    // The total is the list as it is now (20 + 3 added − 1 stopped − 1 deleted).
+    expect(page2.body.pagination.total).toBe(21);
+  });
+
+  it('L-2: a page boundary on a row that was deleted afterwards still continues right after it; the cursor carries no address, postal code or telephone', async () => {
+    for (let n = 1; n <= 10; n += 1) await seedAccount({ name: `合成順${String(n).padStart(2, '0')}`, externalCode: n % 3 === 0 ? null : `X-${n}` });
+    for (const sort of ['name', 'code', 'updated'] as const) {
+      const page1 = await list('admin', `?includeInactive=true&sort=${sort}&limit=3`);
+      const edge = page1.body.accounts.at(-1).id as string;
+      const decoded = Buffer.from(page1.body.pagination.nextCursor, 'base64url').toString('utf8');
+      for (const secret of [...Object.values(SECRET), '9876543', '87654321']) expect(decoded, sort).not.toContain(secret);
+      expect(Object.keys(JSON.parse(decoded)).sort(), sort).toEqual(['d', 'f', 'i', 'k', 's', 'v']);
+      const order = await expected(sort);
+      await pool.query('update accounts set deleted_at = now() where id = $1', [edge]);
+      const page2 = await list('admin', `?includeInactive=true&sort=${sort}&limit=3&cursor=${page1.body.pagination.nextCursor}`);
+      expect(page2.body.accounts.map((row: any) => row.id), sort).toEqual(order.slice(3, 6));
+      await pool.query('update accounts set deleted_at = null where id = $1', [edge]);
+    }
+  });
+
+  it('refuses a cursor that is not this read\'s (another order, search or stopped-row choice) or not its shape with 400 INVALID_CURSOR, never 500', async () => {
+    for (let n = 1; n <= 8; n += 1) await seedAccount({ name: `合成検${n}`, externalCode: `K-${n}` });
+    const page = await list('admin', '?includeInactive=true&sort=name&limit=3');
+    const cursor = page.body.pagination.nextCursor as string;
+    const decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+    const forge = (patch: Record<string, unknown>) => Buffer.from(JSON.stringify({ ...decoded, ...patch }), 'utf8').toString('base64url');
+    const refused = [
+      `?includeInactive=true&sort=code&limit=3&cursor=${cursor}`, // another order
+      `?includeInactive=true&sort=name&q=${encodeURIComponent('合成')}&limit=3&cursor=${cursor}`, // another search
+      `?sort=name&limit=3&cursor=${cursor}`, // stopped rows left out
+      '?includeInactive=true&sort=name&cursor=', '?includeInactive=true&sort=name&cursor=!!bad!!', `?includeInactive=true&sort=name&cursor=${'A'.repeat(2001)}`,
+      `?includeInactive=true&sort=name&cursor=${forge({ v: 2 })}`, `?includeInactive=true&sort=name&cursor=${forge({ d: 'x' })}`,
+      `?includeInactive=true&sort=name&cursor=${forge({ s: 'code' })}`, `?includeInactive=true&sort=name&cursor=${forge({ i: 'nope' })}`,
+      `?includeInactive=true&sort=name&cursor=${forge({ k: ['maker', '合成'] })}`, `?includeInactive=true&sort=name&cursor=${forge({ k: ['end_customer'] })}`,
+      `?includeInactive=true&sort=name&cursor=${forge({ k: ['end_customer', 'x'.repeat(201)] })}`, `?includeInactive=true&sort=name&cursor=${forge({ k: ['end_customer', 'a\u0000b'] })}`,
+      `?includeInactive=true&sort=name&cursor=${forge({ k: ["end_customer'; drop table accounts; --", 'x'] })}`, `?includeInactive=true&sort=name&cursor=${forge({ x: 1 })}`,
+      `?includeInactive=true&sort=name&cursor=${Buffer.from('[1]').toString('base64url')}`
+    ];
+    for (const query of refused) {
+      const answer = await list('admin', query);
+      expect(answer.status, query).toBe(400);
+      expect(answer.body.code, query).toBe('INVALID_CURSOR');
+    }
+    // An updated / code cursor with a broken key is refused the same way.
+    const updated = await list('admin', '?includeInactive=true&sort=updated&limit=3');
+    const updatedDecoded = JSON.parse(Buffer.from(updated.body.pagination.nextCursor, 'base64url').toString('utf8'));
+    const badTime = Buffer.from(JSON.stringify({ ...updatedDecoded, k: ['2026-13-40 99:00:00+00'] })).toString('base64url');
+    expect((await list('admin', `?includeInactive=true&sort=updated&limit=3&cursor=${badTime}`)).status).toBe(400);
+    // A same-shape cursor of this read at another position moves the position only.
+    const moved = forge({ k: ['end_customer', '合成検5'] });
+    const answer = await list('admin', `?includeInactive=true&sort=name&limit=100000&cursor=${moved}`);
+    expect(answer.status).toBe(200);
+    expect(answer.body.pagination.limit).toBe(100);
   });
 });
 
 // ---- G7
-const createCustomer = (role: Role | null, body: unknown, idemKey?: string | null, target = app) => call(target, role, 'POST', '/api/partner-accounts', body, idemKey === undefined ? key() : idemKey);
+const createCustomer =(role: Role | null, body: unknown, idemKey?: string | null, target = app) => call(target, role, 'POST', '/api/partner-accounts', body, idemKey === undefined ? key() : idemKey);
 const customerRows = async () => (await pool.query("select id, name, contact_email from accounts where role = 'end_customer' order by created_at, id")).rows;
 const partnerAudits = async () => (await pool.query('select action, entity_type, entity_id, project_id, actor_user_id, before_state, after_state, request_metadata, occurred_at from audit_events order by occurred_at, id')).rows;
 

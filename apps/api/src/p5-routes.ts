@@ -11,6 +11,7 @@ import { getSessionUser, toActor, type AppDatabase } from './auth.js';
 import type { AuditInput } from './p2-routes.js';
 import { normalizeRecipientEmail, postgresCode } from './p2-routes.js';
 import { PROFILE_FIELDS, PROFILE_PARSERS, type ProfileField } from './partner-profile.js';
+import { decodePartnerCursor, encodePartnerCursor, keyOfRow, partnerCursorFingerprint, partnerKeysetFilter, partnerOrder, type PartnerCursor, type PartnerKey } from './partner-cursor.js';
 
 /**
  * P5 R5 (audit44b REMAINING §1, the premise of N4): 取引先の連絡先. The sender
@@ -92,27 +93,32 @@ function parseIdentity(body: Record<string, unknown>): { ok: true; identity: Ide
 
 /**
  * p8 G6 (REMAINING §2, p7-int B5): /partners showed every customer on one screen. With any of
- * `q` / `sort` / `page` / `limit` the list answers one page: `limit` 1–100 (default 20; more is cut to
- * 100), `page` 1–10000, `sort` name (role, name) / code / updated (newest change first), `q` up to 100
- * characters matched as plain text (`%` and `_` are not wildcards) against the name, the code and the
- * contact e-mail. Owner decision: the postal code, address and telephone are the representative's and are
- * never search targets, so a search cannot be used to probe them. Without these keys the answer is the
- * whole list as before (the project-creation picker).
+ * `q` / `sort` / `limit` / `cursor` the list answers one page: `limit` 1–100 (default 20; more is cut to
+ * 100), `sort` name (role, name) / code / updated (newest change first), `q` up to 100 characters matched
+ * as plain text (`%` and `_` are not wildcards) against the name, the code and the contact e-mail. Owner
+ * decision: the postal code, address and telephone are the representative's and are never search targets,
+ * so a search cannot be used to probe them. Without these keys the answer is the whole list as before (the
+ * project-creation picker).
+ *
+ * Fix 1 (review L-2): the pages are a keyset (`cursor`, partner-cursor.ts), no longer OFFSET, so a boundary
+ * does not move when rows are created, stopped or deleted between two reads. The old `page` / `offset`
+ * parameters are refused (400 BAD_REQUEST, field page) rather than silently read as page 1.
  */
 export const PARTNER_PAGE_DEFAULT_LIMIT = 20;
 export const PARTNER_PAGE_MAX_LIMIT = 100;
 export const PARTNER_QUERY_MAX_LENGTH = 100;
-const PARTNER_PAGE_MAX = 10_000;
 export const PARTNER_LIST_SORTS = ['name', 'code', 'updated'] as const;
 type PartnerListSort = (typeof PARTNER_LIST_SORTS)[number];
 type PartnerListQuery =
   | { kind: 'all' }
-  | { kind: 'page'; q: string | null; sort: PartnerListSort; page: number; limit: number }
-  | { kind: 'invalid'; field: 'q' | 'sort' | 'page' | 'limit' };
+  | { kind: 'page'; q: string | null; sort: PartnerListSort; limit: number; cursor: string | null }
+  | { kind: 'invalid'; field: 'q' | 'sort' | 'limit' }
+  | { kind: 'retired'; field: 'page' };
 
 export function parsePartnerListQuery(read: (key: string) => string | undefined): PartnerListQuery {
-  const raw = { q: read('q'), sort: read('sort'), page: read('page'), limit: read('limit') };
-  if (raw.q === undefined && raw.sort === undefined && raw.page === undefined && raw.limit === undefined) return { kind: 'all' };
+  if (read('page') !== undefined || read('offset') !== undefined) return { kind: 'retired', field: 'page' };
+  const raw = { q: read('q'), sort: read('sort'), limit: read('limit'), cursor: read('cursor') };
+  if (raw.q === undefined && raw.sort === undefined && raw.limit === undefined && raw.cursor === undefined) return { kind: 'all' };
   let q: string | null = null;
   if (raw.q !== undefined) {
     const text = raw.q.replace(/\s+/g, ' ').trim();
@@ -122,11 +128,10 @@ export function parsePartnerListQuery(read: (key: string) => string | undefined)
   const sort = raw.sort === undefined || raw.sort === '' ? 'name' : raw.sort;
   if (!(PARTNER_LIST_SORTS as readonly string[]).includes(sort)) return { kind: 'invalid', field: 'sort' };
   const whole = (value: string | undefined, fallback: number) => (value === undefined || value === '' ? fallback : /^[1-9][0-9]{0,5}$/.test(value) ? Number(value) : null);
-  const page = whole(raw.page, 1);
-  if (page === null || page > PARTNER_PAGE_MAX) return { kind: 'invalid', field: 'page' };
   const limit = whole(raw.limit, PARTNER_PAGE_DEFAULT_LIMIT);
   if (limit === null) return { kind: 'invalid', field: 'limit' };
-  return { kind: 'page', q, sort: sort as PartnerListSort, page, limit: Math.min(limit, PARTNER_PAGE_MAX_LIMIT) };
+  // The cursor's own shape is checked against the read's fingerprint by the route (400 INVALID_CURSOR).
+  return { kind: 'page', q, sort: sort as PartnerListSort, limit: Math.min(limit, PARTNER_PAGE_MAX_LIMIT), cursor: raw.cursor ?? null };
 }
 
 export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5RouteDeps): void {
@@ -151,14 +156,27 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
     if (!auth.ok) return auth.response;
     // p8 G6: with any of q / sort / page / limit the list is one page, narrowed and ordered here.
     const paging = parsePartnerListQuery((key) => context.req.query(key));
+    if (paging.kind === 'retired') {
+      return reply(context, { error: ERROR_MESSAGES_JA.BAD_REQUEST, code: 'BAD_REQUEST', field: paging.field }, 400);
+    }
     if (paging.kind === 'invalid') {
       return reply(context, { error: ERROR_MESSAGES_JA.VALIDATION_FAILED, code: 'VALIDATION_FAILED', field: paging.field }, 422);
+    }
+    const includeInactive = context.req.query('includeInactive') === 'true';
+    let cursor: PartnerCursor | null = null;
+    let fingerprint = '';
+    if (paging.kind === 'page') {
+      fingerprint = partnerCursorFingerprint({ q: paging.q, sort: paging.sort, includeInactive });
+      if (paging.cursor !== null) {
+        cursor = decodePartnerCursor(paging.cursor, fingerprint, paging.sort);
+        if (!cursor) return reply(context, { error: ERROR_MESSAGES_JA.INVALID_CURSOR, code: 'INVALID_CURSOR' }, 400);
+      }
     }
     const visible = and(
       inArray(accounts.role, [...PARTNER_ACCOUNT_ROLES]),
       isNull(accounts.deletedAt),
       // The project-creation picker can call this read without the query; /partners asks for stopped rows too.
-      context.req.query('includeInactive') === 'true' ? undefined : eq(accounts.isActive, true)
+      includeInactive ? undefined : eq(accounts.isActive, true)
     );
     // The search reads the name, the code and the contact e-mail only — never the postal code, address or telephone.
     const where = paging.kind === 'page' && paging.q !== null
@@ -168,12 +186,10 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
         sql`${accounts.contactEmail} ILIKE ${`%${escapeLikePattern(paging.q)}%`}`
       ))
       : visible;
-    const order = paging.kind === 'page' && paging.sort === 'code'
-      ? [sql`${accounts.externalCode} asc nulls last`, asc(accounts.name), asc(accounts.id)]
-      : paging.kind === 'page' && paging.sort === 'updated'
-        ? [desc(accounts.updatedAt), desc(accounts.id)]
-        : [asc(accounts.role), asc(accounts.name), asc(accounts.id)];
-    const listQuery = db.select({
+    const sort: PartnerListSort = paging.kind === 'page' ? paging.sort : 'name';
+    // Reading backwards (前へ) walks the reversed order from the key and turns the rows round afterwards.
+    const backwards = cursor?.direction === 'b';
+    const columns = {
       id: accounts.id,
       name: accounts.name,
       role: sql<string>`${accounts.role}::text`,
@@ -183,13 +199,20 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
       address: accounts.address,
       phone: accounts.phone,
       isActive: accounts.isActive,
-      updatedAt: accounts.updatedAt
-    }).from(accounts)
-      .where(where)
-      .orderBy(...order);
-    const rows = paging.kind === 'page'
-      ? await listQuery.limit(paging.limit).offset((paging.page - 1) * paging.limit)
-      : await listQuery;
+      updatedAt: accounts.updatedAt,
+      updatedAtText: sql<string>`${accounts.updatedAt}::text`
+    };
+    const fetched = paging.kind === 'page'
+      ? await db.select(columns).from(accounts)
+        .where(and(where, cursor ? partnerKeysetFilter(cursor.key, cursor.id, cursor.direction) : undefined))
+        .orderBy(...partnerOrder(sort, backwards))
+        // One row more than the page says whether more rows lie in the reading direction.
+        .limit(paging.limit + 1)
+      : await db.select(columns).from(accounts).where(where).orderBy(...partnerOrder(sort, false));
+    const moreAhead = paging.kind === 'page' && fetched.length > paging.limit;
+    const window = moreAhead ? fetched.slice(0, (paging as { limit: number }).limit) : fetched;
+    const keyedRows = backwards ? [...window].reverse() : window;
+    const rows = keyedRows.map(({ updatedAtText: _text, ...row }) => row);
     const rowIds = rows.map((row) => row.id);
     // Which projects name each account (code only), so two 「株式会社…」 can be told apart.
     const used = rows.length === 0 ? [] : await db.select({
@@ -207,11 +230,24 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
       // /partners offers the once-only セブン化学 registration while none exists (stopped or not), whatever page is shown.
       const [seven] = await db.select({ id: accounts.id }).from(accounts)
         .where(and(eq(accounts.role, SEVEN_ROLE), isNull(accounts.deletedAt))).limit(1);
+      // The edges of this page: the key of its first / last row, or — on an empty page — the cursor's own key.
+      const first = keyedRows[0];
+      const last = keyedRows.at(-1);
+      const headKey = first ? { key: keyOfRow(sort, first), id: first.id } : cursor ? { key: cursor.key, id: cursor.id } : null;
+      const tailKey = last ? { key: keyOfRow(sort, last), id: last.id } : cursor ? { key: cursor.key, id: cursor.id } : null;
+      const exists = async (edge: { key: PartnerKey; id: string } | null, direction: 'a' | 'b') => {
+        if (!edge) return false;
+        const [row] = await db.select({ id: accounts.id }).from(accounts)
+          .where(and(where, partnerKeysetFilter(edge.key, edge.id, direction))).limit(1);
+        return row !== undefined;
+      };
+      const hasMore = backwards ? await exists(tailKey, 'a') : moreAhead;
+      const hasPrevious = !cursor ? false : backwards ? moreAhead : await exists(headKey, 'b');
       pageFacts = {
         pagination: {
-          page: paging.page, limit: paging.limit, total,
-          pageCount: Math.max(1, Math.ceil(total / paging.limit)),
-          hasMore: paging.page * paging.limit < total
+          limit: paging.limit, total, hasMore, hasPrevious,
+          nextCursor: hasMore && tailKey ? encodePartnerCursor(fingerprint, tailKey.key, tailKey.id, 'a') : null,
+          previousCursor: hasPrevious && headKey ? encodePartnerCursor(fingerprint, headKey.key, headKey.id, 'b') : null
         },
         sevenRegistered: seven !== undefined
       };

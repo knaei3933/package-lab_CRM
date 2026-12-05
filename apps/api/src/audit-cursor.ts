@@ -18,8 +18,8 @@ import { parseSearchDay } from './search-routes.js';
  */
 export const AUDIT_CURSOR_MAX_LENGTH = 400;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const CURSOR_TIMESTAMP = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:[+-]\d{2}(?::?\d{2})?)$/;
-const CURSOR_ENCODING = /^[A-Za-z0-9_-]+$/;
+export const CURSOR_TIMESTAMP = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:[+-]\d{2}(?::?\d{2})?)$/;
+export const CURSOR_ENCODING = /^[A-Za-z0-9_-]+$/;
 
 export interface AuditCursor {
   occurredAt: string;
@@ -64,7 +64,7 @@ export function decodeAuditCursor(value: string, fingerprint: string): AuditCurs
 }
 
 /** Calendar and clock ranges of `YYYY-MM-DD hh:mm:ss[.ffffff]±hh[:mm]`, years 0001-9999. */
-function isPlausibleTimestamp(value: string): boolean {
+export function isPlausibleTimestamp(value: string): boolean {
   if (!parseSearchDay(value.slice(0, 10))) return false;
   const hour = Number(value.slice(11, 13));
   const minute = Number(value.slice(14, 16));

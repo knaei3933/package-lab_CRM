@@ -44,17 +44,20 @@ export function PartnerContactsScreen({ read, history, showKorean = false }: { r
       <Header />
       {read.kind === 'ok' && (read.page ? !read.page.sevenRegistered : !read.accounts.some((account) => account.role === 'seven')) ? <NewSevenPanel /> : null}
       {read.kind === 'ok' ? <NewCustomerPanel /> : null}
-      {read.kind === 'ok' && read.page ? <PartnerListControls page={read.page} /> : null}
+      {read.kind === 'ok' && read.page ? <PartnerListControls page={read.page} shown={read.accounts.length} /> : null}
       {read.kind === 'error' ? (
         <p className="p1-banner p1-banner--error" role="alert">
           取引先の一覧を読み込めませんでした（{read.error}）。少し待ってから再読み込みしてください。
         </p>
       ) : read.accounts.length === 0 ? (
-        read.page && (read.page.q || read.page.page > 1) ? (
-          <p className="p1-muted" data-partner-empty="filtered">
-            {read.page.total === 0 ? 'この条件に合う取引先はありません。' : 'このページには取引先がありません。'}
-            {' '}<a className="p8-partners-link" href={partnerListHref({ q: '', sort: read.page.sort, page: 1 })}>すべての取引先を見る</a>
-          </p>
+        read.page && (read.page.q || read.page.cursor) ? (
+          <>
+            <p className="p1-muted" data-partner-empty="filtered">
+              {read.page.total === 0 ? 'この条件に合う取引先はありません。' : 'このページには取引先がありません。'}
+              {' '}<a className="p8-partners-link" href={partnerListHref({ q: '', sort: read.page.sort, cursor: null })}>すべての取引先を見る</a>
+            </p>
+            <PartnerPager page={read.page} />
+          </>
         ) : (
           <p className="p1-muted">顧客・セブン化学の取引先がまだありません。</p>
         )
@@ -71,11 +74,9 @@ export function PartnerContactsScreen({ read, history, showKorean = false }: { r
 
 /**
  * p8 G6: search (name, code, contact e-mail — never the address or telephone), order and the count. A plain
- * GET form: works without JavaScript, the state is the URL (q / sort / page only), Back returns to it.
+ * GET form: works without JavaScript, the state is the URL (q / sort / cursor only), Back returns to it.
  */
-function PartnerListControls({ page }: { page: PartnerPageFacts }) {
-  const from = page.total === 0 ? 0 : (page.page - 1) * page.limit + 1;
-  const to = Math.min(page.page * page.limit, page.total);
+function PartnerListControls({ page, shown }: { page: PartnerPageFacts; shown: number }) {
   return (
     <section className="p1-panel p2-maker" aria-labelledby="partner-list-title" data-partner-list="">
       <h2 id="partner-list-title" className="p1-section-title p2-maker-head"><span>取引先の一覧</span></h2>
@@ -93,24 +94,32 @@ function PartnerListControls({ page }: { page: PartnerPageFacts }) {
           </select>
         </label>
         <button type="submit" className="p8-partners-submit">表示する</button>
-        {page.q ? <a className="p8-partners-link" href={partnerListHref({ q: '', sort: page.sort, page: 1 })}>条件を消す</a> : null}
+        {page.q ? <a className="p8-partners-link" href={partnerListHref({ q: '', sort: page.sort, cursor: null })}>条件を消す</a> : null}
       </form>
+      {page.cursorReset ? (
+        <p className="p1-muted" role="status" data-partner-cursor-reset="">ページの指定を読み取れなかったので、最初のページを表示しています。</p>
+      ) : null}
       <p className="p1-muted" data-partner-count={page.total}>
         {page.q ? <>「<span>{page.q}</span>」に合う取引先 </> : <>取引先 </>}
-        {page.total} 件{page.total > 0 ? <>（{from}〜{to} 件めを表示）</> : null}
+        {page.total} 件{page.total > 0 ? <>（このページに {shown} 件）</> : null}
       </p>
     </section>
   );
 }
 
+/** Fix 1 (L-2): 前へ / 次へ follow the API's keyset cursors; 最初へ drops the cursor. No page numbers. */
 function PartnerPager({ page }: { page: PartnerPageFacts }) {
-  if (page.pageCount <= 1 && page.page <= 1) return null;
-  const at = (n: number) => partnerListHref({ q: page.q, sort: page.sort, page: n });
+  if (!page.hasMore && !page.hasPrevious && !page.cursor) return null;
+  const at = (cursor: string | null) => partnerListHref({ q: page.q, sort: page.sort, cursor });
   return (
     <nav className="p8-partners-pager" aria-label="取引先の一覧のページ">
-      {page.page > 1 ? <a className="p8-partners-link" href={at(page.page - 1)} rel="prev">前のページ</a> : <span className="p8-partners-link" aria-disabled="true">前のページ</span>}
-      <span className="p1-figure" aria-current="page">{page.page} / {page.pageCount} ページ</span>
-      {page.hasMore ? <a className="p8-partners-link" href={at(page.page + 1)} rel="next">次のページ</a> : <span className="p8-partners-link" aria-disabled="true">次のページ</span>}
+      {page.cursor ? <a className="p8-partners-link" href={at(null)}>最初へ</a> : <span className="p8-partners-link" aria-disabled="true">最初へ</span>}
+      {page.hasPrevious && page.previousCursor
+        ? <a className="p8-partners-link" href={at(page.previousCursor)} rel="prev">前へ</a>
+        : <span className="p8-partners-link" aria-disabled="true">前へ</span>}
+      {page.hasMore && page.nextCursor
+        ? <a className="p8-partners-link" href={at(page.nextCursor)} rel="next">次へ</a>
+        : <span className="p8-partners-link" aria-disabled="true">次へ</span>}
     </nav>
   );
 }
