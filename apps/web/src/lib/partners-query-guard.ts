@@ -20,15 +20,18 @@ export interface GuardRequest {
 
 type Fetch = (input: string, init: RequestInit) => Promise<Response>;
 
+/** Synchronous: is this /partners with a query of its own (Next's `_rsc` alone does not count)? */
+export function hasPartnersQuery(request: Pick<GuardRequest, 'nextUrl'>): boolean {
+  if (request.nextUrl.pathname.replace(/\/+$/, '') !== PARTNERS_PATH) return false;
+  return [...request.nextUrl.searchParams.keys()].some((key) => key !== '_rsc');
+}
+
 /** The same-origin path to redirect to (always the bare /partners), or null when the request may go on as it is. */
 export async function partnersQueryRedirect(
   request: GuardRequest,
   { apiBaseUrl = process.env.KANEI_API_BASE_URL ?? 'http://127.0.0.1:3081', fetchImpl = fetch as Fetch }: { apiBaseUrl?: string; fetchImpl?: Fetch } = {}
 ): Promise<string | null> {
-  const path = request.nextUrl.pathname.replace(/\/+$/, '');
-  if (path !== PARTNERS_PATH) return null;
-  const keys = [...request.nextUrl.searchParams.keys()].filter((key) => key !== '_rsc');
-  if (keys.length === 0) return null;
+  if (!hasPartnersQuery(request)) return null;
   const token = request.cookies.get(SESSION_COOKIE)?.value;
   if (token) {
     try {

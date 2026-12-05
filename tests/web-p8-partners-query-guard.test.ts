@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { NextRequest } from 'next/server';
+const { NextRequest } = await import('next/server.js');
 
 /**
  * p8/partners-paging fix 1 (review M-1): the middleware decides, before Next renders anything, that /partners keeps
