@@ -57,15 +57,25 @@ jobs:
       # `vitest list` (module top level only: no hook, no database, nothing created), so a file that no longer loads or
       # no longer reads the shared limits fails CI. The admin URL is only checked for its shape, never used: its scheme is
       # put together at run time so the text is not a URL with a password (scripts/secret-scan.mjs).
+      # p8/lows-ui fix 1 (p8-lows-ui-accept Low-1): each file is counted by the FIRST field of a `vitest list` line
+      # (`<file> > <describe> > <test>`), never by its name anywhere in the line — the guard's test names quote
+      # "tests/p7-rehearsal.check.ts", so a substring count passed with the main file dropped from the include. Every
+      # target file must have at least one row; no fixed count (it would break whenever a test is added).
       - name: load the rehearsal checks (vitest list, no database)
         run: |
+          set -euo pipefail
           mkdir -p /tmp/kanei-rh && chmod 0700 /tmp/kanei-rh
           scheme=postgresql
           REHEARSAL_TMPDIR=/tmp/kanei-rh \
           REHEARSAL_ADMIN_DATABASE_URL="${scheme}://kanei:list-only@127.0.0.1:5434/postgres" \
             npx vitest list -c vitest.rehearsal.config.ts > /tmp/kanei-rh/list.txt
-          grep -c 'p7-rehearsal-guard.check.ts' /tmp/kanei-rh/list.txt
-          grep -c 'p7-rehearsal.check.ts' /tmp/kanei-rh/list.txt
+          missing=0
+          for file in tests/p7-rehearsal.check.ts tests/p7-rehearsal-guard.check.ts; do
+            rows=$(awk -F ' > ' -v f="$file" '$1 == f { n++ } END { print n + 0 }' /tmp/kanei-rh/list.txt)
+            echo "$file: $rows rows"
+            if [ "$rows" -lt 1 ]; then echo "::error::$file has no rows in vitest list"; missing=1; fi
+          done
+          exit "$missing"
       # The strace tests of tests/ops-backup-guards.test.ts (no write of the password to any file, seen by the kernel) fail
       # without strace; they trace only their own child, so the runner's usual ptrace setting is enough.
       - name: install strace for the backup strace tests
