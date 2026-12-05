@@ -146,7 +146,7 @@ const ROUTES: RouteEntry[] = [
   ...['approvals', 'deliveries', 'documents', 'evidence', 'maker-po', 'orders'].map((name) => (
     { file: `${name}/page.tsx`, call: (p: (props: never) => unknown) => (p as (a: unknown) => unknown)({ searchParams: q() }), carriesKorean: false, redirects: true }
   )),
-  ...['approvals', 'deliveries', 'documents', 'evidence', 'maker-po', 'new', 'orders'].map((name) => (
+  ...['approvals', 'deliveries', 'documents', 'evidence', 'history', 'maker-po', 'new', 'orders'].map((name) => (
     { file: `p/[project]/${name}/page.tsx`, call: (p: (props: never) => unknown) => (p as (a: unknown) => unknown)({ params: pp(), searchParams: q() }), carriesKorean: false }
   )),
   { file: 'p/[project]/page.tsx', call: (p) => (p as (a: unknown) => unknown)({ params: pp(), searchParams: q() }), carriesKorean: false },

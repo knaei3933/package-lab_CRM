@@ -97,9 +97,13 @@ export async function ProjectOverviewScreen({ projectId, projectCode, projectSta
               <Link className="p1-button p1-button--primary" href={newOrderPath(projectCode)}>新しいフィルム発注</Link>
             ) : null}
           </div>
-          {role !== 'viewer' || isAuditorRole(user.role) ? (
-            <p className="p1-order-links"><Link className="p4w3-target" href={projectPath(projectCode, 'evidence')}>証跡の一覧</Link></p>
-          ) : null}
+          <p className="p1-order-links">
+            {role !== 'viewer' || isAuditorRole(user.role) ? (
+              <><Link className="p4w3-target" href={projectPath(projectCode, 'evidence')}>証跡の一覧</Link>{' ・ '}</>
+            ) : null}
+            {/* p8 G8: every role that reads this project reads its whole history, a page at a time. */}
+            <Link className="p4w3-target" href={projectPath(projectCode, 'history')}>監査の履歴</Link>
+          </p>
           <ProjectOrderList workspace={workspace} projectCode={projectCode} loadFailed={Boolean(workspace.error)} role={user.role} allowLinks={!archived} />
         </section>
 

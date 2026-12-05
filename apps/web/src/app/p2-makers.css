@@ -51,3 +51,7 @@
   .p2-recipient-actions > form { flex: 1 1 100%; }
   .p2-makers button[type='submit'] { width: 100%; min-height: 44px; }
 }
+
+/* p8 G8: the 監査の履歴 page links (/p/{案件}/history) are 44px touch targets. */
+.p8-audit-pager { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4, 16px); margin-top: var(--space-3); }
+.p8-audit-link { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
