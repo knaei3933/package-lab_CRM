@@ -343,7 +343,7 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
     };
     // p8 G7: both audit rows carry the same time, so their ids decide their order in every (occurred_at, id)
     // read; two uuidv7 of one millisecond are random in order, so they are drawn and sorted: creation first.
-    const [createdAuditId, emailAuditId] = [uuidv7(now), uuidv7(now)].sort();
+    const [createdAuditId, emailAuditId] = [uuidv7(now), uuidv7(now)].sort() as [string, string];
     try {
       await db.transaction(async (tx) => {
         const [sameName] = await tx.select({ id: accounts.id }).from(accounts)
