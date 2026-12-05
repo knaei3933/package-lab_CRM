@@ -488,11 +488,12 @@ describe('payment confirmation does not disturb existing order bookkeeping', () 
 
   it('A04b: payment confirmation locks its row for update, not for share', async () => {
     const source = readFileSync(new URL('../apps/api/src/app.ts', import.meta.url), 'utf8');
+    const routeStart = source.indexOf("app.post('/api/film-supply-orders/:orderId/payment-confirmation'");
     const route = source.slice(
-      source.indexOf("app.post('/api/film-supply-orders/:orderId/payment-confirmation'"),
+      routeStart,
       source.indexOf("app.delete('/api/film-supply-orders/:orderId/payment-confirmation'")
     );
-    const transactionStart = source.indexOf('const outcome = await db.transaction', route.indexOf("app.post('/api/film-supply-orders/:orderId/payment-confirmation'"));
+    const transactionStart = source.indexOf('const outcome = await db.transaction', routeStart);
     const transaction = source.slice(transactionStart, source.indexOf("if (String(locked.status) === 'CANCELLED')", transactionStart));
     expect(transaction).toContain('tx.select().from(filmSupplyOrders)');
     expect(transaction).toContain(".where(eq(filmSupplyOrders.id, orderId)).limit(1).for('update')");
