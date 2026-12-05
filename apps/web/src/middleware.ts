@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 import { REQUEST_PATH_HEADER } from './lib/request-path';
 import { LAST_PROJECT_COOKIE, LAST_PROJECT_COOKIE_OPTIONS, parseProjectPath } from './lib/project-route';
-import { hasPartnersQuery, partnersQueryRedirect } from './lib/partners-query-guard';
+import { hasPartnersQuery, partnersQueryRedirect, redirectBaseFor } from './lib/partners-query-guard';
 
 /**
  * P0 R04/R08: hands the root layout the path being drawn (a server layout
@@ -25,10 +25,9 @@ export function middleware(request: NextRequest): NextResponse | Promise<NextRes
 async function guardPartners(request: NextRequest): Promise<NextResponse> {
   const partnersRedirect = await partnersQueryRedirect(request);
   if (!partnersRedirect) return passOn(request);
-  // Next needs an absolute Location; its own URL carries the server's bind host (localhost), so the host the
-  // browser asked for is used — only a plain host[:port] — or the server's own when that is not one.
-  const host = request.headers.get('host') ?? '';
-  const base = /^[A-Za-z0-9.-]+(?::\d{1,5})?$/.test(host) ? `${request.nextUrl.protocol}//${host}` : request.nextUrl.origin;
+  // Next needs an absolute Location. Fix 2 (H-1): the request's Host only when this deployment is known by it
+  // (WEB_ALLOWED_ORIGINS or a local development host), else the server's own origin — see redirectBaseFor.
+  const base = redirectBaseFor(request.headers.get('host'), request.nextUrl);
   const response = NextResponse.redirect(new URL(partnersRedirect, base), 307);
   response.headers.set('cache-control', 'private, no-store');
   return response;

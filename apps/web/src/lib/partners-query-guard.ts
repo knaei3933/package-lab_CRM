@@ -20,6 +20,43 @@ export interface GuardRequest {
 
 type Fetch = (input: string, init: RequestInit) => Promise<Response>;
 
+/**
+ * Fix 2 (re-review Low H-1): the origin the redirect's absolute Location is built on. Next needs an absolute
+ * Location and its own URL carries the server's bind host (localhost), which would drop the session cookie of a
+ * browser that came in on another name — but a request's Host must never be copied into Location as such (a
+ * well-formed foreign Host such as `attacker.example:9443` would become the redirect target). So the Host is
+ * used only when it is one this deployment is known by:
+ * - an origin listed in WEB_ALLOWED_ORIGINS (the same comma-separated list of public origins the login relay
+ *   already trusts, lib/login-relay.ts — read by name here because that module needs node:net, which the
+ *   middleware cannot load); the listed origin itself is used, scheme included;
+ * - a local development host: localhost, 127.0.0.1, [::1], or a name ending in `.localhost`, any port.
+ * Anything else falls back to the server's own origin. With WEB_ALLOWED_ORIGINS unset the behaviour is safe:
+ * only local hosts are kept.
+ */
+export const PUBLIC_ORIGINS_ENV = 'WEB_ALLOWED_ORIGINS';
+const HOST_SHAPE = /^(?:[a-z0-9.-]+|\[::1\])(?::\d{1,5})?$/;
+
+export function redirectBaseFor(
+  hostHeader: string | null,
+  serverUrl: URL,
+  env: Readonly<Record<string, string | undefined>> = process.env
+): string {
+  const host = (hostHeader ?? '').trim().toLowerCase();
+  if (!HOST_SHAPE.test(host)) return serverUrl.origin;
+  for (const listed of (env[PUBLIC_ORIGINS_ENV] ?? '').split(',').map((entry) => entry.trim()).filter(Boolean)) {
+    try {
+      const origin = new URL(listed);
+      if ((origin.protocol === 'https:' || origin.protocol === 'http:') && origin.host.toLowerCase() === host) return origin.origin;
+    } catch {
+      // A malformed entry never matches.
+    }
+  }
+  const hostname = host.startsWith('[') ? host.slice(0, host.indexOf(']') + 1) : host.split(':')[0]!;
+  const local = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]'
+    || (hostname.endsWith('.localhost') && /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.localhost$/.test(hostname));
+  return local ? `${serverUrl.protocol}//${host}` : serverUrl.origin;
+}
+
 /** Synchronous: is this /partners with a query of its own (Next's `_rsc` alone does not count)? */
 export function hasPartnersQuery(request: Pick<GuardRequest, 'nextUrl'>): boolean {
   if (request.nextUrl.pathname.replace(/\/+$/, '') !== PARTNERS_PATH) return false;

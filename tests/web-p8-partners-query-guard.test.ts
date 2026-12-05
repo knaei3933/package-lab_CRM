@@ -70,6 +70,39 @@ describe('middleware (M-1): the 307 itself carries no query and stays on the bro
     expect(response.headers.get('location')).toBe('http://localhost:3152/partners');
   });
 
+  it('fix 2 (H-1): a well-formed foreign Host is never the redirect target — the server\'s own origin is used', async () => {
+    vi.stubGlobal('fetch', me('staff'));
+    for (const host of ['attacker.example:9443', 'attacker.example', 'localhost.attacker.example', 'p8pg.localhost.attacker.example:3152', '10.0.0.5:3152', 'crm.example.jp.attacker.example']) {
+      const response = await middleware(request('/partners?q=x', { host }));
+      expect(response.status, host).toBe(307);
+      expect(new URL(response.headers.get('location')!).host, host).toBe('localhost:3152');
+    }
+  });
+
+  it('fix 2 (H-1): a host listed in WEB_ALLOWED_ORIGINS gets that origin (its own scheme); local development hosts are kept', async () => {
+    vi.stubGlobal('fetch', me('auditor'));
+    vi.stubEnv('WEB_ALLOWED_ORIGINS', ' https://crm.example.jp , not a url, https://second.example.jp:8443');
+    try {
+      expect((await middleware(request('/partners?q=x', { host: 'crm.example.jp' }))).headers.get('location')).toBe('https://crm.example.jp/partners');
+      expect((await middleware(request('/partners?q=x', { host: 'Second.Example.JP:8443' }))).headers.get('location')).toBe('https://second.example.jp:8443/partners');
+      expect((await middleware(request('/partners?q=x', { host: 'crm.example.jp:9443' }))).headers.get('location')).toBe('http://localhost:3152/partners');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    for (const [host, expected] of [['localhost:3152', 'http://localhost:3152/partners'], ['127.0.0.1:3152', 'http://127.0.0.1:3152/partners'], ['[::1]:3152', 'http://[::1]:3152/partners'], ['p8pg.localhost:3152', 'http://p8pg.localhost:3152/partners']] as const) {
+      expect((await middleware(request('/partners?q=x', { host }))).headers.get('location'), host).toBe(expected);
+    }
+  });
+
+  it('fix 2 (H-1): with WEB_ALLOWED_ORIGINS unset, only local hosts are kept (redirectBaseFor)', async () => {
+    const { redirectBaseFor } = await import('../apps/web/src/lib/partners-query-guard.js');
+    const server = new URL('http://localhost:3152/partners?q=x');
+    expect(redirectBaseFor('attacker.example:9443', server, {})).toBe('http://localhost:3152');
+    expect(redirectBaseFor(null, server, {})).toBe('http://localhost:3152');
+    expect(redirectBaseFor('p8pg.localhost:3152', server, {})).toBe('http://p8pg.localhost:3152');
+    expect(redirectBaseFor('crm.example.jp', server, { WEB_ALLOWED_ORIGINS: 'javascript:alert(1)' })).toBe('http://localhost:3152');
+  });
+
   it('the representative passes through (no redirect), as does a non-/partners page', async () => {
     vi.stubGlobal('fetch', me('admin'));
     expect((await middleware(request('/partners?q=x'))).headers.get('location')).toBeNull();
