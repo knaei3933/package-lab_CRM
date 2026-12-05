@@ -5,6 +5,7 @@
  * persisted row.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 import { readFileSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import os from 'node:os';
@@ -16,7 +17,7 @@ import { hasUnsafePostgresText } from '../apps/api/src/input-validation.js';
 import { issueToken, SESSION_COOKIE, sessionTokenHashForRole } from '../apps/api/src/auth.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) {
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) {
   throw new Error('p7-textguard tests require kanei_crm_mvp_test');
 }
 const { db, pool } = createDatabase(databaseUrl);

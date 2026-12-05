@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 import { sql } from 'drizzle-orm';
 import { createDatabase, uuidv7 } from '@kanei/db';
 import { createApp } from '../apps/api/src/app.js';
@@ -10,7 +11,7 @@ import { issueToken, sessionTokenHashForRole } from '../apps/api/src/auth.js';
  * as 校了. The table owns existence and status; the audit rows only add the role-shaped detail of their own window.
  */
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) {
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) {
   throw new Error('p7-queue-workspace tests require kanei_crm_mvp_test');
 }
 const { db, pool } = createDatabase(databaseUrl);

@@ -11,6 +11,7 @@
  * Runs only against kanei_crm_mvp_test (tests/setup.ts).
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 import { amountToken, amountsOrPatterns } from './helpers/amount-token.js';
 import { and, eq, sql } from 'drizzle-orm';
 import { createHash } from 'node:crypto';
@@ -43,7 +44,7 @@ import { IdempotencyStore, roleScopedIdempotencyKey, type IdempotencyBackend } f
 import { withApprovalSnapshot } from './helpers/approval-snapshot.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) {
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) {
   throw new Error('p4-server tests require kanei_crm_mvp_test');
 }
 const { db, pool } = createDatabase(databaseUrl);

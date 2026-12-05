@@ -1,5 +1,6 @@
 import { prerenderToNodeStream } from 'react-dom/static';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 import { sql } from 'drizzle-orm';
 import { accounts, createDatabase, projectAssignments, projects, sessions, users, uuidv7 } from '@kanei/db';
 import { createApp } from '../apps/api/src/app.js';
@@ -13,7 +14,7 @@ import { issueToken, SESSION_COOKIE, sessionTokenHashForRole } from '../apps/api
  * (the audit table is append-only). Real database, real API, the web's own HomeScreen.
  */
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) throw new Error('p7-fix4 tests require kanei_crm_mvp_test');
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) throw new Error('p7-fix4 tests require an isolated kanei_crm_mvp_test database');
 const { db, pool } = createDatabase(databaseUrl);
 
 type Role = 'admin' | 'staff' | 'viewer';

@@ -7,6 +7,7 @@
  *   no value or hash in the audit row, all four roles, no way to change another person's).
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 
 // fix2 N-5: the real hashPassword, counted (the API and this file share the module), so a test can see
 // whether step 2 ran scrypt for a ticket that does not pass.
@@ -26,9 +27,9 @@ import { hashPassword } from '../apps/api/src/password.js';
 import { checkOwnPasswordTicket, issueOwnPasswordTicket } from '../apps/api/src/own-password.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-// The shared test database, or this batch's own scratch database (same schema, ledger 35).
-if (!/@127\.0\.0\.1:5434\/(kanei_crm_mvp_test|kanei_crm_p7seven_20261128)($|\?)/.test(databaseUrl)) {
-  throw new Error('p7-seven tests require kanei_crm_mvp_test (or the p7seven scratch database)');
+// The shared test database, or an explicitly suffixed scratch database (same guard).
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) {
+  throw new Error('p7-seven tests require an isolated kanei_crm_mvp_test database');
 }
 const { db, pool } = createDatabase(databaseUrl);
 

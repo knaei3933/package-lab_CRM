@@ -3,6 +3,7 @@ import { count, eq, inArray } from 'drizzle-orm';
 import { createDatabase } from '@kanei/db';
 import { accounts, projectAssignments, projects, users } from '@kanei/db';
 import { seedCompositeData } from '@kanei/db/seed';
+import { isIsolatedTestDatabaseUrl } from '../setup.js';
 
 /**
  * §5-5 regression: seeding is an operator command that must be safe to run
@@ -11,7 +12,7 @@ import { seedCompositeData } from '@kanei/db/seed';
  */
 
 const databaseUrl = process.env.DATABASE_URL;
-if (!databaseUrl?.includes('/kanei_crm_mvp_test')) {
+if (!databaseUrl || !isIsolatedTestDatabaseUrl(databaseUrl)) {
   throw new Error('Seed idempotency tests require DATABASE_URL to name kanei_crm_mvp_test');
 }
 
@@ -43,7 +44,7 @@ async function seedAssignmentCount(projectId: string) {
 
 describe('composite seed idempotency', () => {
   beforeAll(async () => {
-    expect(process.env.DATABASE_URL).toMatch(/\/kanei_crm_mvp_test(\?|$)/);
+    expect(isIsolatedTestDatabaseUrl(process.env.DATABASE_URL ?? '')).toBe(true);
   });
 
   it('creates seed rows once and reuses the same rows on every rerun', async () => {

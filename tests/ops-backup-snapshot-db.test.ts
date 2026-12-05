@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 
 /**
  * p7/sigterm5 item 1 with the real holder: the snapshot JavaScript, the coproc block and close_snapshot of scripts/backup-kanei.sh
@@ -19,7 +20,7 @@ const repo = process.cwd();
 const LIB = process.env.STOP_TREE_LIB ?? path.join(repo, 'scripts/lib/stop-tree.sh');
 const BACKUP = process.env.BACKUP_SCRIPT ?? path.join(repo, 'scripts/backup-kanei.sh');
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test(\?|$)/.test(databaseUrl)) {
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) {
   throw new Error('the snapshot holder test requires the isolated local database kanei_crm_mvp_test (for its server)');
 }
 const runId = `${process.pid}${Date.now()}`;

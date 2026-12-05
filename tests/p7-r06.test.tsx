@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { prerenderToNodeStream } from 'react-dom/static';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 import { sql } from 'drizzle-orm';
 import {
   accounts, artworkApprovalEvents, artworkRevisions, createDatabase, deliveryConfirmations, documents, documentVersions,
@@ -21,7 +22,7 @@ import { STAFF_VISIBLE_STATE_KEYS, VIEWER_VISIBLE_STATE_KEYS } from '../apps/web
  * callApi and screens.
  */
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) throw new Error('p7-r06 tests require kanei_crm_mvp_test');
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) throw new Error('p7-r06 tests require an isolated kanei_crm_mvp_test database');
 const { db, pool } = createDatabase(databaseUrl);
 const app = createApp({ db });
 

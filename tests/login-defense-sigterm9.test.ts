@@ -44,9 +44,10 @@ import { and, eq, inArray, sql } from 'drizzle-orm';
 import { auditEvents, createDatabase, sessions, users, uuidv7 } from '@kanei/db';
 import { createApp } from '../apps/api/src/app.js';
 import { hashPassword } from '../apps/api/src/password.js';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test($|\?)/.test(databaseUrl)) {
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) {
   throw new Error('login defense tests require kanei_crm_mvp_test');
 }
 

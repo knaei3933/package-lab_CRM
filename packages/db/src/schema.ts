@@ -541,6 +541,7 @@ export const artworkRevisions = pgTable('artwork_revisions', {
   check('artwork_revisions_lot_change_marking_required', sql`${table.changeRequestedOrganization} is null or (${table.lotMarking} is not null and length(btrim(${table.lotMarking})) > 0)`),
   check('artwork_revisions_impact_schedule_not_blank', sql`${table.impactSchedule} is null or length(btrim(${table.impactSchedule})) > 0`),
   check('artwork_revisions_impact_quantity_nonnegative', sql`${table.impactQuantity} is null or ${table.impactQuantity} >= 0`),
+  check('artwork_revisions_impact_amount_nonnegative', sql`${table.impactAmount} is null or ${table.impactAmount} >= 0`),
   check('artwork_revisions_actual_cost_nonnegative', sql`${table.actualCost} is null or ${table.actualCost} >= 0`),
   check('artwork_revisions_printed_change_approval_pair', sql`(${table.printedChangeApprovedAt} is null) = (${table.printedChangeApprovedByUserId} is null)`)
 ]);
