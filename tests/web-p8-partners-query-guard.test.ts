@@ -103,6 +103,35 @@ describe('middleware (M-1): the 307 itself carries no query and stays on the bro
     expect(redirectBaseFor('crm.example.jp', server, { WEB_ALLOWED_ORIGINS: 'javascript:alert(1)' })).toBe('http://localhost:3152');
   });
 
+  it('fix 3 (H-2): in production only WEB_ALLOWED_ORIGINS is kept — no local host becomes the Location; in development the local hosts stay', async () => {
+    const { redirectBaseFor } = await import('../apps/web/src/lib/partners-query-guard.js');
+    const server = new URL('http://10.0.0.9:3000/partners?q=x');
+    const production = { NODE_ENV: 'production', WEB_ALLOWED_ORIGINS: 'https://crm.example.jp' };
+    for (const host of ['evil.localhost:9443', 'localhost:3152', '127.0.0.1:3152', '[::1]:3152', 'p8pg.localhost:3152', 'attacker.example:9443']) {
+      expect(redirectBaseFor(host, server, production), host).toBe('http://10.0.0.9:3000');
+      expect(redirectBaseFor(host, server, { NODE_ENV: 'production' }), `${host} unset`).toBe('http://10.0.0.9:3000');
+    }
+    expect(redirectBaseFor('crm.example.jp', server, production)).toBe('https://crm.example.jp');
+    const development = { NODE_ENV: 'development', WEB_ALLOWED_ORIGINS: 'https://crm.example.jp' };
+    expect(redirectBaseFor('evil.localhost:9443', server, development)).toBe('http://evil.localhost:9443');
+    expect(redirectBaseFor('localhost:3152', server, development)).toBe('http://localhost:3152');
+    expect(redirectBaseFor('crm.example.jp', server, development)).toBe('https://crm.example.jp');
+    expect(redirectBaseFor('attacker.example:9443', server, development)).toBe('http://10.0.0.9:3000');
+  });
+
+  it('fix 3 (H-2): the middleware itself, with NODE_ENV=production, sends a *.localhost Host to the server\'s own origin', async () => {
+    vi.stubGlobal('fetch', me('staff'));
+    vi.stubEnv('NODE_ENV', 'production');
+    try {
+      const response = await middleware(request('/partners?q=x', { host: 'evil.localhost:9443' }));
+      expect(response.headers.get('location')).toBe('http://localhost:3152/partners');
+      const own = await middleware(request('/partners?q=x', { host: 'p8pg.localhost:3152' }));
+      expect(own.headers.get('location')).toBe('http://localhost:3152/partners');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('the representative passes through (no redirect), as does a non-/partners page', async () => {
     vi.stubGlobal('fetch', me('admin'));
     expect((await middleware(request('/partners?q=x'))).headers.get('location')).toBeNull();

@@ -29,9 +29,10 @@ type Fetch = (input: string, init: RequestInit) => Promise<Response>;
  * - an origin listed in WEB_ALLOWED_ORIGINS (the same comma-separated list of public origins the login relay
  *   already trusts, lib/login-relay.ts — read by name here because that module needs node:net, which the
  *   middleware cannot load); the listed origin itself is used, scheme included;
- * - a local development host: localhost, 127.0.0.1, [::1], or a name ending in `.localhost`, any port.
+ * - outside production only (fix 3, H-2): a local development host: localhost, 127.0.0.1, [::1], or a name
+ *   ending in `.localhost`, any port.
  * Anything else falls back to the server's own origin. With WEB_ALLOWED_ORIGINS unset the behaviour is safe:
- * only local hosts are kept.
+ * only local hosts are kept outside production, and in production every Location is the server's own origin.
  */
 export const PUBLIC_ORIGINS_ENV = 'WEB_ALLOWED_ORIGINS';
 const HOST_SHAPE = /^(?:[a-z0-9.-]+|\[::1\])(?::\d{1,5})?$/;
@@ -51,6 +52,10 @@ export function redirectBaseFor(
       // A malformed entry never matches.
     }
   }
+  // Fix 3 (re-review Low H-2): in production only the listed origins above are kept; the local development hosts
+  // (localhost, 127.0.0.1, [::1], *.localhost) are a development convenience and fall back to the server's origin.
+  // `process.env.NODE_ENV` is written out so Next can inline it into the middleware bundle.
+  if ((env.NODE_ENV ?? process.env.NODE_ENV) === 'production') return serverUrl.origin;
   const hostname = host.startsWith('[') ? host.slice(0, host.indexOf(']') + 1) : host.split(':')[0]!;
   const local = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]'
     || (hostname.endsWith('.localhost') && /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.localhost$/.test(hostname));
