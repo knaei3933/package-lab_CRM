@@ -492,7 +492,10 @@ describe('payment confirmation does not disturb existing order bookkeeping', () 
       source.indexOf("app.post('/api/film-supply-orders/:orderId/payment-confirmation'"),
       source.indexOf("app.delete('/api/film-supply-orders/:orderId/payment-confirmation'")
     );
-    expect(route).toContain(".where(eq(filmSupplyOrders.id, orderId)).limit(1).for('update')");
+    const transactionStart = source.indexOf('const outcome = await db.transaction', route.indexOf("app.post('/api/film-supply-orders/:orderId/payment-confirmation'"));
+    const transaction = source.slice(transactionStart, source.indexOf("if (String(locked.status) === 'CANCELLED')", transactionStart));
+    expect(transaction).toContain('tx.select().from(filmSupplyOrders)');
+    expect(transaction).toContain(".where(eq(filmSupplyOrders.id, orderId)).limit(1).for('update')");
     expect(route).not.toContain(".for('share')");
   });
 });
