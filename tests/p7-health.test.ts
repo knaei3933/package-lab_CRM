@@ -57,12 +57,16 @@ describe('API /api/health', () => {
     it('uses the production default 2 second database deadline', async () => {
       const app = createApp({ db: { execute: () => new Promise(() => undefined) } as never, port: 3081 });
       const answer = Promise.resolve(app.request('/api/health')) as Promise<Response>;
-      await vi.advanceTimersByTimeAsync(1_999);
       let settled = false;
       void answer.then(() => { settled = true; }, () => { settled = true; });
+      await vi.advanceTimersByTimeAsync(1_999);
       await vi.advanceTimersByTimeAsync(0);
       expect(settled).toBe(false);
-      const response = await vi.advanceTimersByTimeAsync(1).then(() => answer);
+      await vi.advanceTimersByTimeAsync(1);
+      // Assert the flag itself: a longer default must fail here instead of
+      // leaving the fake-clock answer pending until the 30 second test timeout.
+      expect(settled).toBe(true);
+      const response = await answer;
       expect(response.status).toBe(503);
       expect((await response.json() as { db: string }).db).toBe('down');
     });
