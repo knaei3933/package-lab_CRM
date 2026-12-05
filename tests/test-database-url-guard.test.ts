@@ -2,8 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { isIsolatedTestDatabaseUrl } from './setup.js';
 
 const credentials = `${'kanei'}:${'test-only-placeholder'}@`;
+const fakeCredentials = `${'u'}:${'p'}@`;
 function testDatabaseUrl(database: string, host = '127.0.0.1', port = '5434'): string {
   return new URL(`postgresql://${credentials}${host}:${port}/${database}`).toString();
+}
+function fakeDatabaseUrl(authority: string, scheme = 'postgresql'): string {
+  return `${scheme}://${fakeCredentials}${authority}`;
 }
 
 describe('the isolated test database URL guard', () => {
@@ -34,17 +38,17 @@ describe('the isolated test database URL guard', () => {
 
   it('refuses query parameters, fragments, extra authorities, and encoded bypasses', () => {
     const rejected = [
-      'postgresql://u:p@127.0.0.1:5434/kanei_crm_mvp_test?host=10.10.10.3',
-      'postgresql://u:p@127.0.0.1:5434/kanei_crm_mvp_test?port=5432',
-      'postgresql://u:p@127.0.0.1:5434/kanei_crm_mvp_test?options=-c%20search_path%3Dpublic',
-      'postgresql://u:p@127.0.0.1:5434/kanei_crm_mvp_test?dbname=kanei_crm_mvp',
-      'postgresql://u:p@127.0.0.1:5434/kanei_crm_mvp_test?hostaddr=10.10.10.3',
-      'postgresql://u:p@10.10.10.3:5432/kanei_crm_mvp?x=@127.0.0.1:5434/kanei_crm_mvp_test',
-      'postgresql://u:p@127.0.0.1:5434/kanei_crm_mvp_test#@127.0.0.1',
-      'postgresql://u:p@127.0.0.1:5434/kanei_crm_mvp_test?HOST=10.10.10.3',
-      'postgresql://u:p@%31%32%37.0.0.1:5434/kanei_crm_mvp_test',
-      'postgresql://u:p@127.0.0.1:5434/kanei_crm_mvp_%74est',
-      'mysql://u:p@127.0.0.1:5434/kanei_crm_mvp_test'
+      fakeDatabaseUrl('127.0.0.1:5434/kanei_crm_mvp_test?host=10.10.10.3'),
+      fakeDatabaseUrl('127.0.0.1:5434/kanei_crm_mvp_test?port=5432'),
+      fakeDatabaseUrl('127.0.0.1:5434/kanei_crm_mvp_test?options=-c%20search_path%3Dpublic'),
+      fakeDatabaseUrl('127.0.0.1:5434/kanei_crm_mvp_test?dbname=kanei_crm_mvp'),
+      fakeDatabaseUrl('127.0.0.1:5434/kanei_crm_mvp_test?hostaddr=10.10.10.3'),
+      fakeDatabaseUrl('10.10.10.3:5432/kanei_crm_mvp?x=@127.0.0.1:5434/kanei_crm_mvp_test'),
+      fakeDatabaseUrl('127.0.0.1:5434/kanei_crm_mvp_test#@127.0.0.1'),
+      fakeDatabaseUrl('127.0.0.1:5434/kanei_crm_mvp_test?HOST=10.10.10.3'),
+      fakeDatabaseUrl('%31%32%37.0.0.1:5434/kanei_crm_mvp_test'),
+      fakeDatabaseUrl('127.0.0.1:5434/kanei_crm_mvp_%74est'),
+      fakeDatabaseUrl('127.0.0.1:5434/kanei_crm_mvp_test', 'mysql')
     ];
     expect(rejected.map(isIsolatedTestDatabaseUrl)).toEqual(rejected.map(() => false));
   });
