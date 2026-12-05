@@ -322,12 +322,28 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
     }
     const profile = parseProfile(body, PROFILE_FIELDS);
     if (!profile.ok) return profileInvalid(context, profile.field, profile.message);
+    // p8 G7 (p7-int B7): the contact e-mail can be registered in the same request. Same shape and check as
+    // PATCH …/contact-email; absent, null or blank means none (the creation alone, as before).
+    let contactEmail: string | null = null;
+    const rawEmail = body.contactEmail;
+    if (rawEmail !== undefined && rawEmail !== null && !(typeof rawEmail === 'string' && rawEmail.trim().length === 0)) {
+      const email = normalizeRecipientEmail(rawEmail);
+      if (!email.ok) {
+        return reply(context, { error: 'メールアドレスの形式で入力してください（例: approvals@customer.example.jp）', code: 'PARTNER_CONTACT_EMAIL_INVALID', field: 'contactEmail' }, 422);
+      }
+      // Setting a contact address is its own permission (today both are the representative's).
+      if (!canPerform(toActor(auth.user), 'partner_contact:manage', 'F1').allowed) return reply(context, ceoOnly, 403);
+      contactEmail = email.email;
+    }
     const now = new Date();
     const row = {
-      id: uuidv7(now), name, role: CREATABLE_ROLE, externalCode, contactEmail: null as string | null,
+      id: uuidv7(now), name, role: CREATABLE_ROLE, externalCode, contactEmail,
       postalCode: profile.values.postalCode ?? null, address: profile.values.address ?? null, phone: profile.values.phone ?? null,
       isActive: true, createdAt: now, updatedAt: now
     };
+    // p8 G7: both audit rows carry the same time, so their ids decide their order in every (occurred_at, id)
+    // read; two uuidv7 of one millisecond are random in order, so they are drawn and sorted: creation first.
+    const [createdAuditId, emailAuditId] = [uuidv7(now), uuidv7(now)].sort();
     try {
       await db.transaction(async (tx) => {
         const [sameName] = await tx.select({ id: accounts.id }).from(accounts)
@@ -335,6 +351,7 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
         if (sameName) throw Object.assign(new Error('duplicate'), { code: '23505', field: 'name' });
         await tx.insert(accounts).values(row);
         await recordAuditEvent(tx, {
+          id: createdAuditId,
           projectId: null,
           actorUserId: auth.user.id,
           action: 'PARTNER_ACCOUNT_CREATED',
@@ -344,6 +361,22 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
           occurredAt: now,
           requestMetadata: { operation: 'partner_account:manage' }
         });
+        // p8 G7: the e-mail's own row, exactly as PATCH …/contact-email writes it (unset → the address), in the
+        // same transaction: if either row cannot be written, neither the customer nor its address exists.
+        if (contactEmail !== null) {
+          await recordAuditEvent(tx, {
+            id: emailAuditId,
+            projectId: null,
+            actorUserId: auth.user.id,
+            action: 'PARTNER_CONTACT_EMAIL_UPDATED',
+            entityType: 'account',
+            entityId: row.id,
+            beforeState: { id: row.id, role: row.role, contactEmail: null },
+            afterState: { id: row.id, role: row.role, contactEmail },
+            occurredAt: now,
+            requestMetadata: { operation: 'partner_contact:manage' }
+          });
+        }
       });
     } catch (error) {
       if (postgresCode(error) === '23505') {
@@ -358,7 +391,7 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
       throw error;
     }
     return reply(context, {
-      id: row.id, name, role: row.role, externalCode, contactEmail: null,
+      id: row.id, name, role: row.role, externalCode, contactEmail,
       postalCode: row.postalCode, address: row.address, phone: row.phone, isActive: true, projectCodes: []
     }, 201);
   });

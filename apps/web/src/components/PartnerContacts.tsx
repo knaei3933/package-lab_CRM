@@ -277,11 +277,14 @@ function NewCustomerPanel() {
   return (
     <section className="p1-panel p2-maker" aria-labelledby="partner-new-title" data-partner-new="customer">
       <h2 id="partner-new-title" className="p1-section-title p2-maker-head"><span><Bilingual ja="顧客を追加する" ko="고객 추가" /></span></h2>
-      <p className="p1-muted">新しい顧客（エンドユーザー）を登録します。住所・電話は後から変更できます。登録と変更は監査履歴に残ります。</p>
+      <p className="p1-muted">新しい顧客（エンドユーザー）を登録します。連絡先メールも一緒に登録できます（顧客と連絡先は、どちらも登録されるか、どちらも登録されないかのどちらかです）。住所・電話は後から変更できます。登録と変更は監査履歴に残ります。</p>
       <div className="p2-maker-add">
         <ActionForm action={createPartnerAccountAction} submitLabel="顧客を登録する" submitContext="新しい顧客">
           <TextField name="name" label="顧客の名前" required width={420} autoComplete="off" hint="200 文字まで。同じ名前の顧客は登録できません。" />
           <TextField name="externalCode" label="取引先コード（任意）" width={200} autoComplete="off" spellCheck={false} hint="64 文字まで。" />
+          <TextField name="contactEmail" label="連絡先メールアドレス（任意）" type="email" width={320} autoComplete="off" spellCheck={false}
+            autoCapitalize="none" placeholder="approvals@customer.example.jp"
+            hint="承認メールを送ってくる担当者のアドレス。空のままでも登録でき、あとから一覧で登録できます。" />
           <ProfileFields />
         </ActionForm>
       </div>

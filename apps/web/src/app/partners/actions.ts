@@ -73,19 +73,31 @@ export async function createPartnerAccountAction(_prev: ActionState | null, form
   const postalCode = field(formData, 'postalCode');
   const address = field(formData, 'address');
   const phone = field(formData, 'phone');
+  const contactEmail = field(formData, 'contactEmail');
   if (name.length === 0) return missing('顧客の名前を入力してください。');
   if (codePoints(name) > 200) return missing('顧客の名前は 200 文字までで入力してください。');
   if (externalCode.length > 64) return missing('取引先コードは 64 文字までで入力してください。');
+  if (contactEmail.length > 0 && !isContactEmail(contactEmail)) return missing('連絡先はメールアドレスの形式で入力してください（例: approvals@customer.example.jp）。顧客も登録していません。');
   const problem = profileProblem(postalCode, address, phone);
   if (problem) return missing(problem);
   const result = await callApi('/api/partner-accounts', {
     method: 'POST',
-    body: { name, externalCode: externalCode || null, postalCode: postalCode || null, address: address || null, phone: phone || null },
+    // p8 G7: one request — the API creates the customer and its contact e-mail in one transaction (both or neither).
+    body: {
+      name, externalCode: externalCode || null, postalCode: postalCode || null, address: address || null, phone: phone || null,
+      ...(contactEmail ? { contactEmail } : {})
+    },
     idempotencyKey: idempotencyKeyOf(formData)
   });
   if (result.ok) {
     revalidatePath('/partners');
-    return { ok: true, message: `顧客「${name}」を登録しました。連絡先メールは下の一覧で登録できます。`, changedId: recordIdOf(result.data) };
+    return {
+      ok: true,
+      message: contactEmail
+        ? `顧客「${name}」と連絡先 ${contactEmail.toLowerCase()} を登録しました。これからの承認メールの差出人はこのドメインと照合します。`
+        : `顧客「${name}」を登録しました。連絡先メールは下の一覧で登録できます。`,
+      changedId: recordIdOf(result.data)
+    };
   }
   if (refreshesListOn(result.code)) revalidatePath('/partners');
   return refusalState(result);
