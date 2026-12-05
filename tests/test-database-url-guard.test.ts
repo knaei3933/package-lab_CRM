@@ -14,11 +14,22 @@ describe('the isolated test database URL guard', () => {
   it('accepts only the shared base name on the fixed host and port', () => {
     const accepted = [
       testDatabaseUrl('kanei_crm_mvp_test'),
+      testDatabaseUrl(`kanei_crm_mvp_test_${'a'.repeat(21)}`),
+      testDatabaseUrl(`kanei_crm_mvp_test_${'a'.repeat(40)}`),
+      fakeDatabaseUrl('127.0.0.1:5434/kanei_crm_mvp_test', 'postgres'),
       testDatabaseUrl('kanei_crm_mvp_test?application_name=test'),
       testDatabaseUrl('kanei_crm_mvp_test_p7impact?application_name=test'),
       testDatabaseUrl('kanei_crm_mvp_test_a_0?application_name=test')
     ];
-    expect(accepted.map(isIsolatedTestDatabaseUrl)).toEqual([true, true, true, true]);
+    expect(accepted.map(isIsolatedTestDatabaseUrl)).toEqual([
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]);
   });
 
   it('refuses demo names, bad suffixes, and other hosts or ports', () => {
@@ -39,6 +50,9 @@ describe('the isolated test database URL guard', () => {
   it('refuses query parameters, fragments, extra authorities, and encoded bypasses', () => {
     const rejected = [
       fakeDatabaseUrl('127.0.0.1:5434/kanei_crm_mvp_test?host=10.10.10.3'),
+      fakeDatabaseUrl('/kanei_crm_mvp_test'),
+      fakeDatabaseUrl('127.0.0.1/kanei_crm_mvp_test'),
+      fakeDatabaseUrl(':5434/kanei_crm_mvp_test'),
       fakeDatabaseUrl('127.0.0.1:5434/kanei_crm_mvp_test?port=5432'),
       fakeDatabaseUrl('127.0.0.1:5434/kanei_crm_mvp_test?options=-c%20search_path%3Dpublic'),
       fakeDatabaseUrl('127.0.0.1:5434/kanei_crm_mvp_test?dbname=kanei_crm_mvp'),
