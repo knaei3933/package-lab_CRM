@@ -14,6 +14,7 @@ import { registerUserRoutes } from './user-routes.js';
 import { registerExportRoutes } from './export-routes.js';
 import { registerSearchRoutes } from './search-routes.js';
 import { registerRecordsRoutes } from './records-routes.js';
+import { auditCursorFingerprint, decodeAuditCursor, encodeAuditCursor, type AuditCursor } from './audit-cursor.js';
 import { decimalPlaces, hasMalformedUuidInput, hasUnsafePostgresText } from './input-validation.js';
 import {
   buildMakerPoSnapshot,
@@ -4227,8 +4228,27 @@ export function createApp({
       : [];
     const excludeFilter = excludedActionNames.length > 0 ? notInArray(auditEvents.action, excludedActionNames) : undefined;
     const newestFirst = query.order === 'desc';
+    // p8 G8: `cursor` continues after the last row of the previous page (keyset on occurred_at, id; see audit-cursor.ts).
+    const cursorFingerprint = auditCursorFingerprint({
+      projectId,
+      entityType: entityTypeFilter ? query.entityType! : null,
+      entityId: entityIdFilter ? query.entityId! : null,
+      actions: actionNames,
+      excludedActions: excludedActionNames,
+      newestFirst
+    });
+    let cursor: AuditCursor | null = null;
+    if (typeof query.cursor === 'string') {
+      cursor = decodeAuditCursor(query.cursor, cursorFingerprint);
+      if (!cursor) return context.json({ error: ERROR_MESSAGES_JA.INVALID_CURSOR!, code: 'INVALID_CURSOR' }, 400);
+    }
+    const cursorFilter = cursor
+      ? (newestFirst
+        ? sql`(${auditEvents.occurredAt}, ${auditEvents.id}) < (${cursor.occurredAt}::timestamptz, ${cursor.id}::uuid)`
+        : sql`(${auditEvents.occurredAt}, ${auditEvents.id}) > (${cursor.occurredAt}::timestamptz, ${cursor.id}::uuid)`)
+      : undefined;
 
-    const rows = await db.select({
+    const fetched = await db.select({
       id: auditEvents.id,
       action: auditEvents.action,
       entityType: auditEvents.entityType,
@@ -4239,7 +4259,8 @@ export function createApp({
       requestMetadata: auditEvents.requestMetadata,
       actorId: users.id,
       actorDisplayName: users.displayName,
-      actorRole: users.role
+      actorRole: users.role,
+      cursorOccurredAt: sql<string>`${auditEvents.occurredAt}::text`
     }).from(auditEvents)
       .leftJoin(users, eq(users.id, auditEvents.actorUserId))
       .where(and(
@@ -4260,9 +4281,14 @@ export function createApp({
               )
             )
           : eq(auditEvents.projectId, projectId),
-        entityTypeFilter, entityIdFilter, actionFilter, excludeFilter))
+        entityTypeFilter, entityIdFilter, actionFilter, excludeFilter, cursorFilter))
       .orderBy(...(newestFirst ? [desc(auditEvents.occurredAt), desc(auditEvents.id)] : [auditEvents.occurredAt, auditEvents.id]))
-      .limit(limit);
+      // One row more than the page tells whether a next page exists.
+      .limit(limit + 1);
+    const hasMore = fetched.length > limit;
+    const rows = hasMore ? fetched.slice(0, limit) : fetched;
+    const lastRow = rows.at(-1);
+    const nextCursor = hasMore && lastRow ? encodeAuditCursor(cursorFingerprint, lastRow.cursorOccurredAt, lastRow.id) : null;
 
     // M7 security fix S3: the rows are append-only and stay exactly as they were
     // written; only this answer is narrowed to what the caller's role may read.
@@ -4288,7 +4314,8 @@ export function createApp({
     return context.json({
       projectId,
       count: selectedRows.length,
-      events: views.map((view) => (basis.has(view.id) ? { ...view, basis: basis.get(view.id)! } : view))
+      events: views.map((view) => (basis.has(view.id) ? { ...view, basis: basis.get(view.id)! } : view)),
+      pagination: { hasMore, nextCursor }
     });
   });
 

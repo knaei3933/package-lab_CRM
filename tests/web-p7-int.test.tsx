@@ -105,7 +105,7 @@ describe('P7 /partners screen', () => {
     expect(html).toContain('value="100-0005"');
     // p7/seven: this list has no セブン化学, so its registration comes first.
     expect(submitLabels(html)).toEqual([
-      'セブン化学を登録する', '顧客を登録する', '連絡先を登録する', '住所・電話を保存する', '名前・コードを保存する', '使用停止にする',
+      'セブン化学を登録する', '顧客を登録する', '表示する', '連絡先を登録する', '住所・電話を保存する', '名前・コードを保存する', '使用停止にする',
       '連絡先を登録する', '住所・電話を保存する', '名前・コードを保存する', '使用停止にする'
     ]);
     expect(HANGUL.test(html)).toBe(false);
@@ -124,7 +124,8 @@ describe('P7 /partners screen', () => {
   it('a stopped customer is present for /partners with the tag and restart action, while the default selectable read omits it', async () => {
     callApi.mockResolvedValue(ok({ accounts: [account({ isActive: false, openProjectCount: 1 })] }));
     const html = render(await partnersPage.default());
-    expect(callApi).toHaveBeenCalledWith('/api/partner-accounts?includeInactive=true');
+    // p8 G6: /partners reads one page (stopped rows included), ordered and cut by the API.
+    expect(callApi).toHaveBeenCalledWith('/api/partner-accounts?includeInactive=true&sort=name&limit=20');
     expect(visibleText(html)).toContain('使用停止');
     expect(visibleText(html)).not.toContain('終わっていない案件が1件あるため、使用停止にはできません。');
     expect(visibleText(html)).toContain('使用停止中です。新しい案件の顧客には選べません。');

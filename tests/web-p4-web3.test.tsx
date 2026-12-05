@@ -610,7 +610,8 @@ describe('web2a L-3: the progress rows\' order links and 「完了した発注�
 describe('web2a L-3: the overview\'s 「証跡の一覧」 link is a 44px target too (live w06 measured it at 24px)', () => {
   it('on the real overview screen', async () => {
     const html = await overview('staff');
-    expect(html).toMatch(/<p class="p1-order-links"><a class="p4w3-target" href="\/p\/PRJ-1\/evidence">証跡の一覧<\/a><\/p>/);
+    // p8 G8: the same paragraph also links the project's 監査の履歴 (both 44px targets).
+    expect(html).toMatch(/<p class="p1-order-links"><a class="p4w3-target" href="\/p\/PRJ-1\/evidence">証跡の一覧<\/a>(<!-- -->)? ・ (<!-- -->)?<a class="p4w3-target" href="\/p\/PRJ-1\/history">監査の履歴<\/a><\/p>/);
   });
 });
 

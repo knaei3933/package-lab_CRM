@@ -25,8 +25,28 @@ export interface PartnerAccountView {
   openProjectCount: number;
 }
 
+/**
+ * p8 G6: one page of /partners (the API narrows, orders and cuts; at most 100 rows a page). Fix 1 (L-2): the
+ * pages are a keyset — 次へ / 前へ carry the API's cursors, there is no page number.
+ */
+export interface PartnerPageFacts {
+  q: string;
+  sort: PartnerListSort;
+  /** The cursor this page was read with (null on the first page). */
+  cursor: string | null;
+  limit: number;
+  total: number;
+  hasMore: boolean;
+  hasPrevious: boolean;
+  nextCursor: string | null;
+  previousCursor: string | null;
+  /** The URL's cursor was refused (another search or order, or broken): the first page is shown instead. */
+  cursorReset: boolean;
+  sevenRegistered: boolean;
+}
+
 export type PartnerAccountsRead =
-  | { kind: 'ok'; accounts: PartnerAccountView[] }
+  | { kind: 'ok'; accounts: PartnerAccountView[]; page?: PartnerPageFacts }
   | { kind: 'forbidden' }
   | { kind: 'error'; error: string };
 
@@ -68,6 +88,96 @@ export async function loadPartnerAccounts(includeInactive = false): Promise<Part
     const accounts = Array.isArray(result.data?.accounts) ? result.data.accounts : null;
     if (!accounts) return { kind: 'error', error: '取引先の一覧の形式を読み取れませんでした' };
     return { kind: 'ok', accounts: accounts.map(partnerAccountOf).filter((account): account is PartnerAccountView => account !== null) };
+  } catch {
+    return { kind: 'error', error: '取引先の一覧を取得できませんでした' };
+  }
+}
+
+export const PARTNER_LIST_SORTS = ['name', 'code', 'updated'] as const;
+export type PartnerListSort = (typeof PARTNER_LIST_SORTS)[number];
+export const PARTNER_SORT_LABELS: Readonly<Record<PartnerListSort, string>> = {
+  name: '種類・名前の順',
+  code: '取引先コードの順',
+  updated: '変更の新しい順'
+};
+export const PARTNER_PAGE_SIZE = 20;
+const PARTNER_QUERY_MAX = 100;
+
+export interface PartnerListRequest {
+  q: string;
+  sort: PartnerListSort;
+  /** The API's page cursor (次へ / 前へ), or null for the first page. */
+  cursor: string | null;
+}
+
+const first = (value: string | string[] | undefined): string => (Array.isArray(value) ? value[0] ?? '' : value ?? '');
+/** The shape the API issues (base64url, ≤ 2000); anything else is never sent. */
+const CURSOR = /^[A-Za-z0-9_-]{1,2000}$/;
+
+/**
+ * The /partners URL's q / sort / cursor, made safe to send (the API checks again). Unknown keys are dropped;
+ * fix 1: a `page` from an older link is ignored (the first page is shown).
+ */
+export function partnerListRequestOf(params: Record<string, string | string[] | undefined>): PartnerListRequest {
+  const q = [...first(params.q).replace(/[\p{Cc}\p{Cf}]/gu, '').replace(/\s+/g, ' ').trim()].slice(0, PARTNER_QUERY_MAX).join('');
+  const rawSort = first(params.sort);
+  const sort = (PARTNER_LIST_SORTS as readonly string[]).includes(rawSort) ? rawSort as PartnerListSort : 'name';
+  const rawCursor = first(params.cursor);
+  return { q, sort, cursor: CURSOR.test(rawCursor) ? rawCursor : null };
+}
+
+/** The /partners link of one list state (only q / sort / cursor; the defaults are left out). */
+export function partnerListHref(request: PartnerListRequest): string {
+  const search = new URLSearchParams();
+  if (request.q) search.set('q', request.q);
+  if (request.sort !== 'name') search.set('sort', request.sort);
+  if (request.cursor) search.set('cursor', request.cursor);
+  const text = search.toString();
+  return text ? `/partners?${text}` : '/partners';
+}
+
+const wholeNumber = (value: unknown, fallback: number) => (typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : fallback);
+const cursorOf = (value: unknown): string | null => (typeof value === 'string' && CURSOR.test(value) ? value : null);
+
+export async function loadPartnerAccountsPage(request: PartnerListRequest): Promise<PartnerAccountsRead> {
+  try {
+    const read = (cursor: string | null) => {
+      const search = new URLSearchParams({ includeInactive: 'true', sort: request.sort, limit: String(PARTNER_PAGE_SIZE) });
+      if (request.q) search.set('q', request.q);
+      if (cursor) search.set('cursor', cursor);
+      return callApi<{ accounts?: unknown; pagination?: Record<string, unknown>; sevenRegistered?: unknown }>(`/api/partner-accounts?${search.toString()}`);
+    };
+    let result = await read(request.cursor);
+    // A cursor of another search / order (an edited URL) is refused by the API: show the first page and say so.
+    const cursorReset = request.cursor !== null && !result.ok && result.code === 'INVALID_CURSOR';
+    if (cursorReset) result = await read(null);
+    if (result.status === 403) return { kind: 'forbidden' };
+    if (!result.ok) return { kind: 'error', error: result.error ?? '取引先の一覧を取得できませんでした' };
+    const accounts = Array.isArray(result.data?.accounts) ? result.data.accounts : null;
+    if (!accounts) return { kind: 'error', error: '取引先の一覧の形式を読み取れませんでした' };
+    // An answer without page facts (an older API) is read as one page of what it holds.
+    const pagination = typeof result.data?.pagination === 'object' && result.data.pagination !== null ? result.data.pagination : {};
+    const total = wholeNumber(pagination.total, accounts.length);
+    const rows = accounts.map(partnerAccountOf).filter((account): account is PartnerAccountView => account !== null);
+    return {
+      kind: 'ok',
+      accounts: rows,
+      page: {
+        q: request.q, sort: request.sort,
+        cursor: cursorReset ? null : request.cursor,
+        limit: wholeNumber(pagination.limit, PARTNER_PAGE_SIZE),
+        total,
+        hasMore: pagination.hasMore === true,
+        hasPrevious: pagination.hasPrevious === true,
+        nextCursor: cursorOf(pagination.nextCursor),
+        previousCursor: cursorOf(pagination.previousCursor),
+        cursorReset,
+        // The API says whether any セブン化学 exists beyond this page; an answer without it is read from its rows.
+        sevenRegistered: typeof result.data?.sevenRegistered === 'boolean'
+          ? result.data.sevenRegistered
+          : rows.some((account) => account.role === 'seven')
+      }
+    };
   } catch {
     return { kind: 'error', error: '取引先の一覧を取得できませんでした' };
   }
