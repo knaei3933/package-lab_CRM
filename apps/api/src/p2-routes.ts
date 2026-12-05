@@ -535,11 +535,12 @@ export function registerP2Routes(app: Hono<any>, { db, recordAuditEvent }: P2Rou
     });
     if (!outcome) return context.json({ error: '製造先が見つかりません', code: 'MAKER_ACCOUNT_NOT_FOUND' }, 404, makerNoStore);
     if ('duplicate' in outcome) {
-      return context.json({ error: '同じ名前のメーカーがすでに登録されています。一覧で確認してください', code: 'MAKER_ACCOUNT_DUPLICATE', field: 'name' }, 409, makerNoStore);
+      return context.json({ error: '同じ名前のメーカーがすでにあります（一覧に出ない、削除したメーカーもふくみます）。別の名前にしてください', code: 'MAKER_ACCOUNT_DUPLICATE', field: 'name' }, 409, makerNoStore);
     }
+    // p8/lows-ui (p7-maker-accept1 L-2): the customer route's shape — role and changedFields added (fields only added).
     return context.json({
-      id: outcome.account.id, name: outcome.account.name, externalCode: outcome.account.externalCode,
-      isActive: outcome.account.isActive, changed: outcome.changed
+      id: outcome.account.id, name: outcome.account.name, role: 'maker', externalCode: outcome.account.externalCode,
+      isActive: outcome.account.isActive, changed: outcome.changed, changedFields: outcome.changed ? ['name'] : []
     }, 200, makerNoStore);
   });
 
@@ -598,8 +599,9 @@ export function registerP2Routes(app: Hono<any>, { db, recordAuditEvent }: P2Rou
         code: 'MAKER_HAS_OPEN_PROJECTS'
       }, 409, makerNoStore);
     }
+    // p8/lows-ui (p7-maker-accept1 L-2): role added like the customer route; externalCode is kept (adding only).
     return context.json({
-      id: outcome.account.id, name: outcome.account.name, externalCode: outcome.account.externalCode,
+      id: outcome.account.id, name: outcome.account.name, role: 'maker', externalCode: outcome.account.externalCode,
       isActive: outcome.account.isActive, changed: outcome.changed
     }, 200, makerNoStore);
   });

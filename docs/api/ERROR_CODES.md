@@ -393,7 +393,7 @@ Web はこの `code` で辞書を引いてください。表にないコード�
 | `SEVEN_PO_AMOUNT_ADMIN_ONLY` | 403 | セブン化学発注書の金額は代表者だけが入力できます | P2 R30: 担当者・閲覧・監査は金額を読まないので書かない。数量だけ送る |
 | `MAKER_ACCOUNT_INVALID` | 422 | 製造先の名前（200 文字まで）を入力してください。取引先コードは 64 文字までです | P2 R33: POST /api/maker-accounts（代表者のみ） |
 | `MAKER_ACCOUNT_NOT_FOUND` | 404 | 製造先が見つかりません | P2 R33: 製造先（取引先 役割 maker）が無い・無効 |
-| `MAKER_ACCOUNT_DUPLICATE` | 409 | 同じ名前のメーカーがすでに登録されています。一覧で確認してください | P7 maker lifecycle: `PATCH /api/maker-accounts/:accountId/identity` で、同じ名前（`name`）のメーカーがすでにある。`field` は `name` |
+| `MAKER_ACCOUNT_DUPLICATE` | 409 | 同じ名前のメーカーがすでにあります（一覧に出ない、削除したメーカーもふくみます）。別の名前にしてください | P7 maker lifecycle: `PATCH /api/maker-accounts/:accountId/identity` で、同じ名前（`name`）のメーカーがすでにある。削除済み（一覧に出ない）のメーカーも数える（DB の一意 `accounts_active_role_name_unique` が削除済みの行もふくむため）。`field` は `name` |
 | `MAKER_HAS_OPEN_PROJECTS` | 409 | 終わっていない案件があるため、このメーカーを使用停止にできません | P7 maker lifecycle: `PATCH /api/maker-accounts/:accountId/activation` で `isActive=false` のとき、対象メーカーの削除されていない `DRAFT` か `ACTIVE` の案件がある。`ARCHIVED` と論理削除された案件は数えない |
 | `MAKER_RECIPIENT_ADDRESS_INVALID` | 422 | 宛先の表示名は 100 文字まで、既定・使用中は「はい」か「いいえ」で指定してください | P2 R33: 宛先の登録・変更（代表者のみ）。メール形式の誤りは既存 `RECIPIENT_ADDRESS_REQUIRED` / `RECIPIENT_ADDRESS_INVALID`、重複は 409 `DUPLICATE`（`field: email`） |
 | `MAKER_RECIPIENT_ADDRESS_NOT_FOUND` | 404 | 宛先が見つかりません | P2 R33 |
