@@ -9,6 +9,7 @@
  *   skipped at a page boundary (ties, 1 µs apart, rows written between pages), cursor bound to its read.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 import { sql } from 'drizzle-orm';
 import { mkdtemp } from 'node:fs/promises';
 import os from 'node:os';
@@ -19,7 +20,7 @@ import { issueToken, SESSION_COOKIE, sessionTokenHashForRole } from '../apps/api
 import { hashPassword } from '../apps/api/src/password.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test(?:_[a-z0-9_]{1,40})?($|\?)/.test(databaseUrl)) throw new Error('p8 partners-paging tests require an isolated kanei_crm_mvp_test database');
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) throw new Error('p8 partners-paging tests require an isolated kanei_crm_mvp_test database');
 const { db, pool } = createDatabase(databaseUrl);
 
 const ROLES = ['admin', 'staff', 'viewer', 'auditor'] as const;

@@ -15,7 +15,7 @@
 | 確かめること | どこを見れば通ったと分かるか |
 | --- | --- |
 | あて先の DB 名・ホスト・ポートが本番のものとして確定している | 書いた紙（またはチケット）と、次の段のコマンドが標準エラーに出す `あて先 host=… port=… database=…` が一致する |
-| 移行がこのビルドの数だけ入っている | `drizzle.__drizzle_migrations` の行数がこのビルドの `packages/db/drizzle/*.sql` の数と同じ（このビルドは 35） |
+| 移行がこのビルドの数だけ入っている | `drizzle.__drizzle_migrations` の行数がこのビルドの `packages/db/drizzle/*.sql` の数と同じ（`ls packages/db/drizzle/*.sql | wc -l` の数） |
 | `PG` で始まる環境変数がない | `env \| grep -c '^PG'` が 0 |
 | 端末の録画・ログ取りが止まっている | `docs/operations/BOOTSTRAP_ADMIN.md`「出たパスワードのあつかい」 |
 

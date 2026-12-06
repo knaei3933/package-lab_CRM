@@ -7,6 +7,7 @@
  * Real database (kanei_crm_mvp_test, tests/setup.ts); no mock stands in for the API or the database.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 import { sql } from 'drizzle-orm';
 import { mkdtemp } from 'node:fs/promises';
 import os from 'node:os';
@@ -18,7 +19,7 @@ import { ERROR_MESSAGES_JA } from '../apps/api/src/error-codes.js';
 import { ERROR_DICTIONARY } from '../apps/web/src/lib/error-dictionary-data.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test(?:_[a-z0-9_]{1,40})?($|\?)/.test(databaseUrl)) throw new Error('p8-maker-lows tests require an isolated kanei_crm_mvp_test database');
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) throw new Error('p8-maker-lows tests require an isolated kanei_crm_mvp_test database');
 const { db, pool } = createDatabase(databaseUrl);
 
 const adminId = uuidv7();

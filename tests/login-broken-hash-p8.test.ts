@@ -14,6 +14,7 @@
  * Every assertion compares statuses, counts, booleans or names; no stored value, cookie or hash reaches a test log.
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { isIsolatedTestDatabaseUrl } from './setup.js';
 
 const control = vi.hoisted(() => ({ forceTrue: false, scrypt: 0 }));
 
@@ -41,7 +42,7 @@ import { createApp, UNKNOWN_ACCOUNT_PASSWORD_HASH } from '../apps/api/src/app.js
 import { hashPassword } from '../apps/api/src/password.js';
 
 const databaseUrl = process.env.DATABASE_URL!;
-if (!/@127\.0\.0\.1:5434\/kanei_crm_mvp_test(?:_[a-z0-9_]{1,40})?($|\?)/.test(databaseUrl)) {
+if (!isIsolatedTestDatabaseUrl(databaseUrl)) {
   throw new Error('login broken-hash tests require an isolated kanei_crm_mvp_test database');
 }
 
