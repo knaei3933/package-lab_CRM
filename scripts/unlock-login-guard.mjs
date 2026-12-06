@@ -22,8 +22,11 @@ if (url === undefined || url.length === 0) {
   console.error('DATABASE_URL is required');
   process.exit(2);
 }
-const dbPath = decodeURIComponent(new URL(url).pathname);
-if (process.env.ALLOW_PRODUCTION_LOGIN_UNLOCK !== '1' && dbPath !== '/kanei_crm_mvp_test') {
+const parsedUrl = new URL(url);
+const dbPath = decodeURIComponent(parsedUrl.pathname);
+const isolatedTestDb = parsedUrl.hostname === '127.0.0.1' && parsedUrl.port === '5434' &&
+  /^\/kanei_crm_mvp_test(?:_[a-z0-9_]{1,40})?$/.test(dbPath);
+if (process.env.ALLOW_PRODUCTION_LOGIN_UNLOCK !== '1' && !isolatedTestDb) {
   console.error('refusing non-test unlock: set ALLOW_PRODUCTION_LOGIN_UNLOCK exactly to 1 only with representative approval');
   process.exit(2);
 }
