@@ -64,7 +64,7 @@ async function login(username: string, password: string) {
 
 const createUser = (username: string) => send('POST', '/api/users', { username, displayName: '合成利用者P8CI', role: 'staff' }, { key: false });
 
-async function pgError(promise: Promise<unknown>): Promise<{ code?: string; constraint?: string }> {
+async function pgError(promise: Promise<unknown>): Promise<{ code?: string | undefined; constraint?: string | undefined }> {
   try {
     await promise;
   } catch (error) {
@@ -206,13 +206,13 @@ describe('Q5: a partner name is one name per role whatever its full-width / half
     expect(own.status, own.text).toBe(200);
   });
 
-  it('maker create and rename refuse a width-only twin with 409 MAKER_ACCOUNT_DUPLICATE', async () => {
+  it('maker create refuses a width-only twin with 409 DUPLICATE on name (the create code) and rename with 409 MAKER_ACCOUNT_DUPLICATE', async () => {
     const t = tag();
     const first = await maker(`合成メーカーK${t}`);
     expect(first.status, first.text).toBe(201);
     const refused = await maker(`合成メーカーＫ${t}`);
     expect(refused.status, refused.text).toBe(409);
-    expect(refused.body).toEqual({ error: ERROR_MESSAGES_JA.MAKER_ACCOUNT_DUPLICATE, code: 'MAKER_ACCOUNT_DUPLICATE', field: 'name' });
+    expect(refused.body).toEqual({ error: ERROR_MESSAGES_JA.MAKER_ACCOUNT_DUPLICATE, code: 'DUPLICATE', field: 'name' });
     const other = await maker(`合成メーカーL${t}`);
     expect(other.status).toBe(201);
     const rename = await send('PATCH', `/api/maker-accounts/${other.body.id}/identity`, { name: `合成メーカーＫ${t}` });

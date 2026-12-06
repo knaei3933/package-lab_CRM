@@ -480,7 +480,8 @@ export function registerP2Routes(app: Hono<any>, { db, recordAuditEvent }: P2Rou
       throw error;
     });
     if (!created) {
-      return context.json({ error: MAKER_NAME_DUPLICATE_MESSAGE, code: 'MAKER_ACCOUNT_DUPLICATE', field: 'name' }, 409);
+      // The create's code stays DUPLICATE (the makers screen words it itself); the sentence names the width rule.
+      return context.json({ error: MAKER_NAME_DUPLICATE_MESSAGE, code: 'DUPLICATE', field: 'name' }, 409);
     }
     return context.json({ id: account.id, name, externalCode, isActive: true, recipientAddresses: [] }, 201);
   });

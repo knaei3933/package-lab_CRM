@@ -50,6 +50,13 @@ describe('Q4: the user creation form says that letter case does not count', () =
   it('with Korean off, the hint has no Hangul', () => {
     const hint = loginNameHint(false);
     expect(hint).toContain('大文字・小文字は区別しません');
-    expect(hint).not.toMatch(/[가-힣]/);
+    expect(hint).not.toMatch(/[\uac00-\ud7a3]/);
+  });
+});
+
+describe('Q5: the makers screen words its DUPLICATE answer with the width rule', () => {
+  it('MAKER_NAME_DUPLICATE_MESSAGE says that width-only differences count as the same name', async () => {
+    const { MAKER_NAME_DUPLICATE_MESSAGE } = await import('../apps/web/src/lib/maker-master.js');
+    expect(MAKER_NAME_DUPLICATE_MESSAGE).toBe('この名前のメーカーはすでに登録されています（全角・半角の違いだけの名前も同じとみなします）。一覧で確認してください。');
   });
 });
