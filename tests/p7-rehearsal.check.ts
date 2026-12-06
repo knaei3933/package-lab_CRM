@@ -60,6 +60,11 @@ function urlOf(database: (typeof OWN_DATABASES)[number], withPassword = true) {
   return url.toString();
 }
 
+async function migrationSqlCount() {
+  const files = await readdir(path.join(repo, 'packages', 'db', 'drizzle'));
+  return files.filter((file) => file.endsWith('.sql')).length;
+}
+
 /** psql inside the dev container, only against postgres or the three own names. */
 async function psql(database: string, sql: string) {
   if (database !== 'postgres' && !(OWN_DATABASES as readonly string[]).includes(database)) {
@@ -223,7 +228,7 @@ describe('go-live rehearsal on scratch databases (one pass, each stage gated by 
     await stage('bootstrap', 'unmigrated-refusal', async () => {
       const migrated = await run('npx', ['drizzle-kit', 'migrate'], childEnv({ DATABASE_URL: urlOf(MAIN_DB) }));
       expect(migrated.code, 'drizzle-kit migrate').toBe(0);
-      expect(await psql(MAIN_DB, 'select count(*) from drizzle.__drizzle_migrations')).toBe('35');
+      expect(await psql(MAIN_DB, 'select count(*) from drizzle.__drizzle_migrations')).toBe(String(await migrationSqlCount()));
       const first = await bootstrap('rh-ceo');
       expect(first.status).toBe(0);
       expect(first.text).toContain(`database=${MAIN_DB} password=***`);
@@ -470,7 +475,7 @@ describe('go-live rehearsal on scratch databases (one pass, each stage gated by 
       const report = JSON.parse(await readFile(path.join(restored, '..', `${path.basename(restored)}-report.json`), 'utf8'));
       expect(report).toMatchObject({ target: RESTORE_DB, passed: true, row_count_mismatches: [], documents: { missing_or_mismatch: 0 } });
       expect(await psql(RESTORE_DB, "select code || ':' || status from film_supply_orders")).toBe('FSO-RH-0001:FILM_RECEIPT_ASSUMED_NO_ISSUE');
-      expect(await psql(RESTORE_DB, 'select count(*) from drizzle.__drizzle_migrations')).toBe('35');
+      expect(await psql(RESTORE_DB, 'select count(*) from drizzle.__drizzle_migrations')).toBe(String(await migrationSqlCount()));
       // fix1 (L-1): the schema check of the report, and the representative on the restored database.
       expect(report.schema_preflight?.ok).toBe(true);
       const { createDatabase } = await import('@kanei/db');
