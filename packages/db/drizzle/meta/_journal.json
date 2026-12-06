@@ -253,6 +253,13 @@
       "when": 1797027960000,
       "tag": "0035_p7_impact_amount_nonnegative_check",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1797114360000,
+      "tag": "0036_p8_login_name_ci_partner_name_nfkc",
+      "breakpoints": true
     }
   ]
 }
