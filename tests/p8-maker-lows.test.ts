@@ -82,7 +82,7 @@ describe('L-1: a rename to a deleted maker\'s name says that deleted makers coun
   });
 
   it('the API sentence, the API message table and the web dictionary say the same (the dictionary ends with 。)', () => {
-    expect(ERROR_MESSAGES_JA.MAKER_ACCOUNT_DUPLICATE).toBe('同じ名前のメーカーがすでにあります（一覧に出ない、削除したメーカーもふくみます）。別の名前にしてください');
+    expect(ERROR_MESSAGES_JA.MAKER_ACCOUNT_DUPLICATE).toBe('同じ名前のメーカーがすでにあります（全角・半角の違いだけの名前、一覧に出ない削除したメーカーもふくみます）。別の名前にしてください');
     const entry = (ERROR_DICTIONARY as Record<string, { ja: string; ko: string }>).MAKER_ACCOUNT_DUPLICATE!;
     expect(entry.ja).toBe(`${ERROR_MESSAGES_JA.MAKER_ACCOUNT_DUPLICATE}。`);
     expect(entry.ko).toContain('삭제된 제조사');

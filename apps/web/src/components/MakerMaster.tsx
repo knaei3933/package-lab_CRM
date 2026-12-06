@@ -82,7 +82,7 @@ function MakerPanel({ maker, showKorean }: { maker: MakerAccountView; showKorean
           hintKo="이전 이름은 감사 이력에 남습니다. 거래처 코드는 여기서 바꿀 수 없습니다. 이미 발행된 서류·송신 기록은 바꾸지 않습니다.">
           <input type="hidden" readOnly name="accountId" value={maker.id} />
           <TextField name="name" label="メーカーの名前" required width={420} autoComplete="off"
-            defaultValue={maker.name} hint="200文字まで。同じ名前のメーカーは登録できません。" />
+            defaultValue={maker.name} hint="200文字まで。同じ名前のメーカーは登録できません（全角・半角の違いだけの名前も同じとみなします）。" />
         </ActionForm>
       </div>
       <div className="p2-maker-add" data-maker-activation={maker.isActive ? 'active' : 'inactive'}>

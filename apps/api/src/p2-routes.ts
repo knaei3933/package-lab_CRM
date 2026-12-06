@@ -1,6 +1,7 @@
 import type { Hono } from 'hono';
 import type { AuditEntityType } from './audit-entity-types.js';
 import { hasUnsafePostgresText } from './input-validation.js';
+import { PARTNER_NAME_UNIQUE_INDEXES, samePartnerName, uniqueViolationConstraint } from './name-keys.js';
 import { ERROR_MESSAGES_JA } from './error-codes.js';
 import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 import {
@@ -177,6 +178,9 @@ const DELIVERY_TERMS_LOCKED = {
 function approvedLivePaper(orderIds: ReturnType<typeof eq>) {
   return and(orderIds, isNull(makerPurchaseOrders.deletedAt), ne(makerPurchaseOrders.status, 'CANCELLED'), isNotNull(makerPurchaseOrders.ceoApprovedAt));
 }
+
+/** p8/login-ci Q5: a maker name that differs only in full-width / half-width form is the same name. */
+export const MAKER_NAME_DUPLICATE_MESSAGE = '同じ名前のメーカーがすでにあります（全角・半角の違いだけの名前、一覧に出ない削除したメーカーもふくみます）。別の名前にしてください';
 
 export function postgresCode(error: unknown): string | undefined {
   const own = (error as { code?: unknown } | null)?.code;
@@ -452,7 +456,11 @@ export function registerP2Routes(app: Hono<any>, { db, recordAuditEvent }: P2Rou
     const account = {
       id: uuidv7(now), name, role: 'maker' as const, externalCode, contactEmail: null, isActive: true, createdAt: now, updatedAt: now
     };
-    await db.transaction(async (tx) => {
+    const created = await db.transaction(async (tx) => {
+      // p8/login-ci Q5: full-width / half-width forms of one name are one maker (0036, NFKC), deleted rows too.
+      const [sameName] = await tx.select({ id: accounts.id }).from(accounts)
+        .where(and(samePartnerName(accounts.name, name), eq(accounts.role, 'maker'))).limit(1);
+      if (sameName) return false;
       await tx.insert(accounts).values(account);
       await recordAuditEvent(tx, {
         projectId: null,
@@ -464,7 +472,16 @@ export function registerP2Routes(app: Hono<any>, { db, recordAuditEvent }: P2Rou
         occurredAt: now,
         requestMetadata: { operation: 'maker_master:manage' }
       });
+      return true;
+    }).catch((error: unknown) => {
+      // A concurrent create of the same name loses on the index; an external_code clash keeps the generic 409.
+      const constraint = uniqueViolationConstraint(error);
+      if (constraint !== null && PARTNER_NAME_UNIQUE_INDEXES.has(constraint)) return false;
+      throw error;
     });
+    if (!created) {
+      return context.json({ error: MAKER_NAME_DUPLICATE_MESSAGE, code: 'MAKER_ACCOUNT_DUPLICATE', field: 'name' }, 409);
+    }
     return context.json({ id: account.id, name, externalCode, isActive: true, recipientAddresses: [] }, 201);
   });
 
@@ -514,7 +531,7 @@ export function registerP2Routes(app: Hono<any>, { db, recordAuditEvent }: P2Rou
       // Taken after the row lock, so applied order = audit order.
       const now = new Date();
       const [sameName] = await tx.select({ id: accounts.id }).from(accounts)
-        .where(and(eq(accounts.name, name), eq(accounts.role, 'maker'), ne(accounts.id, accountId))).limit(1);
+        .where(and(samePartnerName(accounts.name, name), eq(accounts.role, 'maker'), ne(accounts.id, accountId))).limit(1);
       if (sameName) throw Object.assign(new Error('duplicate'), { code: '23505' });
       await tx.update(accounts).set({ name, updatedAt: now }).where(eq(accounts.id, accountId));
       await recordAuditEvent(tx, {
@@ -535,7 +552,7 @@ export function registerP2Routes(app: Hono<any>, { db, recordAuditEvent }: P2Rou
     });
     if (!outcome) return context.json({ error: '製造先が見つかりません', code: 'MAKER_ACCOUNT_NOT_FOUND' }, 404, makerNoStore);
     if ('duplicate' in outcome) {
-      return context.json({ error: '同じ名前のメーカーがすでにあります（一覧に出ない、削除したメーカーもふくみます）。別の名前にしてください', code: 'MAKER_ACCOUNT_DUPLICATE', field: 'name' }, 409, makerNoStore);
+      return context.json({ error: MAKER_NAME_DUPLICATE_MESSAGE, code: 'MAKER_ACCOUNT_DUPLICATE', field: 'name' }, 409, makerNoStore);
     }
     // p8/lows-ui (p7-maker-accept1 L-2): the customer route's shape — role and changedFields added (fields only added).
     return context.json({

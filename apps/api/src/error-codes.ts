@@ -332,7 +332,7 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
   MAKER_ACCOUNT_INVALID: '製造先の名前（200 文字まで）を入力してください。取引先コードは 64 文字までです',
   MAKER_ACCOUNT_NOT_FOUND: '製造先が見つかりません',
   // ---- P7 maker lifecycle: rename and stop/resume of a maker account (the customer's rule)
-  MAKER_ACCOUNT_DUPLICATE: '同じ名前のメーカーがすでにあります（一覧に出ない、削除したメーカーもふくみます）。別の名前にしてください',
+  MAKER_ACCOUNT_DUPLICATE: '同じ名前のメーカーがすでにあります（全角・半角の違いだけの名前、一覧に出ない削除したメーカーもふくみます）。別の名前にしてください',
   MAKER_HAS_OPEN_PROJECTS: '終わっていない案件があるため、このメーカーを使用停止にできません',
   // ---- P5 R5: 取引先の連絡先
   PARTNER_ACCOUNT_NOT_FOUND: '取引先が見つかりません',
@@ -340,12 +340,12 @@ export const ERROR_MESSAGES_JA: Readonly<Record<string, string>> = {
   // ---- P7: 顧客の作成と住所・郵便番号・電話
   PARTNER_ACCOUNT_INVALID: '顧客の名前（200 文字まで）を入力してください。取引先コードは 64 文字までです',
   PARTNER_PROFILE_INVALID: '郵便番号は 7 桁の数字、電話番号は数字とハイフン、住所は 300 文字まで（改行・タブは空白に直す。他の制御文字は不可）で入力してください',
-  PARTNER_ACCOUNT_DUPLICATE: '同じ名前の顧客、または同じ取引先コードがすでに登録されています。一覧で確認してください',
+  PARTNER_ACCOUNT_DUPLICATE: '同じ名前の顧客（全角・半角の違いだけの名前もふくむ）、または同じ取引先コードがすでに登録されています。一覧で確認してください',
   // ---- P7 partner lifecycle: a customer with work still open cannot be stopped
   PARTNER_HAS_OPEN_PROJECTS: '終わっていない案件があるため、この顧客を使用停止にできません',
   // ---- P7 users: representative-only account lifecycle
   USER_NOT_FOUND: '利用者が見つかりません',
-  USER_LOGIN_NAME_EXISTS: 'このログイン名はすでに使われています。別のログイン名を入力してください',
+  USER_LOGIN_NAME_EXISTS: 'このログイン名はすでに使われています（大文字・小文字の違いだけのログイン名も同じとみなします）。別のログイン名を入力してください',
   // ---- p7/seven: the セブン化学 account (once) and the own-password change
   SEVEN_ACCOUNT_EXISTS: 'セブン化学はすでに登録されています。2 つめは登録できません',
   CURRENT_PASSWORD_REQUIRED: 'いまのパスワードを入力してください',

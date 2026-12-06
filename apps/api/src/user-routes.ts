@@ -8,6 +8,7 @@ import { DISPLAY_NAME_MAX, displayNameLength } from '@kanei/core/user-input';
 import { getSessionUser, ROLE_AWARE_SESSION_PREFIX, sessionTokenHashForRole, toActor, type AppDatabase } from './auth.js';
 import { generateInitialPassword, hashPassword } from './password.js';
 import type { AuditInput } from './p2-routes.js';
+import { LOGIN_NAME_UNIQUE_INDEXES, sameLoginName, uniqueViolationConstraint } from './name-keys.js';
 
 /**
  * P7 users: the representative's account lifecycle.
@@ -29,6 +30,9 @@ export interface UserRouteDeps {
   db: AppDatabase;
   recordAuditEvent: (writer: Pick<AppDatabase, 'insert'>, input: AuditInput) => Promise<void>;
 }
+
+/** p8/login-ci Q4: says that a name differing only in letter case is the same name. */
+export const LOGIN_NAME_EXISTS_MESSAGE = 'このログイン名はすでに使われています（大文字・小文字の違いだけのログイン名も同じとみなします）';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const USERNAME_PATTERN = /^[A-Za-z0-9._@+-]+$/;
@@ -175,12 +179,13 @@ export function registerUserRoutes(app: Hono<any>, { db, recordAuditEvent }: Use
     const passwordHash = await hashPassword(password);
     const id = uuidv7(now);
     const created = await db.transaction(async (tx) => {
-      // Serialize same-name creates. The lookup is case-insensitive, while the
-      // existing SQL unique constraint remains the final defense.
+      // Serialize same-name creates. p8/login-ci Q4: the lookup folds letter case
+      // like 0036's users_username_lower_unique and, like that index, counts
+      // every row (a soft-deleted one too); the index remains the final defense.
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${loginKey}, 215470))`);
       const [existing] = await tx.select({ id: users.id })
         .from(users)
-        .where(sql`lower(${users.username}) = ${loginKey} and ${users.deletedAt} is null`)
+        .where(sameLoginName(users.username, username.value))
         .limit(1);
       if (existing) return null;
       await tx.insert(users).values({
@@ -206,9 +211,14 @@ export function registerUserRoutes(app: Hono<any>, { db, recordAuditEvent }: Use
         requestMetadata: { operation: 'user_account:manage' }
       });
       return id;
+    }).catch((error: unknown) => {
+      // Another writer (e.g. the bootstrap script, which takes a different lock) won the race.
+      const constraint = uniqueViolationConstraint(error);
+      if (constraint !== null && LOGIN_NAME_UNIQUE_INDEXES.has(constraint)) return null;
+      throw error;
     });
     if (!created) {
-      return context.json({ error: 'このログイン名はすでに使われています', code: 'USER_LOGIN_NAME_EXISTS' }, 409);
+      return context.json({ error: LOGIN_NAME_EXISTS_MESSAGE, code: 'USER_LOGIN_NAME_EXISTS' }, 409);
     }
     context.header('Cache-Control', 'private, no-store');
     return context.json({

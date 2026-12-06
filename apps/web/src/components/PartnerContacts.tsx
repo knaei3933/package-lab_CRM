@@ -211,7 +211,7 @@ function PartnerPanel({ account, showKorean }: { account: PartnerAccountView; sh
               hintKo="이전 이름과 코드는 감사 이력에 남습니다. 이미 발행된 서류·송신 기록은 바꾸지 않습니다.">
               <input type="hidden" readOnly name="accountId" value={account.id} />
               <TextField name="name" label="顧客の名前" required width={420} autoComplete="off"
-                defaultValue={account.name} hint="200 文字まで。同じ名前の顧客は登録できません。" />
+                defaultValue={account.name} hint="200 文字まで。同じ名前の顧客は登録できません（全角・半角の違いだけの名前も同じとみなします）。" />
               <TextField name="externalCode" label="取引先コード（任意）" width={200} autoComplete="off" spellCheck={false}
                 defaultValue={account.externalCode ?? ''} hint="64 文字まで。空にすると消えます。" />
             </ActionForm>
@@ -290,7 +290,7 @@ function NewCustomerPanel() {
       <p className="p1-muted">新しい顧客（エンドユーザー）を登録します。連絡先メールも一緒に登録できます（顧客と連絡先は、どちらも登録されるか、どちらも登録されないかのどちらかです）。住所・電話は後から変更できます。登録と変更は監査履歴に残ります。</p>
       <div className="p2-maker-add">
         <ActionForm action={createPartnerAccountAction} submitLabel="顧客を登録する" submitContext="新しい顧客">
-          <TextField name="name" label="顧客の名前" required width={420} autoComplete="off" hint="200 文字まで。同じ名前の顧客は登録できません。" />
+          <TextField name="name" label="顧客の名前" required width={420} autoComplete="off" hint="200 文字まで。同じ名前の顧客は登録できません（全角・半角の違いだけの名前も同じとみなします）。" />
           <TextField name="externalCode" label="取引先コード（任意）" width={200} autoComplete="off" spellCheck={false} hint="64 文字まで。" />
           <TextField name="contactEmail" label="連絡先メールアドレス（任意）" type="email" width={320} autoComplete="off" spellCheck={false}
             autoCapitalize="none" placeholder="approvals@customer.example.jp"
