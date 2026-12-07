@@ -195,6 +195,16 @@ remember_job_group "$database_job_pid"
 resume_signals
 wait "$database_job_pid" || exit "$?"
 forget_job_group "$database_job_pid"
+# p8/small Q9 (owner decision 2026-12-06, DECISIONS.md Q9 (a), F8): the dump carries the sessions table, so
+# every login that was alive at backup time would live again in the restored database until it expires
+# (a login ended later by a password change too). Every session of the restored database is ended here,
+# before anything reads it; everyone signs in again. Revoked, not deleted: the row counts stay those of the
+# manifest (restore-verification.mjs compares them) and the restored rows keep their history.
+echo 'restore stage: sessions'
+revoked_sessions=$(psql -w -v ON_ERROR_STOP=1 --dbname="$PGDATABASE" --tuples-only --no-align -c \
+  "with ended as (update sessions set revoked_at = now() where revoked_at is null returning 1) select count(*) from ended")
+[[ "$revoked_sessions" =~ ^[0-9]+$ ]] || { echo 'restore could not end the restored sessions' >&2; exit 2; }
+printf 'restore stage: sessions ended (%s)\n' "$revoked_sessions"
 echo 'restore stage: documents'
 defer_signals
 set -m
@@ -221,7 +231,8 @@ export RESTORE_REPORT
 node "$script_dir/restore-verification.mjs" \
   --database "$PGDATABASE" --restored "$RESTORED_STORAGE_DIR" \
   --source "$RESTORE_SOURCE_STORAGE_DIR" --started "$started" --report "$report" \
-  --schema-report "$schema_report" --expected-manifest "$expected_manifest"
+  --schema-report "$schema_report" --expected-manifest "$expected_manifest" \
+  --sessions-revoked "$revoked_sessions"
 rc=$?
 (( rc == 0 )) || { echo 'restore integrity checks failed' >&2; exit "$rc"; }
 printf 'restore verification report: %s\n' "$report"

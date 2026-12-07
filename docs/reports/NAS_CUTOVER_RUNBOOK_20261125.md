@@ -213,6 +213,8 @@ set -a; . "$ROLLBACK_ENV"; set +a
 
 手順は未定義であり、このbookでは実行しない。必要項目は「本番DB rollback/promotion手順の承認」である。drill証明だけでは本番は戻らない。書きこみ停止後の新DB書き込みを破棄する判断、停止・退避・promotion・接続切替・起動・health・trafficを含む手順を代表承認付きで別に確定するまで禁止。
 
+p8/small Q9（代表の決定 2026-12-06）: その手順を決めるときは、戻した DB を API につなぐ前に全員のセッションを切る段をかならず入れる（`ops/BACKUP_RESTORE_OPERATIONS.md` §12。`restore-verification.sh` で戻せば自動）。
+
 ### 12.5 戻せない点
 
 - backup後の新書き込みは復元時に失われる。

@@ -18,6 +18,8 @@ const startedText = option('started');
 const reportPath = option('report');
 const schemaReportPath = option('schema-report');
 const expectedManifestPath = option('expected-manifest');
+// p8/small Q9: how many sessions restore-verification.sh ended right after pg_restore (absent: not ended by it).
+const sessionsRevokedText = option('sessions-revoked');
 if (!database || !restored || !source || !startedText || !reportPath || !schemaReportPath || !expectedManifestPath) {
   console.error('--database --restored --source --started --report --schema-report --expected-manifest are required');
   process.exit(2);
@@ -64,6 +66,9 @@ for (const row of versions) {
       if (actual === row.sha256) checked += 1; else missingOrMismatch.push(candidate);
   } catch { missingOrMismatch.push(candidate); }
 }
+// p8/small Q9: no session of the restored database may still be usable (revoked_at is null) — whatever its expiry.
+const liveSessions = await scalar('select count(*)::int as value from sessions where revoked_at is null');
+const sessionsRevoked = /^[0-9]+$/.test(sessionsRevokedText ?? '') ? Number(sessionsRevokedText) : null;
 const triggers = (await client.query("select tgname from pg_trigger where tgrelid='audit_events'::regclass and not tgisinternal")).rows.map(row => row.tgname);
 const required = new Set(['audit_events_no_update', 'audit_events_no_delete']);
 const schemaReport = JSON.parse(await readFileAsync(schemaReportPath));
@@ -79,11 +84,12 @@ const result = {
   expected_table_rows: expectedRows,
   row_count_mismatches: rowCountMismatches,
   documents: { checked, missing_or_mismatch: missingOrMismatch.length },
+  sessions: { ended_at_restore: sessionsRevoked, not_revoked: liveSessions },
   append_only_locks: { present: [...required].every(name => triggers.includes(name)), observed: triggers.sort() },
   rpo_seconds: Math.round(rpoSeconds),
   rto_seconds: Math.round(Date.now() / 1000 - Number(startedText)),
   schema_preflight: schemaReport,
-  passed: missingOrMismatch.length === 0 && rowCountMismatches.length === 0 &&
+  passed: missingOrMismatch.length === 0 && rowCountMismatches.length === 0 && liveSessions === 0 &&
     [...required].every(name => triggers.includes(name)) && schemaReport.ok === true
 };
 writeFileSync(reportPath, `${JSON.stringify(result, null, 2)}\n`);

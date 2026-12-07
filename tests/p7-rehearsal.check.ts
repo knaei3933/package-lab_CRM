@@ -474,6 +474,10 @@ describe('go-live rehearsal on scratch databases (one pass, each stage gated by 
       expect(answer.code, answer.out.slice(-800)).toBe(0);
       const report = JSON.parse(await readFile(path.join(restored, '..', `${path.basename(restored)}-report.json`), 'utf8'));
       expect(report).toMatchObject({ target: RESTORE_DB, passed: true, row_count_mismatches: [], documents: { missing_or_mismatch: 0 } });
+      // p8/small Q9 (F8): the restore itself ended every restored session (the checklist's last step is now the script's).
+      expect(report.sessions.not_revoked).toBe(0);
+      expect(report.sessions.ended_at_restore).toBeGreaterThan(0);
+      expect(answer.out).toMatch(/restore stage: sessions ended \([1-9][0-9]*\)/);
       expect(await psql(RESTORE_DB, "select code || ':' || status from film_supply_orders")).toBe('FSO-RH-0001:FILM_RECEIPT_ASSUMED_NO_ISSUE');
       expect(await psql(RESTORE_DB, 'select count(*) from drizzle.__drizzle_migrations')).toBe(String(await migrationSqlCount()));
       // fix1 (L-1): the schema check of the report, and the representative on the restored database.
@@ -491,10 +495,11 @@ describe('go-live rehearsal on scratch databases (one pass, each stage gated by 
       const restoredLogin = await onRestored(null, 'POST', '/api/auth/login', { username: 'rh-ceo', password: facts.adminPassword });
       expect(restoredLogin.status).toBe(201);
       expect((await onRestored(restoredLogin.cookie, 'GET', '/api/me')).status).toBe(200);
-      // F8 (checklist 7, last step): a session of the backed-up database is alive on the restored one until
-      // everyone's sessions are cut — the step the checklist adds.
-      expect((await onRestored(cookies.admin!, 'GET', '/api/me')).status).toBe(200);
-      expect(Number(await psql(RESTORE_DB, 'with cut as (update sessions set revoked_at = now() where revoked_at is null returning 1) select count(*) from cut'))).toBeGreaterThan(0);
+      // F8 / p8/small Q9: a session of the backed-up database is not alive on the restored one — the restore ended it.
+      // A login made after the restore works; the checklist's manual cut (kept for a restore made without the
+      // script) then ends that one too.
+      expect((await onRestored(cookies.admin!, 'GET', '/api/me')).status).toBe(401);
+      expect(Number(await psql(RESTORE_DB, 'with cut as (update sessions set revoked_at = now() where revoked_at is null returning 1) select count(*) from cut'))).toBe(1);
       expect((await onRestored(cookies.admin!, 'GET', '/api/me')).status).toBe(401);
       expect((await onRestored(restoredLogin.cookie, 'GET', '/api/me')).status).toBe(401);
       await closeRestoredPool();

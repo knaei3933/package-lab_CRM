@@ -192,3 +192,15 @@ BACKUP_ROOT=/... BACKUP_SECONDARY_ROOT=/... BACKUP_STATE_DIR=/... \
 ## 10. CI
 
 CI は重い依存を追加せず、既存の vitest PostgreSQL job 内で shell 構文・unit 定義・運用契約を検査する。systemd unit のインストールや timer 有効化は行わない。
+
+## 12. 戻したあとのログイン（セッション）
+
+代表の決定（2026-12-06、DECISIONS.md Q9 (a)、F8）: バックアップから戻したら、そのときのログイン（セッション）を全部切り、全員にログインしなおしてもらう。
+
+- わけ: バックアップには `sessions` の表も入る。そのまま戻すと、バックアップの時点でログインしていた人（そのあとパスワードを変えて切ったはずのログインもふくむ）が、期限まで入ったままになる。戻すのはまれなので、全員がログインしなおす手間は小さい。
+- 戻す手順の段: 戻した DB を API・画面につなぐ**前に**、その DB の全員のセッションを切る。
+  1. `scripts/restore-verification.sh`（訓練の `run-restore-drill.sh`、バックアップの中の復元の確かめもこれを使う）で戻したときは、スクリプトが `pg_restore` のすぐあと、書類の段より前に切る。出力に `restore stage: sessions ended (<件数>)` が出る。報告の `sessions` に `ended_at_restore`（切った数）と `not_revoked`（切れていない数）が入り、`not_revoked` が 0 でないと `passed: false`（終了コード 1）になる。
+  2. スクリプトを使わずに戻したときは、手で切る（あて先の DB 名を確かめてから）: `docker exec <DB のコンテナ> psql -U <DB の利用者> -d <戻した DB> -c 'update sessions set revoked_at = now() where revoked_at is null'`。通った印は `UPDATE <件数>`。`select count(*) from sessions where revoked_at is null` が 0 であることを見る。
+  3. API・画面を戻した DB につないでから、全員（代表もふくむ）にログインしなおしてもらう。パスワードは戻した時点の物（バックアップのあとに変えたパスワードは戻っていない）。
+- 切るのは `revoked_at` を入れることで、行は消さない（表ごとの行数はバックアップの manifest とくらべるため。監査の記録も変えない）。ログインの道（`apps/api/src/auth.ts`）は `revoked_at` のある行を使わない。
+- 本番（NAS）の DB へ実際に戻す手順そのもの（どの DB に、いつ、だれの承認で）は、まだ決まっていない（`docs/reports/NAS_CUTOVER_RUNBOOK_20261125.md` §12.4。代表の別の承認）。この段は、その手順にかならず入れる。
