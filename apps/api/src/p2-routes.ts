@@ -28,6 +28,7 @@ import {
   type UserRole
 } from '@kanei/core';
 import { getSessionUser, toActor, type AppDatabase } from './auth.js';
+import { PROFILE_FIELDS, PROFILE_PARSERS, type ProfileField } from './partner-profile.js';
 
 /** p6 X3: the send check of a send-evidence version, as the evidence list shows it. */
 export type SendVerificationState = 'auto_verified' | 'manual_pending' | 'manual_confirmed' | 'manual_rejected';
@@ -380,9 +381,17 @@ export function registerP2Routes(app: Hono<any>, { db, recordAuditEvent }: P2Rou
   });
 
   // --------------------------------------------------------- R33 maker master
-  async function makerAccountWithAddresses(accountIds: string[], includeInactive: boolean) {
+  /**
+   * p8/small Q6 (G3): `withProfile` adds the maker's postal code, address and telephone — only the
+   * company-wide master (GET /api/maker-accounts, admin only) asks for them. The project's recipient list
+   * (admin and assigned staff) never carries them: the same reach as the customer's (the representative).
+   */
+  async function makerAccountWithAddresses(accountIds: string[], includeInactive: boolean, withProfile = false) {
     if (accountIds.length === 0) return [];
-    const makers = await db.select({ id: accounts.id, name: accounts.name, externalCode: accounts.externalCode, isActive: accounts.isActive })
+    const makers = await db.select({
+      id: accounts.id, name: accounts.name, externalCode: accounts.externalCode, isActive: accounts.isActive,
+      ...(withProfile ? { postalCode: accounts.postalCode, address: accounts.address, phone: accounts.phone } : {})
+    })
       .from(accounts)
       .where(and(inArray(accounts.id, accountIds), eq(accounts.role, 'maker'), isNull(accounts.deletedAt)))
       .orderBy(asc(accounts.name));
@@ -420,6 +429,17 @@ export function registerP2Routes(app: Hono<any>, { db, recordAuditEvent }: P2Rou
     return context.json({ projectId, maker: maker ?? null });
   });
 
+  /** p8/small Q6: the keys of `body` named in `wanted`, parsed as the customer's (partner-profile.ts); the first invalid one answers. */
+  function parseMakerProfile(body: Record<string, unknown> | null, wanted: readonly ProfileField[]) {
+    const values: Partial<Record<ProfileField, string | null>> = {};
+    for (const field of wanted) {
+      const parsed = PROFILE_PARSERS[field](body?.[field]);
+      if (!parsed.ok) return { ok: false as const, field: parsed.field, message: parsed.message };
+      values[field] = parsed.value;
+    }
+    return { ok: true as const, values };
+  }
+
   app.get('/api/maker-accounts', async (context) => {
     const user = await getSessionUser(context.req.raw, db);
     if (!user) return context.json(unauthorized, 401);
@@ -428,7 +448,7 @@ export function registerP2Routes(app: Hono<any>, { db, recordAuditEvent }: P2Rou
     }
     const ids = await db.select({ id: accounts.id }).from(accounts)
       .where(and(eq(accounts.role, 'maker'), isNull(accounts.deletedAt)));
-    return context.json({ makers: await makerAccountWithAddresses(ids.map((row) => row.id), true) });
+    return context.json({ makers: await makerAccountWithAddresses(ids.map((row) => row.id), true, true) });
   });
 
   app.post('/api/maker-accounts', async (context) => {
@@ -448,9 +468,14 @@ export function registerP2Routes(app: Hono<any>, { db, recordAuditEvent }: P2Rou
     if (name.length === 0 || name.length > 200 || externalCode === undefined) {
       return context.json({ error: '製造先の名前（200 文字まで）を入力してください。取引先コードは 64 文字までです', code: 'MAKER_ACCOUNT_INVALID' }, 422);
     }
+    // p8/small Q6: the optional postal code / address / telephone, the customer creation's parsers and 422.
+    const profile = parseMakerProfile(body as Record<string, unknown>, PROFILE_FIELDS);
+    if (!profile.ok) return context.json({ error: profile.message, code: 'PARTNER_PROFILE_INVALID', field: profile.field }, 422);
     const now = new Date();
     const account = {
-      id: uuidv7(now), name, role: 'maker' as const, externalCode, contactEmail: null, isActive: true, createdAt: now, updatedAt: now
+      id: uuidv7(now), name, role: 'maker' as const, externalCode, contactEmail: null,
+      postalCode: profile.values.postalCode ?? null, address: profile.values.address ?? null, phone: profile.values.phone ?? null,
+      isActive: true, createdAt: now, updatedAt: now
     };
     await db.transaction(async (tx) => {
       await tx.insert(accounts).values(account);
@@ -460,12 +485,15 @@ export function registerP2Routes(app: Hono<any>, { db, recordAuditEvent }: P2Rou
         action: 'MAKER_ACCOUNT_CREATED',
         entityType: 'account',
         entityId: account.id,
-        afterState: { id: account.id, name, role: 'maker', externalCode },
+        afterState: { id: account.id, name, role: 'maker', externalCode, postalCode: account.postalCode, address: account.address, phone: account.phone },
         occurredAt: now,
         requestMetadata: { operation: 'maker_master:manage' }
       });
     });
-    return context.json({ id: account.id, name, externalCode, isActive: true, recipientAddresses: [] }, 201);
+    return context.json({
+      id: account.id, name, externalCode, postalCode: account.postalCode, address: account.address, phone: account.phone,
+      isActive: true, recipientAddresses: []
+    }, 201);
   });
 
   /**
@@ -603,6 +631,70 @@ export function registerP2Routes(app: Hono<any>, { db, recordAuditEvent }: P2Rou
     return context.json({
       id: outcome.account.id, name: outcome.account.name, role: 'maker', externalCode: outcome.account.externalCode,
       isActive: outcome.account.isActive, changed: outcome.changed
+    }, 200, makerNoStore);
+  });
+
+  /**
+   * p8/small Q6 (owner decision 2026-12-06, G3 (a)): the maker's postal code / address / telephone, the
+   * customer's PATCH /api/partner-accounts/:id/profile for a maker account.
+   * - PATCH /api/maker-accounts/:accountId/profile { postalCode?, address?, phone? } → 200, MAKER_ACCOUNT_PROFILE_UPDATED
+   * Admin only (`maker_master:manage`). Same parsers, same 422 (PARTNER_PROFILE_INVALID + field), `null` or
+   * blank clears a field, a key left out is not touched. The row lock, the change and its append-only audit
+   * row (before → after of the changed fields only) are one transaction; the same values write nothing.
+   * A stopped maker can still be corrected (like the customer); a deleted one is 404.
+   */
+  app.patch('/api/maker-accounts/:accountId/profile', async (context) => {
+    const user = await getSessionUser(context.req.raw, db);
+    if (!user) return context.json(unauthorized, 401, makerNoStore);
+    if (!canPerform(toActor(user), 'maker_master:manage', 'F1').allowed) {
+      return context.json({ error: 'この操作は代表者だけが行えます', code: 'CEO_ONLY' }, 403, makerNoStore);
+    }
+    const accountId = context.req.param('accountId');
+    if (!isUuid(accountId)) return context.json(badPath('accountId'), 400, makerNoStore);
+    const body = await context.req.json().catch(() => null) as Record<string, unknown> | null;
+    const wanted = body && typeof body === 'object' && !Array.isArray(body) ? PROFILE_FIELDS.filter((field) => Object.hasOwn(body, field)) : [];
+    if (!body || wanted.length === 0) {
+      return context.json({
+        error: '郵便番号（postalCode）・住所（address）・電話番号（phone）のどれかを指定してください。消すときは null です',
+        code: 'PARTNER_PROFILE_INVALID'
+      }, 422, makerNoStore);
+    }
+    const profile = parseMakerProfile(body, wanted);
+    if (!profile.ok) return context.json({ error: profile.message, code: 'PARTNER_PROFILE_INVALID', field: profile.field }, 422, makerNoStore);
+    const outcome = await db.transaction(async (tx) => {
+      const [locked] = await tx.select({
+        id: accounts.id, name: accounts.name, role: sql<string>`${accounts.role}::text`, deletedAt: accounts.deletedAt,
+        postalCode: accounts.postalCode, address: accounts.address, phone: accounts.phone
+      }).from(accounts).where(eq(accounts.id, accountId)).limit(1).for('update');
+      if (!locked || locked.deletedAt || locked.role !== 'maker') return null;
+      const changedFields = wanted.filter((field) => (locked[field] ?? null) !== (profile.values[field] ?? null));
+      const view = {
+        id: locked.id, name: locked.name,
+        ...Object.fromEntries(PROFILE_FIELDS.map((field) => [field, changedFields.includes(field) ? profile.values[field] ?? null : locked[field]]))
+      } as { id: string; name: string; postalCode: string | null; address: string | null; phone: string | null };
+      if (changedFields.length === 0) return { changed: false as const, account: view, changedFields };
+      // Taken after the row lock, so applied order = audit order.
+      const now = new Date();
+      await tx.update(accounts).set({ ...Object.fromEntries(changedFields.map((field) => [field, profile.values[field] ?? null])), updatedAt: now })
+        .where(eq(accounts.id, accountId));
+      await recordAuditEvent(tx, {
+        projectId: null,
+        actorUserId: user.id,
+        action: 'MAKER_ACCOUNT_PROFILE_UPDATED',
+        entityType: 'account',
+        entityId: accountId,
+        beforeState: { id: accountId, role: 'maker', ...Object.fromEntries(changedFields.map((field) => [field, locked[field] ?? null])) },
+        afterState: { id: accountId, role: 'maker', ...Object.fromEntries(changedFields.map((field) => [field, profile.values[field] ?? null])) },
+        occurredAt: now,
+        requestMetadata: { operation: 'maker_master:manage', fields: changedFields }
+      });
+      return { changed: true as const, account: view, changedFields };
+    });
+    if (!outcome) return context.json({ error: '製造先が見つかりません', code: 'MAKER_ACCOUNT_NOT_FOUND' }, 404, makerNoStore);
+    return context.json({
+      id: outcome.account.id, name: outcome.account.name, role: 'maker',
+      postalCode: outcome.account.postalCode, address: outcome.account.address, phone: outcome.account.phone,
+      changed: outcome.changed, changedFields: outcome.changedFields
     }, 200, makerNoStore);
   });
 

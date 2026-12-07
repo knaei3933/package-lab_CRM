@@ -3,7 +3,7 @@
 import { revalidatePath } from 'next/cache';
 import { callApi } from '../../lib/api';
 import { recordIdOf, refreshesListOn, refusalState } from '../../lib/action-result';
-import { isContactEmail, isPartnerAccountId, isPhoneNumber, normalizePostalCode } from '../../lib/partner-contacts';
+import { isContactEmail, isPartnerAccountId, profileProblem } from '../../lib/partner-contacts';
 import { idempotencyKeyOf } from '../../lib/project-context';
 import type { ActionState } from '../../lib/types';
 
@@ -55,12 +55,6 @@ export async function updatePartnerContactEmailAction(_prev: ActionState | null,
  * (PATCH /api/partner-accounts/:id/profile). Admin only — the API is the gate (403 CEO_ONLY) and writes the
  * audit row; the checks here only save a round trip. The form's Idempotency-Key is forwarded.
  */
-function profileProblem(postalCode: string, address: string, phone: string): string | null {
-  if (postalCode.length > 0 && normalizePostalCode(postalCode) === null) return '郵便番号は 7 桁の数字（例: 100-0005）で入力してください。';
-  if ([...address].length > 300) return '住所は 300 文字までで入力してください。';
-  if (phone.length > 0 && !isPhoneNumber(phone)) return '電話番号は数字とハイフンで入力してください（例: 03-1234-5678）。';
-  return null;
-}
 
 /** Count the same characters as the API (code points, not UTF-16 units). */
 function codePoints(value: string): number {
