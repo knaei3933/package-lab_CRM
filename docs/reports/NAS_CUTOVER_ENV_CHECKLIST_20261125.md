@@ -50,9 +50,9 @@
 | `BACKUP_VERIFY_ADMIN_DATABASE` | verify DB作成drop用admin DB | 既定postgres。代表決定なら設定 |
 | `BACKUP_PGCONNECT_TIMEOUT` | libpq接続timeout | 既定10秒 |
 | `BACKUP_RETENTION_DAYS`, `BACKUP_DAILY_KEEP`, `BACKUP_WEEKLY_KEEP`, `BACKUP_MIN_FREE_MB`, `BACKUP_PRUNE_ENABLED`, `BACKUP_PRUNE_MAX_DELETE` | 保持/空き/prune | 既存初期値は運用承認なしには採用しない |
-| `BACKUP_ALERT_CMD` | backup通知command | 未設定は通知なし |
+| `BACKUP_ALERT_CMD` | backup通知command | 未設定は通知なし。2026-12-07 Q8 により当面は未設定（毎朝の人の目での確認、`ops/BACKUP_RESTORE_OPERATIONS.md` §2a） |
 | `BACKUP_MAX_AGE_HOURS` | health age上限 | 既定26 |
-| `BACKUP_HEALTH_ALERT_CMD` | health失敗通知command | 未設定は通知なし |
+| `BACKUP_HEALTH_ALERT_CMD` | health失敗通知command | 未設定は通知なし。2026-12-07 Q8 により当面は未設定 |
 | `PGPASSWORD` | URLにpasswordがない場合のlibpq補助 | 値を端末/logに出さない。必要かはsecret設計判断 |
 
 manifestは現行backup formで必須成果物であり、`BACKUP_MANIFEST_GPG` としてrestore drillに渡す。
@@ -66,7 +66,7 @@ manifestは現行backup formで必須成果物であり、`BACKUP_MANIFEST_GPG` 
 | `CUTOVER_PUBLIC_HEALTH_URL` | 公開入口health | 未設定ならpublic確認skip。切替判定には必須にするべきか代表判断 |
 | `CUTOVER_HEALTH_TIMEOUT_MS` | request timeout | 正数以外stop。redirectは不合格 |
 | `CUTOVER_HEALTH_REPORT` | JSON report path | 任意 |
-| `BACKUP_HEALTH_ALERT_CMD` | health失敗通知 | 未設定通知なし |
+| `BACKUP_HEALTH_ALERT_CMD` | health失敗通知 | 未設定通知なし。2026-12-07 Q8 により当面は未設定 |
 
 ## 6. rollback restore drill（現行form）
 
@@ -98,7 +98,7 @@ manifestは現行backup formで必須成果物であり、`BACKUP_MANIFEST_GPG` 
 - backupが書きこみ停止後であることを示す新しさ基準。
 - 本番DB rollback/promotion手順そのものとその承認。
 - 新書き込みを廃棄するか残すか決める時間枠。
-- 入口方式、bind IP、公開URL、通知先、監視間隔。
+- 入口方式、bind IP、公開URL、監視間隔（バックアップの通知先は 2026-12-07 Q8 で決定済み: 当面は毎朝の人の目での確認）。
 - 初期adminは `p7/bootstrap` 確定後。
 
 ## 8. 欠落時共通

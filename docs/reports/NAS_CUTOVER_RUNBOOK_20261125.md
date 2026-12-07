@@ -23,7 +23,7 @@
 | 書きこみ停止の方法と完了判定 | メンテ記録 | migration実行禁止 | cron/service/UI/外部jobのどれを止めるかと、停止確認方法を決める |
 | backup新しさ基準 | メンテ記録 | migration実行禁止 | 書きこみ停止後であることと許容ageを区別して決める。script既定26時間は採用基準にしない |
 | 戻すか捨てるか決める時間枠 | メンテ記録 | 実行禁止 | 新書き込み廃棄判断の期限と承認者を決める |
-| 通知先と手段 | `BACKUP_ALERT_CMD`、`BACKUP_HEALTH_ALERT_CMD`、連絡先 | 実行禁止 | 未設定では状態/logのみ |
+| 通知先と手段 | `BACKUP_ALERT_CMD`、`BACKUP_HEALTH_ALERT_CMD`、連絡先 | 実行禁止 | 決定済み（2026-12-07 Q8、`CEO_DECISIONS_20261207.md`）: 当面は両方未設定、毎朝の人の目での確認（`ops/BACKUP_RESTORE_OPERATIONS.md` §2a）。確認する人を決める |
 | NAS上文書ルート | `DOCUMENT_STORAGE_DIR` | 実行禁止 | 実在・空・非 symlink・0700前提 |
 | backup宛先・state・鍵 | `BACKUP_ROOT` 等 | 実行禁止 | primary/secondary/state、GPG公開鍵・検証keyring・manifest鍵を決める |
 | 初期admin作成 | `p7/bootstrap` の確定手順 | 本番開始禁止 | seed を本番で使わない |
