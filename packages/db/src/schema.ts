@@ -168,7 +168,9 @@ export const users = pgTable('users', {
 }, (table) => [
   // 0031 compares as text so the enum value added in the same run is not used.
   check('users_role_valid', sql`(${table.role})::text in ('admin', 'staff', 'viewer', 'auditor')`),
-  check('users_display_language_vocabulary', sql`${table.displayLanguage} is null or ${table.displayLanguage} in ('ja', 'ja-ko', 'ko')`)
+  check('users_display_language_vocabulary', sql`${table.displayLanguage} is null or ${table.displayLanguage} in ('ja', 'ja-ko', 'ko')`),
+  // p8/login-ci Q4 (0036): one login name whatever its letter case, over every row (soft-deleted too).
+  uniqueIndex('users_username_lower_unique').on(sql`lower(${table.username})`)
 ]);
 
 export const sessions = pgTable('sessions', {
@@ -203,6 +205,8 @@ export const accounts = pgTable('accounts', {
   check('accounts_address_length', sql`${table.address} is null or char_length(${table.address}) between 1 and 300`),
   check('accounts_phone_length', sql`${table.phone} is null or char_length(${table.phone}) between 6 and 20`),
   unique('accounts_active_role_name_unique').on(table.name, table.role),
+  // p8/login-ci Q5 (0036): one partner name per role whatever its full-width / half-width form (NFKC), every row.
+  uniqueIndex('accounts_role_name_nfkc_unique').on(table.role, sql`normalize(${table.name}, NFKC)`),
   index('accounts_role_idx').on(table.role)
 ]);
 

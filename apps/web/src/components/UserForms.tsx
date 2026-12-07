@@ -78,6 +78,7 @@ export function UserCreateForm({ action }: { action: FormAction }) {
   const [state, formAction, pending] = useActionState(action, null);
   const password = state?.ok && typeof state.oneTimePassword === 'string' ? state.oneTimePassword : null;
   const displayNameHintId = useId();
+  const loginNameHintId = useId();
   const formRef = useRef<HTMLFormElement>(null);
   const resetFor = useRef<typeof state>(null);
   // p7/polish fix 3 (review Low-1): a ref-held lock like the shell's (P0 R05 H7) — React's
@@ -105,7 +106,11 @@ export function UserCreateForm({ action }: { action: FormAction }) {
     >
       <label className="p7-users-field">
         ログイン名 <Ko>로그인 이름</Ko>
-        <input name="username" type="text" required minLength={3} maxLength={64} autoComplete="off" inputMode="email" />
+        <input name="username" type="text" required minLength={3} maxLength={64} autoComplete="off" inputMode="email" aria-describedby={loginNameHintId} />
+        {/* p8/login-ci Q4: login names are one name whatever their letter case (0036). */}
+        <span id={loginNameHintId} className="p7-users-hint">
+          大文字・小文字は区別しません（Tanaka と tanaka は同じです）。 <Ko>대문자·소문자는 구별하지 않습니다(Tanaka와 tanaka는 같습니다).</Ko>
+        </span>
       </label>
       <label className="p7-users-field">
         表示名 <Ko>표시 이름</Ko>

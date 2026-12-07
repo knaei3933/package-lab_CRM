@@ -181,6 +181,7 @@ import {
   loginIpDelayDurationMs,
   loginLockDurationMs
 } from './login-guard.js';
+import { sameLoginName } from './name-keys.js';
 import { buildAuditViewForRole, type AuditHistoryRow } from './audit-view.js';
 import {
   classifyDatabaseError,
@@ -1376,7 +1377,9 @@ export function createApp({
     const sourceEntityId = loginGuardSourceEntity(remoteAddress);
     const now = new Date();
 
-    const [user] = await db.select().from(users).where(eq(users.username, body.username)).limit(1);
+    // p8/login-ci Q4: the login name is matched whatever its letter case, by the
+    // same lower() that 0036's unique index holds, so at most one row answers.
+    const [user] = await db.select().from(users).where(sameLoginName(users.username, body.username)).limit(1);
     // Unknown, stopped and deleted accounts perform the same scrypt work as
     // existing accounts (the decoy has the exact stored shape, see its comment).
     // This keeps response timing from becoming a username oracle.

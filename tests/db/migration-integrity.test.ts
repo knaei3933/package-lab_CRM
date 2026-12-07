@@ -156,17 +156,17 @@ describe('drizzle migration ordering and 0021', () => {
     const journal = JSON.parse(
       await readFile(path.resolve(process.cwd(), 'packages/db/drizzle/meta/_journal.json'), 'utf8')
     ) as { entries: Array<{ idx: number; when: number; tag: string }> };
-    expect(journal.entries).toHaveLength(36);
+    expect(journal.entries).toHaveLength(37);
     for (let index = 1; index < journal.entries.length; index += 1) {
       expect(journal.entries[index]!.when, journal.entries[index]!.tag)
         .toBeGreaterThan(journal.entries[index - 1]!.when);
     }
     expect(journal.entries.at(-1)).toMatchObject({
-      idx: 35,
-      tag: '0035_p7_impact_amount_nonnegative_check',
+      idx: 36,
+      tag: '0036_p8_login_name_ci_partner_name_nfkc',
       when: expect.any(Number)
     });
-    expect(journal.entries.at(-1)!.when).toBeGreaterThan(1796941560000);
+    expect(journal.entries.at(-1)!.when).toBeGreaterThan(1797027960000);
 
     // Schema and SQL migrations must agree; 0021 adds an irreversible enum value.
     expect(filmSupplyOrderStatus.enumValues).toContain('CANCELLED');
@@ -193,8 +193,8 @@ describe('drizzle migration ordering and 0021', () => {
       expect(await enumValues(url)).toContain('CANCELLED');
       expect(await enumValues(url)).toEqual(expect.arrayContaining(['CANCELLATION_REVIEW', 'CANCELLED']));
       const rows = await migrationRows(url);
-      expect(rows).toHaveLength(36);
-      expect(rows.at(-1)).toMatchObject({ created_at: '1797027960000' });
+      expect(rows).toHaveLength(37);
+      expect(rows.at(-1)).toMatchObject({ created_at: '1797114360000' });
     } finally {
       await pool.end();
     }
@@ -212,7 +212,7 @@ describe('drizzle migration ordering and 0021', () => {
       encoding: 'utf8'
     });
     expect(result.stdout).toContain('migrations applied successfully');
-    expect(await migrationRows(url)).toHaveLength(36);
+    expect(await migrationRows(url)).toHaveLength(37);
     const functionClient = new pg.Client({ connectionString: url });
     await functionClient.connect();
     const functionConfig = await functionClient.query(`
@@ -242,8 +242,8 @@ describe('drizzle migration ordering and 0021', () => {
 
       await migrate(drizzle(pool), { migrationsFolder: path.join(tempRoot, 'drizzle') });
       const rows = await migrationRows(url);
-      expect(rows).toHaveLength(36);
-      expect(rows.at(-1)).toMatchObject({ created_at: '1797027960000' });
+      expect(rows).toHaveLength(37);
+      expect(rows.at(-1)).toMatchObject({ created_at: '1797114360000' });
       const values = await enumValues(url);
       expect(values).toContain('CANCELLED');
       expect(values.indexOf('CANCELLED')).toBe(values.length - 1);
@@ -292,7 +292,7 @@ describe('drizzle migration ordering and 0021', () => {
 
       await migrate(drizzle(pool), { migrationsFolder: path.join(tempRoot, 'drizzle') });
 
-    expect(await migrationRows(url)).toHaveLength(36);
+    expect(await migrationRows(url)).toHaveLength(37);
       const afterColumns = await tableSchema();
       // P2 (0025-0031) adds columns and tables of its own; they are checked in
       // tests/db/p2-migration-integrity.test.ts. Everything else must be unchanged.
@@ -374,7 +374,7 @@ describe('drizzle migration ordering and 0021', () => {
       // and guarded constraint let the same pending migration replay safely.
       await writeFile(failingFile, original);
       await migrate(drizzle(pool), { migrationsFolder: staged });
-      expect(await migrationRows(url)).toHaveLength(36);
+      expect(await migrationRows(url)).toHaveLength(37);
       expect(await enumValues(url)).toContain('CANCELLED');
     } finally {
       await pool.end();

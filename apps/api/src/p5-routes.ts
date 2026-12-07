@@ -12,6 +12,10 @@ import type { AuditInput } from './p2-routes.js';
 import { normalizeRecipientEmail, postgresCode } from './p2-routes.js';
 import { PROFILE_FIELDS, PROFILE_PARSERS, type ProfileField } from './partner-profile.js';
 import { decodePartnerCursor, encodePartnerCursor, keyOfRow, partnerCursorFingerprint, partnerKeysetFilter, partnerOrder, type PartnerCursor, type PartnerKey } from './partner-cursor.js';
+import { PARTNER_NAME_UNIQUE_INDEXES, samePartnerName } from './name-keys.js';
+
+/** p8/login-ci Q5: says that a name differing only in full-width / half-width form is the same name. */
+export const PARTNER_NAME_DUPLICATE_MESSAGE = '同じ名前の顧客がすでに登録されています（全角・半角の違いだけの名前も同じとみなします）。一覧で確認してください';
 
 /**
  * P5 R5 (audit44b REMAINING §1, the premise of N4): 取引先の連絡先. The sender
@@ -386,8 +390,9 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
     const [createdAuditId, emailAuditId] = [uuidv7(now), uuidv7(now)].sort() as [string, string];
     try {
       await db.transaction(async (tx) => {
+        // p8/login-ci Q5: full-width / half-width forms of one name are one name (0036, NFKC).
         const [sameName] = await tx.select({ id: accounts.id }).from(accounts)
-          .where(and(eq(accounts.name, name), eq(accounts.role, CREATABLE_ROLE))).limit(1);
+          .where(and(samePartnerName(accounts.name, name), eq(accounts.role, CREATABLE_ROLE))).limit(1);
         if (sameName) throw Object.assign(new Error('duplicate'), { code: '23505', field: 'name' });
         await tx.insert(accounts).values(row);
         await recordAuditEvent(tx, {
@@ -423,7 +428,7 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
         const constraint = String((error as { cause?: { constraint?: string } }).cause?.constraint ?? (error as { constraint?: string }).constraint ?? '');
         const field = (error as { field?: string }).field ?? (/external_code/.test(constraint) ? 'externalCode' : 'name');
         return reply(context, {
-          error: field === 'name' ? '同じ名前の顧客がすでに登録されています。一覧で確認してください' : 'この取引先コードはすでに使われています',
+          error: field === 'name' ? PARTNER_NAME_DUPLICATE_MESSAGE : 'この取引先コードはすでに使われています',
           code: 'PARTNER_ACCOUNT_DUPLICATE',
           field
         }, 409);
@@ -498,7 +503,8 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
         if (/external_code/.test(constraint)) return { duplicateCode: true as const };
         // fix1 (L-4): (name, role) is unique over soft-deleted rows too. No live セブン化学 was found under
         // the lock, so this is a deleted row with the same name — say that, not "already registered".
-        if (constraint === 'accounts_active_role_name_unique') return { duplicateDeletedName: true as const };
+        // p8/login-ci Q5: 0036's NFKC index answers the same way (a deleted row whose name differs only in width).
+        if (PARTNER_NAME_UNIQUE_INDEXES.has(constraint)) return { duplicateDeletedName: true as const };
         return { exists: true as const };
       }
       throw error;
@@ -603,7 +609,7 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
         .filter((field) => locked[field] !== identity.identity[field]);
       if (changedFields.length === 0) return { changed: false as const, account: locked, changedFields };
       const [sameName] = await tx.select({ id: accounts.id }).from(accounts)
-        .where(and(eq(accounts.name, identity.identity.name), eq(accounts.role, CUSTOMER_ROLE), ne(accounts.id, accountId))).limit(1);
+        .where(and(samePartnerName(accounts.name, identity.identity.name), eq(accounts.role, CUSTOMER_ROLE), ne(accounts.id, accountId))).limit(1);
       if (sameName) throw Object.assign(new Error('duplicate'), { code: '23505', field: 'name' });
       if (identity.identity.externalCode !== null) {
         const [sameCode] = await tx.select({ id: accounts.id }).from(accounts)
@@ -634,7 +640,7 @@ export function registerP5Routes(app: Hono<any>, { db, recordAuditEvent }: P5Rou
     if (!outcome) return reply(context, notFound, 404);
     if ('duplicate' in outcome) {
       return reply(context, {
-        error: outcome.duplicate.field === 'name' ? '同じ名前の顧客がすでに登録されています。一覧で確認してください' : 'この取引先コードはすでに使われています',
+        error: outcome.duplicate.field === 'name' ? PARTNER_NAME_DUPLICATE_MESSAGE : 'この取引先コードはすでに使われています',
         code: 'PARTNER_ACCOUNT_DUPLICATE',
         field: outcome.duplicate.field
       }, 409);

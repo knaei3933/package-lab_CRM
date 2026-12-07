@@ -230,10 +230,10 @@ describe('P2 migrations on an empty database', () => {
     await migrate(drizzle(pool), { migrationsFolder: fullFolder });
   });
 
-  it('records all 36 migrations, ending with 0035 (impact amount check)', async () => {
-    expect(await migrationCount(pool)).toBe(36);
+  it('records all 37 migrations, ending with 0036 (login name case, partner name width)', async () => {
+    expect(await migrationCount(pool)).toBe(37);
     const last = await pool.query('select created_at::text as created_at from drizzle.__drizzle_migrations order by id desc limit 1');
-    expect(last.rows[0].created_at).toBe('1797027960000');
+    expect(last.rows[0].created_at).toBe('1797114360000');
   });
 
   it('creates the four P2 tables', async () => {
@@ -343,8 +343,8 @@ describe('P2 migrations on a database already at 0024 with real rows', () => {
       await migrate(drizzle(pool), { migrationsFolder: fullFolder });
     });
 
-    it('applies the eleven new migrations (0025-0035)', async () => {
-      expect(await migrationCount(pool)).toBe(36);
+    it('applies the twelve new migrations (0025-0036)', async () => {
+      expect(await migrationCount(pool)).toBe(37);
     });
 
     it('keeps every original column of every existing row unchanged', async () => {
@@ -448,7 +448,7 @@ describe('P2 migrations on a database already at 0024 with real rows', () => {
 
       it('treats a drizzle re-run as a no-op', async () => {
         await migrate(drizzle(pool), { migrationsFolder: fullFolder });
-        expect(await migrationCount(pool)).toBe(36);
+        expect(await migrationCount(pool)).toBe(37);
       });
     });
   });
