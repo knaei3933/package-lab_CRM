@@ -43,6 +43,13 @@ async function unlock(arguments_: string[]) {
   });
 }
 
+function guardOnly(databaseUrl: string) {
+  return run('node', [path.resolve(process.cwd(), 'scripts/unlock-login-guard.mjs')], {
+    env: { ...process.env, DATABASE_URL: databaseUrl, ALLOW_PRODUCTION_LOGIN_UNLOCK: '0' },
+    encoding: 'utf8'
+  });
+}
+
 beforeAll(async () => {
   process.env.DOCUMENT_STORAGE_DIR = await mkdtemp(`${os.tmpdir()}/kanei-unlock-`);
   app = createApp({
@@ -129,5 +136,49 @@ describe('append-only login guard recovery', () => {
     expect(reset).toHaveLength(1);
     const acceptedFailure = await login('rotation_user_after_reset', 'not-the-password', sourceIp);
     expect(acceptedFailure.status).toBe(401);
+  });
+});
+
+describe('login unlock database guard', () => {
+  it('allows the shared test database name without the production override flag', async () => {
+    await expect(guardOnly(
+      'postgresql://guard@127.0.0.1:5434/kanei_crm_mvp_test'
+    )).rejects.toMatchObject({
+      code: 2,
+      stderr: expect.stringContaining('usage for every identity at a source')
+    });
+  });
+
+  it('rejects a different host', async () => {
+    await expect(guardOnly(
+      'postgresql://guard@localhost:5434/kanei_crm_mvp_test'
+    )).rejects.toMatchObject({
+      code: 2,
+      stderr: expect.stringContaining('refusing non-test unlock')
+    });
+  });
+
+  it('rejects a different port', async () => {
+    await expect(guardOnly(
+      'postgresql://guard@127.0.0.1:5432/kanei_crm_mvp_test'
+    )).rejects.toMatchObject({
+      code: 2,
+      stderr: expect.stringContaining('refusing non-test unlock')
+    });
+  });
+
+  it('rejects host, port, and options query overrides', async () => {
+    const overrides = [
+      ['host', '10.10.10.3'],
+      ['port', '5439'],
+      ['options', '-c statement_timeout=1000']
+    ] as const;
+    for (const [key, value] of overrides) {
+      const url = `postgresql://guard@127.0.0.1:5434/kanei_crm_mvp_test?${key}=${encodeURIComponent(value)}`;
+      await expect(guardOnly(url)).rejects.toMatchObject({
+        code: 2,
+        stderr: expect.stringContaining('refusing non-test unlock')
+      });
+    }
   });
 });
