@@ -181,4 +181,13 @@ describe('login unlock database guard', () => {
       });
     }
   });
+
+  it('rejects a host or port query override even when it names the same 127.0.0.1:5434', async () => {
+    for (const query of ['host=127.0.0.1', 'port=5434']) {
+      await expect(guardOnly(`postgresql://guard@127.0.0.1:5434/kanei_crm_mvp_test?${query}`)).rejects.toMatchObject({
+        code: 2,
+        stderr: expect.stringContaining('refusing non-test unlock')
+      });
+    }
+  });
 });
