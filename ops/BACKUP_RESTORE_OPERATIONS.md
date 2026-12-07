@@ -29,8 +29,8 @@ NAS 上で Docker を使う場合でも、バックアップは host 側の syst
 
 | 項目 | 初期値 |
 |---|---|
-| バックアップ | 毎日 02:00 |
-| 復元訓練 | 毎月第 1 土曜 03:00 |
+| バックアップ | 毎日 02:00（代表決定 2026-12-07 Q8） |
+| 復元訓練 | 毎月第 1 土曜 03:00（月 1 回。代表決定 2026-12-07 Q8） |
 | 日次世代の保持 | 7 世代 |
 | 週次世代の保持 | 4 週分 |
 | 完全に古い暗号物の削除 | 35 日経過後、ただし保持ルール優先 |
@@ -38,6 +38,19 @@ NAS 上で Docker を使う場合でも、バックアップは host 側の syst
 | 異常判定 | 最後の完全成功から 26 時間超 |
 
 頻度・保持数・宛先・通知は環境変数で変える。RPO は代表者の決めごとであるため、26 時間は「毎日 + 2 時間の猶予」にすぎない。
+
+### 2a. 失敗の知らせと毎朝の確認（代表決定 2026-12-07 Q8）
+
+決定の記録は `docs/reports/CEO_DECISIONS_20261207.md`。失敗の知らせは当面、**毎朝の人の目での確認だけ**にする。
+
+- `BACKUP_ALERT_CMD`・`BACKUP_HEALTH_ALERT_CMD` は設定しない（`ops/kanei-backup.env.example` ではコメントのまま）。未設定のときは、結果は状態ファイルと journal にだけ残る（§5）。
+- `kanei-backup-failure.service` の `ExecStart` の橋（§11 の placeholder）は置かない。
+- 確認する人は、毎朝、点検の timer（08:00）が走ったあとに、次を見る。どれか 1 つでも合わなければ、その日のうちに原因を調べる。
+  1. `systemctl status kanei-backup.service kanei-backup-health.service` で、どちらも前回の終わりが失敗（`failed`）でない。
+  2. `${BACKUP_STATE_DIR}/last-health.json` の `passed` が `true`、`problems` が空、`checked_at` がその日の朝の点検の時刻（UTC の ISO 形式で書かれるので、日本時間に直して見る）。
+  3. `${BACKUP_STATE_DIR}/last-attempt.json` の `status` が `failed`・`retention_cleanup_failed`・`publication_cleanup_failed` でない。
+- 復元訓練（月 1 回）の日は、あわせて `DRILL_REPORT` が `passed: true` であることを見る（§8）。
+- メール・チャットで知らせるようにするのは、宛先・URL の秘密の置き場所を決めてから（Q8 の (b)(c)、別の承認）。保存先と RPO は、この決定では決まっていない（K19 の残り）。
 
 ## 3. systemd unit の導入手順（承認後）
 
@@ -187,7 +200,7 @@ BACKUP_ROOT=/... BACKUP_SECONDARY_ROOT=/... BACKUP_STATE_DIR=/... \
 - DB client は `pg_dump`・`pg_restore`・`psql`・`createdb`・`dropdb` のすべてで `-w` と接続 timeout を使い、入力待ちにならない。
 - 一次だけ・二次だけにある古い集合は削除しない。prune が警告を出す。health は `retention_cleanup_failed`・`publication_cleanup_failed` を警告として表示する。
 - `MemoryDenyWriteExecute` は省略している。この機械の Node v20.20.2 で、`PR_SET_MDWE` を子プロセスにだけかけて確かめた結果、`node -e 'console.log(1+1)'` も `import('pg')` も V8 の致命的エラー（rc=133）で落ちた。`node --jitless` は MDWE の下で動くが、`import pg` のあと undici が `WebAssembly is not defined` で終了コード 1 になり（MDWE なしでも同じ）、3e7 回の単純ループは約 10 倍遅い（30 ms → 317 ms）。Node 22 と実 systemd では確かめていない。外すか `--jitless` で残すかは代表者判断である。
-- `kanei-backup-failure.service` の `ExecStart` は placeholder であり、リポジトリ実装ではない。operator が別途用意する。backup unit と health unit の両方が `OnFailure` を持つため、1 回の障害で通知が複数来る可能性がある。
+- `kanei-backup-failure.service` の `ExecStart` は placeholder であり、リポジトリ実装ではない。代表決定 2026-12-07 Q8 により、当面は橋を置かず、毎朝の人の目での確認（§2a）で失敗を拾う。backup unit と health unit の両方が `OnFailure` を持つため、1 回の障害で通知が複数来る可能性がある。
 
 ## 10. CI
 
