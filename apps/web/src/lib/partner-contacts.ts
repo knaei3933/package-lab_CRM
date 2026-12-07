@@ -204,6 +204,17 @@ export function isPhoneNumber(value: string): boolean {
   return /^\+?[0-9() -]+$/.test(text) && digits.length >= 6 && digits.length <= 15 && text.length >= 6 && text.length <= 20;
 }
 
+/**
+ * The web's first check of the three profile fields (the API repeats it and is the gate). Shared by the customer
+ * (/partners) and, since p8/small Q6, the maker (/makers) forms, so both say the same words.
+ */
+export function profileProblem(postalCode: string, address: string, phone: string): string | null {
+  if (postalCode.length > 0 && normalizePostalCode(postalCode) === null) return '郵便番号は 7 桁の数字（例: 100-0005）で入力してください。';
+  if ([...address].length > 300) return '住所は 300 文字までで入力してください。';
+  if (phone.length > 0 && !isPhoneNumber(phone)) return '電話番号は数字とハイフンで入力してください（例: 03-1234-5678）。';
+  return null;
+}
+
 export interface PartnerHistoryEvent {
   id: string;
   action: string;

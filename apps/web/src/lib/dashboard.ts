@@ -716,6 +716,8 @@ const READ_ONLY_ACTIONS: ReadonlySet<string> = new Set(ACTIVITY_EXCLUDED_ACTIONS
 
 export const ACTION_LABELS: Readonly<Record<string, string>> = {
   PROJECT_CREATED: '案件を作成',
+  // p8/small Q7: the first order made the project 「有効」 (automatic).
+  PROJECT_ACTIVATED: '最初の発注で案件を有効に',
   // p5 R10: the representative's assignment records (they fell back to 「記録を記録」).
   PROJECT_ASSIGNMENT_CREATED: '担当を割り当て',
   PROJECT_ASSIGNMENT_REMOVED: '担当を外す',
@@ -729,6 +731,8 @@ export const ACTION_LABELS: Readonly<Record<string, string>> = {
   PARTNER_IDENTITY_UPDATED: '顧客の名前・コードを変更',
   PARTNER_ACTIVATION_UPDATED: '顧客の使用停止・再開',
   MAKER_ACCOUNT_IDENTITY_UPDATED: 'メーカーの名前を変更',
+  // p8/small Q6: the maker's address / telephone (the representative's only).
+  MAKER_ACCOUNT_PROFILE_UPDATED: 'メーカーの住所・電話を変更',
   MAKER_ACCOUNT_ACTIVATION_UPDATED: 'メーカーの使用停止・再開',
   MAKER_RECIPIENT_ADDRESS_CREATED: 'メーカーの宛先を登録',
   MAKER_RECIPIENT_ADDRESS_UPDATED: 'メーカーの宛先を変更',

@@ -4,6 +4,7 @@ import { revalidatePath } from 'next/cache';
 import { callApi } from '../../lib/api';
 import { recordIdOf, refreshesListOn, refusalState } from '../../lib/action-result';
 import { RECIPIENT_EMAIL_INVALID_MESSAGE } from '../../lib/form-messages';
+import { profileProblem } from '../../lib/partner-contacts';
 import { isUuidLike, MAKER_NAME_DUPLICATE_MESSAGE, RECIPIENT_DUPLICATE_MESSAGE } from '../../lib/maker-master';
 import { idempotencyKeyOf } from '../../lib/project-context';
 import type { ActionState } from '../../lib/types';
@@ -51,11 +52,22 @@ export async function createMakerAccountAction(_prev: ActionState | null, formDa
   if (name.length === 0) return missing('メーカーの名前を入力してください。');
   if (name.length > 200) return missing('メーカーの名前は200文字までです。');
   if (externalCode.length > 64) return missing('取引先コードは64文字までです。');
+  // p8/small Q6: the optional postal code / address / telephone, checked as on /partners (the API is the gate).
+  const postalCode = field(formData, 'postalCode');
+  const address = field(formData, 'address');
+  const phone = field(formData, 'phone');
+  const problem = profileProblem(postalCode, address, phone);
+  if (problem) return missing(problem);
+  const body: Record<string, string> = { name };
+  if (externalCode.length > 0) body.externalCode = externalCode;
+  if (postalCode.length > 0) body.postalCode = postalCode;
+  if (address.length > 0) body.address = address;
+  if (phone.length > 0) body.phone = phone;
   return send(
     formData,
     'POST',
     '/api/maker-accounts',
-    externalCode.length > 0 ? { name, externalCode } : { name },
+    body,
     `メーカー「${name}」を追加しました。`,
     MAKER_NAME_DUPLICATE_MESSAGE
   );
@@ -147,6 +159,37 @@ export async function updateMakerActivationAction(_prev: ActionState | null, for
       message: changed
         ? (activation === 'stop' ? 'このメーカーを使用停止にしました。新しい案件には選べません。' : 'このメーカーの使用を再開しました。')
         : '変更はありません（すでにその状態です）。',
+      changedId: recordIdOf(result.data)
+    };
+  }
+  if (refreshesListOn(result.code)) revalidatePath('/makers');
+  return refusalState(result);
+}
+
+/**
+ * p8/small Q6 (G3): the maker's postal code / address / telephone (PATCH /api/maker-accounts/:id/profile), the
+ * customer's form on /partners for a maker. All three are sent; a blank one clears it. The API is the gate
+ * (admin only) and writes the audit row with the earlier values.
+ */
+export async function updateMakerProfileAction(_prev: ActionState | null, formData: FormData): Promise<ActionState> {
+  const accountId = field(formData, 'accountId');
+  const postalCode = field(formData, 'postalCode');
+  const address = field(formData, 'address');
+  const phone = field(formData, 'phone');
+  if (!isUuidLike(accountId)) return missing('メーカーを読み取れませんでした。画面を再読み込みしてください。');
+  const problem = profileProblem(postalCode, address, phone);
+  if (problem) return missing(problem);
+  const result = await callApi(`/api/maker-accounts/${encodeURIComponent(accountId)}/profile`, {
+    method: 'PATCH',
+    body: { postalCode: postalCode || null, address: address || null, phone: phone || null },
+    idempotencyKey: idempotencyKeyOf(formData)
+  });
+  if (result.ok) {
+    revalidatePath('/makers');
+    const changed = (result.data as { changed?: unknown } | null)?.changed !== false;
+    return {
+      ok: true,
+      message: changed ? '住所・郵便番号・電話番号を保存しました。変更は履歴に残ります。' : '変更はありません（同じ内容がすでに登録されています）。',
       changedId: recordIdOf(result.data)
     };
   }

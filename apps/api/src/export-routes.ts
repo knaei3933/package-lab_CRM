@@ -353,7 +353,8 @@ export function registerExportRoutes(app: Hono<any>, { db, recordAuditEvent, sna
     }
     const [project] = await db.select({
       id: projects.id, code: projects.code, deletedAt: projects.deletedAt,
-      endCustomerAccountId: projects.endCustomerAccountId, sevenAccountId: projects.sevenAccountId
+      endCustomerAccountId: projects.endCustomerAccountId, sevenAccountId: projects.sevenAccountId,
+      makerAccountId: projects.makerAccountId
     }).from(projects).where(eq(projects.id, projectId)).limit(1);
     if (!project || project.deletedAt) return context.json({ error: '案件が見つかりません', code: 'PROJECT_NOT_FOUND' }, 404);
 
@@ -387,7 +388,9 @@ export function registerExportRoutes(app: Hono<any>, { db, recordAuditEvent, sna
           isNull(auditEvents.projectId),
           inArray(auditEvents.action, ['PARTNER_CONTACT_EMAIL_UPDATED', 'PARTNER_PROFILE_UPDATED', 'PARTNER_IDENTITY_UPDATED', 'PARTNER_ACTIVATION_UPDATED']),
           inArray(auditEvents.entityId, partnerIds)
-        )
+        ),
+        // p8/small Q6: its maker's address / telephone changes (this export is the representative's only).
+        and(isNull(auditEvents.projectId), eq(auditEvents.action, 'MAKER_ACCOUNT_PROFILE_UPDATED'), eq(auditEvents.entityId, project.makerAccountId))
       ),
       ...filters
     )!;

@@ -110,6 +110,8 @@ export const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   PARTNER_IDENTITY_UPDATED: '取引先の名前・コードを変更',
   PARTNER_ACTIVATION_UPDATED: '取引先の使用停止・再開',
   MAKER_ACCOUNT_IDENTITY_UPDATED: 'メーカーの名前を変更',
+  // p8/small Q6 (admin only): the project's maker's address / telephone changed.
+  MAKER_ACCOUNT_PROFILE_UPDATED: 'メーカーの住所・電話を変更',
   MAKER_ACCOUNT_ACTIVATION_UPDATED: 'メーカーの使用停止・再開',
   FILLING_DELIVERY_CONFIRMED: '充填製品納品の確認を記録'
 };

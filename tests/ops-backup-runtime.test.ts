@@ -29,6 +29,10 @@ const verifyDb = `kanei_backup_verify_${runId}`;
 const corruptDb = `kanei_backup_verify_${runId}_broken`;
 const rowDb = `kanei_backup_verify_${runId}_rowdel`;
 const rowTargetDb = `kanei_backup_verify_${runId}_rowtarget`;
+// p8/small Q9: the restore target whose sessions are read after the restore.
+const sessionsTargetDb = `kanei_backup_verify_${runId}_sessions`;
+/** p8/small Q9: the time of the source session that was already ended before the backup (kept as it was). */
+const SESSION_ENDED_AT = '2026-01-02T03:04:05.000Z';
 const drillDb = `kanei_restore_drill_${runId}`;
 const drillUrl = (() => {
   const url = new URL(databaseUrl);
@@ -441,12 +445,27 @@ beforeAll(async () => {
     env: { ...process.env, PGDATABASE: sourceDb, PGHOST: '127.0.0.1', PGPORT: '5434', PGUSER: new URL(databaseUrl).username, PGPASSWORD: decodeURIComponent(new URL(databaseUrl).password) },
     timeout: 30_000
   });
+  // p8/small Q9: the source holds three sessions — one alive, one expired but never revoked, one already ended.
+  const source = new pg.Client({ connectionString: sourceUrl });
+  await source.connect();
+  try {
+    const { rows: [user] } = await source.query('select id from users order by id limit 1');
+    await source.query(
+      `insert into sessions (id, user_id, token_hash, expires_at, revoked_at) values
+        (gen_random_uuid(), $1, $2, now() + interval '1 day', null),
+        (gen_random_uuid(), $1, $3, now() - interval '1 day', null),
+        (gen_random_uuid(), $1, $4, now() + interval '1 day', $5::timestamptz)`,
+      [user.id, `q9-live-${runId}`, `q9-expired-${runId}`, `q9-ended-${runId}`, SESSION_ENDED_AT]
+    );
+  } finally {
+    await source.end();
+  }
 }, 180_000);
 
 afterAll(async () => {
   await Promise.allSettled([
     dropDatabase(sourceDb), dropDatabase(verifyDb), dropDatabase(corruptDb), dropDatabase(rowDb),
-    dropDatabase(rowTargetDb)
+    dropDatabase(rowTargetDb), dropDatabase(sessionsTargetDb)
   ]);
   await Promise.allSettled([
     root ? rm(root, { recursive: true, force: true }) : Promise.resolve(),
@@ -480,6 +499,9 @@ describe('backup and restore runtime operations', () => {
     expect(report.row_count_mismatches).toEqual([]);
     expect(report.documents.checked).toBe(6);
     expect(report.documents.missing_or_mismatch).toBe(0);
+    // p8/small Q9: the restore proof ended the two sessions that were not ended; the source keeps its own.
+    expect(report.sessions).toEqual({ ended_at_restore: 2, not_revoked: 0 });
+    expect(await queryScalar(sourceDb, 'select count(*) from sessions where revoked_at is null')).toBe('2');
     expect(await databaseExists(verifyDb)).toBe(false);
     expect((await readFile(alertFile, 'utf8')).includes('completed')).toBe(true);
     expect(await stat(path.join(state, 'backup.lock')).then(value => value.isFile())).toBe(true);
@@ -649,6 +671,69 @@ describe('backup and restore runtime operations', () => {
     expect(report.passed).toBe(false);
     expect(report.row_count_mismatches).toContain('audit_events');
     await dropDatabase(rowDb);
+  }, 180_000);
+
+  it('p8/small Q9: the restore ends every restored session right after pg_restore; one ended before keeps its time; a session left usable fails the report', async () => {
+    await dropDatabase(sessionsTargetDb);
+    await createDatabase(sessionsTargetDb);
+    const targetUrl = new URL(databaseUrl);
+    targetUrl.pathname = `/${sessionsTargetDb}`;
+    const restored = await mkdtemp(path.join(root, 'sessions-restored-'));
+    const reportPath = path.join(root, 'sessions-report.json');
+    const schemaPath = path.join(root, 'sessions-schema.json');
+    const libpq = {
+      PGDATABASE: sessionsTargetDb, PGHOST: '127.0.0.1', PGPORT: '5434',
+      PGUSER: new URL(databaseUrl).username, PGPASSWORD: decodeURIComponent(new URL(databaseUrl).password)
+    };
+    const onTarget = async (text: string) => {
+      const client = new pg.Client({ connectionString: targetUrl.toString() });
+      await client.connect();
+      try { return (await client.query(text)).rows; } finally { await client.end(); }
+    };
+    try {
+      const result = await execFileAsync(path.join(repo, 'scripts/restore-verification.sh'), [], {
+        cwd: repo,
+        env: {
+          ...process.env,
+          RESTORE_DATABASE_URL: targetUrl.toString(), RESTORE_TARGET_DB: sessionsTargetDb, RESTORE_CONFIRM_TOKEN: 'kanei-restore-confirm-20261119',
+          BACKUP_DATABASE_GPG: successArtifacts.database, BACKUP_DOCUMENTS_GPG: successArtifacts.documents, BACKUP_MANIFEST_GPG: successArtifacts.manifest,
+          RESTORE_GPG_HOMEDIR: gpgHome, RESTORED_STORAGE_DIR: restored, RESTORE_SOURCE_STORAGE_DIR: documents,
+          RESTORE_REPORT: reportPath, RESTORE_SCHEMA_REPORT: schemaPath
+        },
+        timeout: 120_000
+      });
+      // The stage runs after the database and before the documents (nothing reads the restored database before it).
+      const stages = result.stdout.split('\n').filter(line => line.startsWith('restore stage: '));
+      expect(stages.slice(stages.indexOf('restore stage: database'), stages.indexOf('restore stage: documents') + 1))
+        .toEqual(['restore stage: database', 'restore stage: sessions', 'restore stage: sessions ended (2)', 'restore stage: documents']);
+      const report = JSON.parse(await readFile(reportPath, 'utf8'));
+      expect(report.passed).toBe(true);
+      expect(report.sessions).toEqual({ ended_at_restore: 2, not_revoked: 0 });
+      // Revoked, not deleted: three rows, none usable, and the one ended before the backup keeps its own time.
+      const rows = await onTarget('select token_hash, revoked_at from sessions order by token_hash');
+      expect(rows).toHaveLength(3);
+      expect(rows.every(row => row.revoked_at !== null)).toBe(true);
+      const ended = rows.find(row => row.token_hash === `q9-ended-${runId}`);
+      expect(new Date(ended.revoked_at).toISOString()).toBe(SESSION_ENDED_AT);
+      expect(report.row_count_mismatches).toEqual([]);
+
+      // The report fails closed: a session made usable again after the stage is counted and fails it.
+      await onTarget(`update sessions set revoked_at = null where token_hash = 'q9-live-${runId}'`);
+      const manifest = path.join(root, 'sessions-manifest.json');
+      await execFileAsync('gpg', ['--homedir', gpgHome, '--batch', '--quiet', '--yes', '--output', manifest, '--decrypt', successArtifacts.manifest], { timeout: 30_000 });
+      const failedReport = path.join(root, 'sessions-report-failed.json');
+      const failure = await execFileAsync('node', [
+        path.join(repo, 'scripts/restore-verification.mjs'), '--database', sessionsTargetDb, '--restored', restored, '--source', documents,
+        '--started', String(Math.floor(Date.now() / 1000)), '--report', failedReport, '--schema-report', schemaPath,
+        '--expected-manifest', manifest, '--sessions-revoked', '2'
+      ], { cwd: repo, env: { ...process.env, ...libpq }, timeout: 60_000 }).then(() => null, (error: { code?: number }) => error);
+      expect(failure?.code).toBe(1);
+      const failed = JSON.parse(await readFile(failedReport, 'utf8'));
+      expect(failed.passed).toBe(false);
+      expect(failed.sessions).toEqual({ ended_at_restore: 2, not_revoked: 1 });
+    } finally {
+      await dropDatabase(sessionsTargetDb);
+    }
   }, 180_000);
 
   it('records SIGTERM as failed, alerts, cleans work and verification database', async () => {

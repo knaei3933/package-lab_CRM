@@ -1,7 +1,8 @@
 import { ActionForm } from './ActionForm';
 import { Bilingual } from './Bilingual';
 import { CheckboxField, TextField } from './fields';
-import { addRecipientAddressAction, createMakerAccountAction, updateMakerActivationAction, updateMakerIdentityAction, updateRecipientAddressAction } from '../app/makers/actions';
+import { ProfileFields } from './ProfileFields';
+import { addRecipientAddressAction, createMakerAccountAction, updateMakerActivationAction, updateMakerIdentityAction, updateMakerProfileAction, updateRecipientAddressAction } from '../app/makers/actions';
 import type { MakerAccountsRead, MakerAccountView, MakerRecipientAddressView } from '../lib/maker-master';
 
 /**
@@ -69,6 +70,7 @@ function MakerPanel({ maker, showKorean }: { maker: MakerAccountView; showKorean
         {maker.externalCode ? <span className="p1-muted-inline">取引先コード <span translate="no">{maker.externalCode}</span></span> : null}
         {maker.isActive ? null : <span className="p2-maker-tag p2-maker-tag--off">使用停止</span>}
       </h2>
+      <MakerProfileFacts maker={maker} />
       {maker.recipientAddresses.length === 0 ? (
         <p className="p1-muted">宛先がまだありません。下のフォームから追加します。</p>
       ) : (
@@ -83,6 +85,14 @@ function MakerPanel({ maker, showKorean }: { maker: MakerAccountView; showKorean
           <input type="hidden" readOnly name="accountId" value={maker.id} />
           <TextField name="name" label="メーカーの名前" required width={420} autoComplete="off"
             defaultValue={maker.name} hint="200文字まで。同じ名前のメーカーは登録できません（全角・半角の違いだけの名前も同じとみなします）。" />
+        </ActionForm>
+      </div>
+      <div className="p2-maker-add">
+        <ActionForm action={updateMakerProfileAction} submitLabel="住所・電話を保存する" submitContext={maker.name}
+          hint="前の値は監査履歴に残ります。発行ずみの書類・送信記録は書きかえません。"
+          hintKo="이전 값은 감사 이력에 남습니다. 이미 발행된 서류·송신 기록은 바꾸지 않습니다.">
+          <input type="hidden" readOnly name="accountId" value={maker.id} />
+          <ProfileFields account={maker} />
         </ActionForm>
       </div>
       <div className="p2-maker-add" data-maker-activation={maker.isActive ? 'active' : 'inactive'}>
@@ -128,6 +138,21 @@ function MakerPanel({ maker, showKorean }: { maker: MakerAccountView; showKorean
         </ActionForm>
       </div>
     </section>
+  );
+}
+
+/** p8/small Q6: the customer panel's line (/partners) for a maker: 〒, address and telephone, or 未登録. */
+function MakerProfileFacts({ maker }: { maker: MakerAccountView }) {
+  const set = Boolean(maker.postalCode || maker.address || maker.phone);
+  return (
+    <p className="p2-recipient-facts" data-profile={set ? 'set' : 'unset'}>
+      {set ? (
+        <>
+          住所: {maker.postalCode ? <span translate="no">〒{maker.postalCode} </span> : null}{maker.address ? <span>{maker.address}</span> : <>（未登録）</>}
+          {' ／ '}電話: {maker.phone ? <span translate="no">{maker.phone}</span> : <>（未登録）</>}
+        </>
+      ) : <>住所・電話: 未登録</>}
+    </p>
   );
 }
 
@@ -182,6 +207,9 @@ function AddMakerPanel() {
         <div className="form-row">
           <TextField name="name" label="メーカーの名前" required width={320} hint="200文字まで" autoComplete="off" />
           <TextField name="externalCode" label="取引先コード（任意）" width={200} hint="64文字まで" autoComplete="off" spellCheck={false} autoCapitalize="none" />
+        </div>
+        <div className="form-row">
+          <ProfileFields />
         </div>
       </ActionForm>
     </section>

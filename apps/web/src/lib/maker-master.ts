@@ -21,6 +21,10 @@ export interface MakerAccountView {
   id: string;
   name: string;
   externalCode: string | null;
+  /** p8/small Q6: only the company-wide master (admin) carries these; the project's recipient list never does. */
+  postalCode: string | null;
+  address: string | null;
+  phone: string | null;
   isActive: boolean;
   recipientAddresses: MakerRecipientAddressView[];
 }
@@ -88,6 +92,9 @@ export function makerOf(value: unknown): MakerAccountView | null {
     id: row.id,
     name: row.name,
     externalCode: typeof row.externalCode === 'string' && row.externalCode.length > 0 ? row.externalCode : null,
+    postalCode: typeof row.postalCode === 'string' && row.postalCode.length > 0 ? row.postalCode : null,
+    address: typeof row.address === 'string' && row.address.length > 0 ? row.address : null,
+    phone: typeof row.phone === 'string' && row.phone.length > 0 ? row.phone : null,
     isActive: row.isActive !== false,
     recipientAddresses: addresses.map(addressOf).filter((address): address is MakerRecipientAddressView => address !== null)
   };

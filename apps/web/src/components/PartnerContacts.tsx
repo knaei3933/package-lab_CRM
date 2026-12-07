@@ -2,6 +2,7 @@ import { ActionForm } from './ActionForm';
 import { Bilingual } from './Bilingual';
 import { KoGloss } from './RenderedContext';
 import { TextField } from './fields';
+import { ProfileFields } from './ProfileFields';
 import { createPartnerAccountAction, createSevenAccountAction, updatePartnerActivationAction, updatePartnerContactEmailAction, updatePartnerIdentityAction, updatePartnerProfileAction } from '../app/partners/actions';
 import { PARTNER_HISTORY_LABELS, PARTNER_HISTORY_LABELS_KO, PARTNER_LIST_SORTS, PARTNER_ROLE_LABELS, PARTNER_SORT_LABELS, partnerListHref } from '../lib/partner-contacts';
 import type { PartnerAccountsRead, PartnerAccountView, PartnerHistoryEvent, PartnerHistoryRead, PartnerPageFacts } from '../lib/partner-contacts';
@@ -245,19 +246,6 @@ function PartnerPanel({ account, showKorean }: { account: PartnerAccountView; sh
         </>
       ) : null}
     </section>
-  );
-}
-
-function ProfileFields({ account }: { account?: PartnerAccountView }) {
-  return (
-    <>
-      <TextField name="postalCode" label="郵便番号" width={140} autoComplete="off" spellCheck={false} inputMode="numeric"
-        defaultValue={account?.postalCode ?? ''} placeholder="100-0005" hint="7 桁の数字。空にすると消えます。" />
-      <TextField name="address" label="住所" width={480} autoComplete="off" defaultValue={account?.address ?? ''}
-        placeholder="東京都千代田区丸の内1-2-3" hint="300 文字まで。" />
-      <TextField name="phone" label="電話番号" width={200} autoComplete="off" spellCheck={false} inputMode="tel"
-        defaultValue={account?.phone ?? ''} placeholder="03-1234-5678" hint="数字とハイフン。空にすると消えます。" />
-    </>
   );
 }
 

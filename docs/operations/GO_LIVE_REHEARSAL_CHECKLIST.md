@@ -101,11 +101,11 @@
 | あて先 | 空の DB（公開表 0）。空でないと `restore target is not empty` で rc=2 |
 | 必要な変数 | `ops/kanei-restore-drill.env.example` の項目に加えて `RESTORE_TARGET_DB`・`RESTORED_STORAGE_DIR`（空のフォルダ）・`RESTORE_REPORT`（例のいちばん下のコメント。下の「気づき」2） |
 | 終了コード | rc=0、`restore verification report: …` |
-| 報告 | `passed: true`、`row_count_mismatches: []`、`documents.missing_or_mismatch: 0`、`schema_preflight.ok: true` |
+| 報告 | `passed: true`、`row_count_mismatches: []`、`documents.missing_or_mismatch: 0`、`schema_preflight.ok: true`、`sessions.not_revoked: 0` |
 | 中身 | 復元した DB で発注が `FILM_RECEIPT_ASSUMED_NO_ISSUE`、代表が**いまの**パスワードでログインできる（変える前のパスワードは断られる） |
-| 最後に全員のセッションを切る | バックアップには `sessions` も入っているので、復元した DB では、バックアップの時点で有効だったログインが期限まで生きかえる（パスワードを変えて切ったはずのログインも）。復元した DB を使い始める前に、全員のセッションを切る: `docker exec <DB のコンテナ> psql -U <DB の利用者> -d <復元した DB> -c 'update sessions set revoked_at = now() where revoked_at is null'`。通った印は `UPDATE <件数>`。そのあと全員がログインしなおす |
+| 全員のセッションが切れている | バックアップには `sessions` も入っているので、そのままだとバックアップの時点で有効だったログインが期限まで生きかえる（パスワードを変えて切ったはずのログインも）。代表の決定（Q9 (a)、2026-12-06）で、`restore-verification.sh` が復元のすぐあとに全員のセッションを切る（`ops/BACKUP_RESTORE_OPERATIONS.md` §12）。通った印は出力の `restore stage: sessions ended (<件数>)` と、報告の `sessions.not_revoked: 0`。そのあと全員がログインしなおす。スクリプトを使わずに戻した DB なら、使い始める前に手で切る: `docker exec <DB のコンテナ> psql -U <DB の利用者> -d <復元した DB> -c 'update sessions set revoked_at = now() where revoked_at is null'`（通った印は `UPDATE <件数>`） |
 
-終わったら、復元に使った DB と書類フォルダを名前を指定して消す（使いつづける DB なら、上の「全員のセッションを切る」まで終えてから使う）。
+終わったら、復元に使った DB と書類フォルダを名前を指定して消す（使いつづける DB なら、上の「全員のセッションが切れている」を確かめてから使う）。
 
 ## 気づき（手元リハーサルで分かった、手順でおぎなっていること）
 
