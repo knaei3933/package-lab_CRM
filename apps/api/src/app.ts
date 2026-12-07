@@ -525,6 +525,51 @@ export async function recordAuditEvent(writer: AuditEventWriter, input: AuditEve
 }
 
 /**
+ * p8/small Q7 (owner decision 2026-12-06, DECISIONS.md Q7 (a), G11 / rehearsal F9): the project's first
+ * 発注 (film supply order) makes the project 「有効」 (DRAFT → ACTIVE), in the caller's transaction, with its
+ * PROJECT_ACTIVATED audit row. One conditional update decides it: only a non-deleted DRAFT project with no
+ * other film supply order (deleted ones count: "first" means the first ever) changes. A project that already
+ * had orders before this rule (an old project) is not touched here — bringing those to ACTIVE is a separate,
+ * approved step on the production day. The order routes already hold the project write guard (advisory lock
+ * and ARCHIVED re-check, project-context.ts), and the row lock of the update orders two first orders: the
+ * second one finds ACTIVE and changes nothing. Returns whether the project was activated.
+ */
+async function activateProjectOnFirstOrder(tx: MakerPoTxExecutor, input: {
+  projectId: string;
+  orderId: string;
+  actorUserId: string;
+  now: Date;
+  auditId: string;
+  operation: 'film_order:create' | 'supply_order:create';
+}): Promise<boolean> {
+  const [activated] = await tx.update(projects)
+    .set({ status: 'ACTIVE', updatedAt: input.now })
+    .where(and(
+      eq(projects.id, input.projectId),
+      eq(projects.status, 'DRAFT'),
+      isNull(projects.deletedAt),
+      sql`not exists (select 1 from ${filmSupplyOrders} where ${filmSupplyOrders.projectId} = ${input.projectId} and ${filmSupplyOrders.id} <> ${input.orderId})`
+    ))
+    .returning({ code: projects.code, name: projects.name });
+  if (!activated) return false;
+  // The same keys as PROJECT_ARCHIVED / PROJECT_RESUMED (id, code, name, status).
+  const facts = { id: input.projectId, code: activated.code, name: activated.name };
+  await recordAuditEvent(tx, {
+    id: input.auditId,
+    projectId: input.projectId,
+    actorUserId: input.actorUserId,
+    action: 'PROJECT_ACTIVATED',
+    entityType: 'project',
+    entityId: input.projectId,
+    beforeState: { ...facts, status: 'DRAFT' },
+    afterState: { ...facts, status: 'ACTIVE' },
+    occurredAt: input.now,
+    requestMetadata: { operation: input.operation, automatic: true, rule: 'first_film_supply_order', filmSupplyOrderId: input.orderId }
+  });
+  return true;
+}
+
+/**
  * A maker PO transition lost its row-level race (T-25): another transaction
  * moved the PO between the read and the conditional update. The transaction is
  * rolled back and the caller receives 422 MAKER_PO_STATE_CHANGED, so exactly
@@ -1945,9 +1990,18 @@ export function createApp({
           && roleById.get(current.makerAccountId) === 'maker';
         if (!activeAccounts) return { refusal: 'PROJECT_ACCOUNT_INVALID' as const, project: current };
       }
-      // The current application creates only DRAFT work; there is no previous-active
-      // column, so resume intentionally returns to the same non-archived state.
-      const status = (wanted ? 'DRAFT' : 'ARCHIVED') as 'DRAFT' | 'ARCHIVED';
+      // p8/small Q7: a project can now be ACTIVE (its first order). There is no previous-status column, so a
+      // resume returns to the status the latest PROJECT_ARCHIVED row recorded before the stop (append-only);
+      // anything else — no such row, or a project stopped while DRAFT — resumes as DRAFT, as before.
+      let resumed: 'DRAFT' | 'ACTIVE' = 'DRAFT';
+      if (wanted) {
+        const [lastArchive] = await tx.select({ beforeState: auditEvents.beforeState }).from(auditEvents)
+          .where(and(eq(auditEvents.projectId, projectId), eq(auditEvents.entityId, projectId), eq(auditEvents.action, 'PROJECT_ARCHIVED')))
+          .orderBy(desc(auditEvents.occurredAt), desc(auditEvents.id))
+          .limit(1);
+        if ((lastArchive?.beforeState as { status?: unknown } | null | undefined)?.status === 'ACTIVE') resumed = 'ACTIVE';
+      }
+      const status = wanted ? resumed : 'ARCHIVED' as const;
       const updatedAt = new Date();
       await tx.update(projects).set({ status, updatedAt }).where(eq(projects.id, projectId));
       await recordAuditEvent(tx, {
@@ -2350,6 +2404,9 @@ export function createApp({
       deletedAt: null
     };
     let autoAdvanced: AppliedAutoStep[] = [];
+    let projectActivated = false;
+    // p8/small Q7: the creation row first, then the project's activation (same time, ids drawn and sorted).
+    const [createdAuditId, activatedAuditId] = [uuidv7(now), uuidv7(now)].sort() as [string, string];
     await db.transaction(async (tx) => {
       if (codeInput.mode === 'auto') order.code = await allocateFilmOrderCode(tx, project.code);
       await tx.insert(filmSupplyOrders).values(order);
@@ -2380,7 +2437,7 @@ export function createApp({
       }
       await recordAuditEvent(tx, {
         projectId,
-        id: uuidv7(now),
+        id: createdAuditId,
         actorUserId: user.id,
         action: 'FILM_SUPPLY_ORDER_CREATED',
         entityType: 'film_supply_order',
@@ -2388,6 +2445,9 @@ export function createApp({
         afterState: { ...order, lineCount: lines.length, codeSource: codeInput.mode },
         occurredAt: now,
         requestMetadata: { operation: 'film_order:create' }
+      });
+      projectActivated = await activateProjectOnFirstOrder(tx, {
+        projectId, orderId, actorUserId: user.id, now, auditId: activatedAuditId, operation: 'film_order:create'
       });
       // P1 R23: an order created against a registered and verified seven PO
       // is セブン化学発注書確認済 at once (same gate as the manual step).
@@ -2404,6 +2464,8 @@ export function createApp({
       codeSource: codeInput.mode,
       lines: createdLines,
       autoAdvanced,
+      // p8/small Q7: true when this first order made the project 「有効」 (DRAFT → ACTIVE).
+      projectActivated,
       // P0 R01 warning, now on the automatic step to SEVEN_PO_VERIFIED.
       warnings: undeterminedPaymentTermsWarnings(autoAdvanced, order.paymentTerms)
     }, 201);
@@ -5540,6 +5602,9 @@ export function createApp({
       deletedAt: null
     };
     let autoAdvanced: AppliedAutoStep[] = [];
+    let projectActivated = false;
+    // p8/small Q7: the creation row first, then the project's activation (same time, ids drawn and sorted).
+    const [createdAuditId, activatedAuditId] = [uuidv7(now), uuidv7(now)].sort() as [string, string];
     await db.transaction(async (tx) => {
       if (codeInput.mode === 'auto') {
         const [owner] = await tx.select({ code: projects.code }).from(projects).where(eq(projects.id, po.projectId)).limit(1);
@@ -5574,7 +5639,7 @@ export function createApp({
       }
       await recordAuditEvent(tx, {
         projectId: po.projectId,
-        id: uuidv7(now),
+        id: createdAuditId,
         actorUserId: user.id,
         action: 'FILM_SUPPLY_ORDER_CREATED',
         entityType: 'film_supply_order',
@@ -5582,6 +5647,9 @@ export function createApp({
         afterState: { ...order, lineCount: lines.length, registeredFromSevenPoId: po.id, codeSource: codeInput.mode },
         occurredAt: now,
         requestMetadata: { operation: 'supply_order:create', sevenPurchaseOrderId: po.id }
+      });
+      projectActivated = await activateProjectOnFirstOrder(tx, {
+        projectId: po.projectId, orderId, actorUserId: user.id, now, auditId: activatedAuditId, operation: 'supply_order:create'
       });
       // P1 R23: an order created against a registered and verified seven PO
       // is セブン化学発注書確認済 at once (same gate as the manual step).
@@ -5598,6 +5666,8 @@ export function createApp({
       codeSource: codeInput.mode,
       lines: createdLines,
       autoAdvanced,
+      // p8/small Q7: true when this first order made the project 「有効」 (DRAFT → ACTIVE).
+      projectActivated,
       // P0 R01 warning, now on the automatic step to SEVEN_PO_VERIFIED.
       warnings: undeterminedPaymentTermsWarnings(autoAdvanced, order.paymentTerms)
     }, 201);

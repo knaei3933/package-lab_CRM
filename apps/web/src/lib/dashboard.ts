@@ -716,6 +716,8 @@ const READ_ONLY_ACTIONS: ReadonlySet<string> = new Set(ACTIVITY_EXCLUDED_ACTIONS
 
 export const ACTION_LABELS: Readonly<Record<string, string>> = {
   PROJECT_CREATED: '案件を作成',
+  // p8/small Q7: the first order made the project 「有効」 (automatic).
+  PROJECT_ACTIVATED: '最初の発注で案件を有効に',
   // p5 R10: the representative's assignment records (they fell back to 「記録を記録」).
   PROJECT_ASSIGNMENT_CREATED: '担当を割り当て',
   PROJECT_ASSIGNMENT_REMOVED: '担当を外す',

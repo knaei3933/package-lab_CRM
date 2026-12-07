@@ -178,3 +178,9 @@ describe('p8/small Q6: server actions', () => {
     expect(auditHistory.AUDIT_ACTION_LABELS.MAKER_ACCOUNT_PROFILE_UPDATED).toBe('メーカーの住所・電話を変更');
   });
 });
+
+describe('p8/small Q7: the history word for the automatic activation', () => {
+  it('PROJECT_ACTIVATED (the first order made the project 「有効」) has its own words in the activity list', () => {
+    expect(dashboard.ACTION_LABELS.PROJECT_ACTIVATED).toBe('最初の発注で案件を有効に');
+  });
+});
