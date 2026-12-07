@@ -1,9 +1,8 @@
 /**
- * p8/small Q17 (owner answer 2026-12-07): the Korean of 「入金確認」 is 「입금 확인」, never 「수입 확인」
+ * p8/small Q17 (owner answer 2026-12-07): the Korean of 「入金確認」 is 「입금 확인」, never 「수입」
  * (수입 also reads as 輸入 / 収入). This pins every Korean text of 入金確認 in the web source and the error
- * dictionary. 「수입」 meaning something else is left alone: today that is only the maker-PO guide, where it
- * translates 受入 (acceptance; the Sino-Korean reading of 受入 is 수입) — it is pinned here as that meaning,
- * so a later change of it is a decision, not an accident.
+ * dictionary. The maker-PO guide's 受入 (メーカー受注確認) was the other 「수입 확인」; p8/rc4 (acceptance M-1)
+ * words it as the term table does, 「제조사 접수 확인」 (terms.ts MAKER_PO_ACCEPTED), so no 「수입」 is left.
  */
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -48,15 +47,22 @@ describe('p8/small Q17: 入金確認 is 입금 확인 in Korean', () => {
     }
   });
 
-  it('the only 「수입」 left in the web source is the maker-PO guide, where its Japanese is 受入 (not 入金)', () => {
-    const hits = files.flatMap(({ file, lines }) => lines.flatMap((line, index) => (/(^|[^가-힣])수입/.test(line) ? [{ file, index }] : [])));
-    // 2 lines today (the viewer and auditor guides of /maker-po). 수입 as a word: 필수입니다 (「必須です」) is not one.
-    expect(hits.map((hit) => hit.file)).toEqual(['apps/web/src/lib/navigation.ts', 'apps/web/src/lib/navigation.ts']);
-    for (const { file, index } of hits) {
-      const lines = files.find((entry) => entry.file === file)!.lines;
-      const japanese = lines[index - 1] ?? '';
-      expect(japanese).toMatch(/doHere: '.*受入/);
-      expect(japanese).not.toContain('入金');
+  it('no 「수입」 is left in the web source (필수입니다 「必須です」 is not the word)', () => {
+    const hits = files.flatMap(({ file, lines }) => lines.flatMap((line, index) => (/(^|[^가-힣])수입/.test(line) ? [`${file}:${index + 1}`] : [])));
+    expect(hits).toEqual([]);
+  });
+
+  it('the maker-PO guides word 受入 as the term table does, 제조사 접수 확인', () => {
+    const navigation = files.find((entry) => entry.file === 'apps/web/src/lib/navigation.ts')!.lines;
+    // The guides with a Korean line (viewer and auditor); the admin/staff line above them is Japanese only.
+    const guides = navigation.flatMap((line, index) => (/doHere: '.*送信・受入の状況/.test(line) && /^\s*doHereKo:/.test(navigation[index + 1] ?? '')
+      ? [navigation[index + 1]!] : []));
+    expect(guides).toHaveLength(2);
+    const terms = files.find((entry) => entry.file === 'apps/web/src/lib/terms.ts')!.lines.join('\n');
+    expect(terms).toContain("MAKER_PO_ACCEPTED: { ja: 'メーカー受注確認済み', ko: '제조사 접수 확인' }");
+    for (const ko of guides) {
+      expect(ko).toMatch(/^\s*doHereKo: '.*발송·제조사 접수 확인 상태/);
+      expect(ko).not.toContain('입금');
     }
   });
 });
